@@ -524,11 +524,21 @@ impl Escritor<'_> {
             ppr.push_str(r#"<w:pStyle w:val="Prrafodelista"/>"#);
         }
         if let Some(m) = marco {
+            // Holgura: con la letra sustituta un renglón puede medir un poco más y, si el marco
+            // va justo, Word lo parte en dos y pisa lo de debajo. La holgura se reparte según la
+            // alineación para que el texto siga en su sitio.
+            let extra = (m.ancho * 0.08).max(6.0);
+            let x = match p.alineacion {
+                Alineacion::Centro => m.x - extra / 2.0,
+                Alineacion::Derecha => m.x - extra,
+                _ => m.x,
+            }
+            .max(0.0);
             let _ = write!(
                 ppr,
-                r#"<w:framePr w:w="{}" w:x="{}" w:y="{}" w:hAnchor="page" w:vAnchor="page" w:wrap="around"/>"#,
-                tw(m.ancho + 2.0),
-                tw(m.x),
+                r#"<w:framePr w:w="{}" w:x="{}" w:y="{}" w:hAnchor="page" w:vAnchor="page" w:wrap="none"/>"#,
+                tw(m.ancho + 2.0 + extra),
+                tw(x),
                 tw(m.y)
             );
         }
@@ -1135,9 +1145,14 @@ impl Escritor<'_> {
                 for b in col {
                     match b {
                         Bloque::Parrafo(p) => {
-                            let alto_l = p.interlineado.max(tam(&p.renglones[0]));
-                            let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
-                            self.parrafo(p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
+                            for p in piezas_exactas(p) {
+                                let alto_l = p.interlineado.max(tam(&p.renglones[0]));
+                                let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
+                                self.parrafo(&p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
+                                // Word y LibreOffice juntan en un marco los párrafos seguidos con
+                                // marco: uno vacío de 0,1 pt entre ellos los mantiene separados.
+                                s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
+                            }
                         }
                         Bloque::Tabla(t) => {
                             if !self.anclas.is_empty() {
@@ -1225,6 +1240,55 @@ fn holgura(ancho: f32) -> f32 {
 
 /// Un párrafo vacío de 1 pt (celdas vacías, anclas).
 const PARRAFO_MINIMO: &str = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#;
+
+/// En modo exacto, un párrafo cuyos renglones llevan piezas separadas (tabulaciones, piezas de
+/// tamaños muy distintos como la cabecera de un formulario) va en un marco por pieza: así cada
+/// una queda en su sitio sin depender de cómo Word mida las tabulaciones ni del interlineado.
+fn piezas_exactas(p: &Parrafo) -> Vec<Parrafo> {
+    let separado = |r: &Renglon| {
+        let t = tam(r);
+        r.tramos.windows(2).any(|w| (w[1].x - (w[0].x + w[0].ancho)).abs() > 1.5 * t)
+    };
+    let tams: Vec<f32> = p.renglones.iter().map(tam).collect();
+    let mezcla = tams.iter().cloned().fold(0.0, f32::max) > 1.4 * tams.iter().cloned().fold(f32::MAX, f32::min);
+    if !mezcla && !p.renglones.iter().any(separado) && p.interlineado >= tams[0] * 0.95 {
+        return vec![p.clone()];
+    }
+    let mut out = Vec::new();
+    for r in &p.renglones {
+        let t = tam(r);
+        let mut grupos: Vec<Vec<ucx_modelo::Tramo>> = Vec::new();
+        let mut tramos = r.tramos.clone();
+        tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for tr in &tramos {
+            match grupos.last_mut() {
+                Some(g) if tr.x - (g.last().unwrap().x + g.last().unwrap().ancho) <= 1.5 * t => g.push(tr.clone()),
+                _ => grupos.push(vec![tr.clone()]),
+            }
+        }
+        for g in grupos {
+            let x0 = g[0].x;
+            let x1 = g.iter().map(|t| t.x + t.ancho).fold(f32::MIN, f32::max);
+            let tg = g.iter().map(|t| t.letra.tam).fold(0.0, f32::max).max(1.0);
+            let ren = Renglon { base: r.base, caja: Rect::nuevo(x0, r.base - tg * 0.8, x1 - x0, tg), tramos: g };
+            out.push(Parrafo {
+                caja: ren.caja,
+                renglones: vec![ren],
+                alineacion: Alineacion::Izquierda,
+                sangria: 0.0,
+                sangria_primera: 0.0,
+                sangria_derecha: 0.0,
+                antes: 0.0,
+                interlineado: tg * 1.17,
+                titulo: None,
+                lista: None,
+                tabulaciones: Vec::new(),
+                fondo: None,
+            });
+        }
+    }
+    out
+}
 
 fn tope_de(b: &Bloque) -> f32 {
     match b {

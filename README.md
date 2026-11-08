@@ -29,6 +29,9 @@ ucx proyecto.pindesk -a html          # un proyecto de PixPin → una página we
 | **Presupuestos BC3** (FIEBDC-3) | PDF · HTML · Excel · CSV | Capítulos, partidas, mediciones, porcentajes y certificaciones. |
 | **PixPin** (`.pixpin`, `.pindesk`), Excalidraw | HTML · SVG | Lienzos, notas, tablas con fórmulas, chat y PDF del proyecto en una sola página. |
 | Markdown, EPUB, CSV, texto, JSON | HTML | Página autocontenida, saneada, con modo oscuro. |
+| **PDF escaneados, fotos** (PNG, JPG, TIFF…) | Word · texto · PDF buscable · HTML | **OCR** en Rust puro (`ocrs`), con enderezado y acentos del español restaurados. |
+| **Planos CAD** (DWG, DXF) | PDF vectorial · visor HTML · SVG · PNG · DXF | Una hoja por presentación, capas, tipos y grosores de línea, textos SHX y TrueType, cotas, sombreados. |
+| **Word 97, PowerPoint 97** (`.doc`, `.ppt`), **ODT/ODS/ODP**, **RTF**, HTML, Markdown | PDF · Word · Excel · PowerPoint · HTML · PNG | Se pasan primero a Office moderno fiel y siguen por su camino. |
 
 `ucx formatos` lista todos los caminos. El formato de entrada se reconoce **por el contenido**
 (firma, lo que hay dentro del ZIP o del contenedor OLE), no por la extensión.
@@ -69,13 +72,33 @@ Lo que lo hace bueno, aprendido de los mejores proyectos libres ([docs/investiga
   (Arial, Times New Roman, Courier New, Arial Narrow) van dentro del binario, así una conversión
   sale igual en cualquier sistema y Word parte los renglones como en el original.
 
-Verificado con documentos generados, un artículo científico real (arXiv, 15 páginas) y un
-formulario oficial (W-9): el resultado se convierte de vuelta a PDF con LibreOffice y se compara
-renglón a renglón (`pruebas/generar/comparar.py`). En el informe de prueba, cada renglón del Word
-reconstruido cae a menos de 0,1 pt de su sitio original.
+* **El mismo número de páginas**: el escritor simula cómo partirá Word cada renglón con las
+  letras de Office; si coincide, el párrafo queda en flujo (lo más editable); si no, se fuerzan los
+  saltos del original. Cada hoja estima su alto y, si no cabe, comprime los espacios o pasa esa
+  hoja sola a modo exacto. Las hojas que son formularios (cajas, etiquetas cortas) van en modo
+  exacto, con un marco por pieza.
 
-**Velocidad** (un núcleo, compilado en `release`): artículo de 15 páginas PDF → Word en ~0,2 s;
-Word de 2 páginas → PDF en ~20 ms; 200 páginas a HTML exacto en ~60 ms. Las páginas de un PDF se
+Verificado con documentos generados y PDF reales; cada resultado se vuelve a pasar a PDF con
+LibreOffice y se compara renglón a renglón (`pruebas/generar/comparar.py`):
+
+| PDF | Páginas del original → del Word |
+|---|---|
+| Informe de prueba (Word → PDF → Word) | 2 → 2, cada renglón a < 0,7 pt de su sitio |
+| Artículo de arXiv (LaTeX, fórmulas, figuras) | 15 → 15 |
+| Formulario W-9 del IRS | 6 → 6 |
+| Artículo IEEE a dos columnas | 12 → 12 |
+| Publicación del IRS con tablas y fotos | 8 → 8 |
+| Instrucciones del 1040 | 6 → 6 |
+| Folleto en español a tres columnas | 2 → 2 |
+
+**Calidad y robustez** ([docs/calidad.md](docs/calidad.md)): 1 088 conversiones sobre 131 archivos
+reales (93 % correctas; casi todos los errores son archivos rotos o cifrados que tampoco abre
+poppler) y ~32 000 variantes dañadas a propósito: ni pánicos ni cuelgues tras los arreglos, con
+límites para valores absurdos (hojas de Excel dispersas, tamaños de letra o de hoja imposibles).
+
+**Velocidad** (compilado en `release`): PDF → Word 66–142 páginas/s en documentos reales (el
+artículo de 15 páginas en ~0,25 s); Word → PDF 69–694 páginas/s; Excel de 100 000 filas → PDF
+(2 174 páginas) en 4 s; PowerPoint → PDF ~2 400 páginas/s; OCR ~1 s por página. Las páginas de un PDF se
 leen en paralelo y los lotes de la CLI se convierten en paralelo.
 
 ## Integración con PixPin
@@ -126,6 +149,9 @@ crates/
   ucx-ooxml      escribir Word, Excel y PowerPoint
   ucx-html       HTML exacto y que refluye, Markdown, PixPin, Excalidraw, EPUB, CSV, JSON
   ucx-proyecto   MS Project, Primavera, BC3: lectores, Gantt y presupuestos
+  ucx-ocr        OCR de escaneos e imágenes
+  ucx-cad        DWG y DXF: lectura, hojas vectoriales, visor HTML, DXF
+  ucx-legado     DOC, PPT, ODT/ODS/ODP, RTF, HTML y Markdown a OOXML
   ucx-ffi        ABI en C, JNI para Android
 vendor/          motores de PixPin y hayro-font parcheado
 app/             la app Tauri 2
@@ -141,18 +167,29 @@ python3 pruebas/generar/hacer_archivos.py pruebas/archivos
 cargo run -p ucx-pdf --example volcar -- archivo.pdf 1     # qué ve el análisis en la página 1
 ```
 
+### OCR
+
+Los modelos de `ocrs` (CC-BY-SA 4.0, 12 MB) no van en el repositorio: `tools/ocr/obtener.sh`
+(o `obtener.ps1` en Windows) los descarga en `tools/ocr/modelos/` (o se indica la carpeta con
+`UCX_OCR_MODELOS`). Sin ellos, un PDF escaneado se convierte igual (sin texto reconocido).
+
 ## Límites conocidos
 
-* Word/PowerPoint 97-2003 (`.doc`, `.ppt`), ODF y RTF se reconocen pero aún no se convierten.
-* PDF escaneados sin capa de texto: salen como imagen (sin OCR todavía).
 * Las fórmulas matemáticas de un PDF se reconstruyen como texto con sub/superíndices, no como
   ecuaciones de Word; las figuras vectoriales van a Word como imagen a 200 ppp en su sitio.
-* En páginas muy densas (tablas grandes, fórmulas), el modo de flujo puede pasar a la página
-  siguiente algún renglón; el modo `--exacto` no.
-* HTML de entrada (a PDF o Word) todavía no.
+* Las hojas con muchos gráficos (diagramas con muchas etiquetas) a veces pasan a modo exacto
+  (marcos): se ven igual pero se editan peor. Las tablas dibujadas solo con rayas horizontales
+  (estilo *booktabs*) se detectan a medias.
+* La validación se hizo con LibreOffice; el Word generado usa elementos estándar (saltos,
+  guiones opcionales, interletrado, marcos), pero no se ha abierto en Microsoft Word.
+* OCR: solo alfabeto latino (sin CJK ni cirílico), sin negrita/cursiva; ~0,1 s por renglón.
+* PowerPoint 97 y ODP: los gráficos incrustados (objetos OLE) se pierden.
+* CAD: sin imágenes raster ni sólidos ACIS; el lector de DWG (`acadrust`) es MPL-2.0.
+* `.mpp` necesita Java + MPXJ (en el PC; en el teléfono, guárdalo como XML desde Project).
 
 ## Licencia
 
 MIT. Incluye código de PixPin (MIT), hayro-font (MIT/Apache-2.0) y las letras Carlito, Caladea y
-Liberation (SIL OFL 1.1, ver `assets/fuentes/LICENCIA-*`). MPXJ (LGPL-2.1) no se incluye: se
+Liberation (SIL OFL 1.1, ver `assets/fuentes/LICENCIA-*`), las letras SHX Hershey de PixPin y
+`acadrust` (MPL-2.0) para leer DWG; los modelos de OCR (CC-BY-SA 4.0) se descargan aparte. MPXJ (LGPL-2.1) no se incluye: se
 descarga aparte y se ejecuta como proceso independiente.
