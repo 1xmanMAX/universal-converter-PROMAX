@@ -1,0 +1,14 @@
+[package]
+name = "ucx-cli"
+description = "ucx: el conversor universal en la línea de órdenes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ucx"
+path = "src/main.rs"
+
+[dependencies]
+ucx.workspace = true
+rayon.workspace = true

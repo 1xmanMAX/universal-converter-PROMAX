@@ -1,0 +1,17 @@
+[package]
+name = "ucx-fuentes"
+description = "Fuentes: medir (Medidor de pixpin-office) e incrustar en PDF, con las métricamente compatibles con las de Office"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["integradas"]
+# Carlito, Caladea y Liberation dentro del binario (4 MB): miden como Calibri, Cambria, Arial,
+# Times New Roman y Courier New, así una conversión sale igual en cualquier sistema.
+integradas = []
+
+[dependencies]
+pixpin-office.workspace = true
+ttf-parser.workspace = true
+memmap2 = "0.9"

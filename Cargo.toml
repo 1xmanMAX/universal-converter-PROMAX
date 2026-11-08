@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "vendor/pixpin-docs",
+    "vendor/pixpin-office",
+    "vendor/pixpin-hojas",
+    "crates/ucx-fuentes",
+    "crates/ucx-modelo",
+    "crates/ucx-pdf",
+    "crates/ucx-ooxml",
+    "crates/ucx-html",
+    "crates/ucx-proyecto",
+    "crates/ucx",
+    "crates/ucx-cli",
+    "crates/ucx-ffi",
+]
+default-members = ["crates/ucx-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Max Anthony Mamani Maquera"]
+repository = "https://github.com/1xmanMAX/universal-converter-PROMAX"
+
+[workspace.dependencies]
+pixpin-office = { path = "vendor/pixpin-office" }
+pixpin-hojas = { path = "vendor/pixpin-hojas" }
+pixpin-docs = { path = "vendor/pixpin-docs" }
+ucx-fuentes = { path = "crates/ucx-fuentes" }
+ucx-modelo = { path = "crates/ucx-modelo" }
+ucx-pdf = { path = "crates/ucx-pdf" }
+ucx-ooxml = { path = "crates/ucx-ooxml" }
+ucx-html = { path = "crates/ucx-html" }
+ucx-proyecto = { path = "crates/ucx-proyecto" }
+ucx = { path = "crates/ucx" }
+ttf-parser = "0.25"
+lopdf = { version = "0.47", default-features = false }
+krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+png = "0.18"
+flate2 = "1.1"
+base64 = "0.22"
+thiserror = "2.0"
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

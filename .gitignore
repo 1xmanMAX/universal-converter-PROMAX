@@ -1,0 +1,6 @@
+target/
+*.whl
+/salida/
+.DS_Store
+node_modules/
+app/src-tauri/gen/

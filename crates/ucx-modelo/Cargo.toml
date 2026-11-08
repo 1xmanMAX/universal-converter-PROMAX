@@ -1,0 +1,9 @@
+[package]
+name = "ucx-modelo"
+description = "Los dos modelos intermedios del conversor: la hoja maquetada (fija) y el documento en flujo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pixpin-office.workspace = true
