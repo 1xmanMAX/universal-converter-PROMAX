@@ -13,16 +13,40 @@ use ucx_modelo::{Elemento, Hojas, Meta, Origen, Pagina, Rect, Recursos};
 
 /// Las páginas pedidas (desde 0; vacío = todas) a PNG, a `ppp` puntos por pulgada.
 pub fn pdf_a_png(bytes: &[u8], paginas: &[usize], ppp: f32, transparente: bool) -> Result<Vec<Vec<u8>>, String> {
-    let pdf = Pdf::new(Arc::new(bytes.to_vec())).map_err(|e| format!("PDF no válido: {e:?}"))?;
+    pdf_a_png_con(bytes, paginas, ppp, transparente, None)
+}
+
+/// Lo más grande que se pinta una página: el rasterizador trabaja con teselas de 16 bits, y una
+/// hoja de 5 m a 150 ppp serían gigas de memoria. Una página enorme se pinta reducida.
+const MAX_LADO_PX: f32 = 12_000.0;
+const MAX_PIXELES: f32 = 60_000_000.0;
+
+/// Como [`pdf_a_png`], con la contraseña de un PDF cifrado.
+pub fn pdf_a_png_con(bytes: &[u8], paginas: &[usize], ppp: f32, transparente: bool, contrasena: Option<&str>) -> Result<Vec<Vec<u8>>, String> {
+    let datos = Arc::new(bytes.to_vec());
+    let pdf = match contrasena {
+        Some(c) => Pdf::new_with_password(datos, c),
+        None => Pdf::new(datos),
+    }
+    .map_err(|e| format!("PDF no válido o cifrado: {e:?}"))?;
     let cache = RenderCache::new();
-    let escala = ppp / 72.0;
-    let ajustes = PixmapSettings { x_scale: escala, y_scale: escala, bg_color: if transparente { TRANSPARENT } else { WHITE } };
     let mut out = Vec::new();
     for (i, p) in pdf.pages().iter().enumerate() {
         if !paginas.is_empty() && !paginas.contains(&i) {
             continue;
         }
-        let px = render(p, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &ajustes);
+        let (w, h) = p.render_dimensions();
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        let mut escala = ppp.clamp(1.0, 2400.0) / 72.0;
+        escala = escala.min(MAX_LADO_PX / w).min(MAX_LADO_PX / h).min((MAX_PIXELES / (w * h)).sqrt());
+        // Al menos un píxel por lado.
+        escala = escala.max((1.0 / w).max(1.0 / h));
+        if w * escala > 65_000.0 || h * escala > 65_000.0 {
+            return Err(format!("la página {} es demasiado desproporcionada para pintarla ({w:.0} × {h:.0} pt)", i + 1));
+        }
+        let ajustes = PixmapSettings { x_scale: escala, y_scale: escala, bg_color: if transparente { TRANSPARENT } else { WHITE } };
+        let px = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(p, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &ajustes)))
+            .map_err(|_| format!("no se pudo pintar la página {}", i + 1))?;
         out.push(px.into_png().map_err(|e| format!("{e:?}"))?);
     }
     Ok(out)

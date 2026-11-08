@@ -1686,16 +1686,20 @@ fn celdas_de(f: &Nodo) -> Vec<&Nodo> {
     v
 }
 
+/// Word admite como mucho 63 columnas por tabla (parche de Universal Converter PROMAX: un
+/// `gridSpan` de miles de millones no debe pedir esa memoria).
+const MAX_COLUMNAS: usize = 63;
+
 fn tramo_de(c: &Nodo) -> usize {
-    c.hijo("tcPr").and_then(|p| p.hijo("gridSpan")).and_then(|g| g.valor().parse().ok()).unwrap_or(1usize).max(1)
+    c.hijo("tcPr").and_then(|p| p.hijo("gridSpan")).and_then(|g| g.valor().parse().ok()).unwrap_or(1usize).clamp(1, MAX_COLUMNAS)
 }
 
 fn rejilla_antes(f: &Nodo) -> usize {
-    f.hijo("trPr").and_then(|p| p.hijo("gridBefore")).and_then(|g| g.valor().parse().ok()).unwrap_or(0)
+    f.hijo("trPr").and_then(|p| p.hijo("gridBefore")).and_then(|g| g.valor().parse().ok()).unwrap_or(0usize).min(MAX_COLUMNAS)
 }
 
 fn rejilla_despues(f: &Nodo) -> usize {
-    f.hijo("trPr").and_then(|p| p.hijo("gridAfter")).and_then(|g| g.valor().parse().ok()).unwrap_or(0)
+    f.hijo("trPr").and_then(|p| p.hijo("gridAfter")).and_then(|g| g.valor().parse().ok()).unwrap_or(0usize).min(MAX_COLUMNAS)
 }
 
 /// Lo que se ve de un mapa vacio: para los colores de DrawingML en Word.

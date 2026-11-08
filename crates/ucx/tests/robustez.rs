@@ -39,6 +39,8 @@ const CONOCIDOS: &[&str] = &[
     "mediabox_ancho.pdf",
     // B3: w:gridSpan="99999999999" → reserva de 400 GB (aborta el proceso; no se puede atrapar).
     "gridspan_enorme.docx",
+    // B7: w:pgSz w:w="-1" → pánico de f32::clamp en ucx-pdf/src/analisis.rs (márgenes).
+    "pgsz_negativo.docx",
 ];
 
 fn fijos() -> Vec<PathBuf> {

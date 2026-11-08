@@ -257,7 +257,7 @@ fn vmhwm(pid: u32) -> Option<u64> {
 
 /// La CLI que se usa por defecto: `UCX_BIN` o `target/agente-qa/release/ucx`.
 pub fn cli() -> PathBuf {
-    std::env::var_os("UCX_BIN").map(PathBuf::from).unwrap_or_else(|| raiz().join("target/agente-qa/release/ucx"))
+    std::env::var_os("UCX_BIN").map(PathBuf::from).unwrap_or_else(|| raiz().join("target/release/ucx"))
 }
 
 /// `ucx ENTRADA SALIDA` en un proceso que se mata si pasa del límite: un cuelgue o un pánico no

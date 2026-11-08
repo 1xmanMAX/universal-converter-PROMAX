@@ -137,7 +137,11 @@ fn main() {
         .map(|(e, s, f)| {
             let t = Instant::now();
             let r = std::fs::read(e).map_err(|x| x.to_string()).and_then(|b| {
-                ucx::convertir(&b, e.to_str(), *f, &op).map_err(|x| x.to_string()).and_then(|out| std::fs::write(s, out).map_err(|x| x.to_string()))
+                ucx::convertir(&b, e.to_str(), *f, &op).map_err(|x| x.to_string()).and_then(|out| {
+                    // Varias páginas a imagen llegan en un ZIP: que se llame .zip.
+                    let s = if out.starts_with(b"PK\x03\x04") && *f == Formato::Png { s.with_extension("zip") } else { s.clone() };
+                    std::fs::write(&s, out).map_err(|x| x.to_string())
+                })
             });
             match r {
                 Ok(()) => {

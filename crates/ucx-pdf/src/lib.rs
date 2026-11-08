@@ -16,5 +16,5 @@ pub mod rasterizar;
 pub use escribir::hojas_a_pdf;
 pub use leer::{OpcionesLectura, pdf_a_hojas};
 pub use analisis::analizar;
-pub use rasterizar::{elementos_a_png, pdf_a_png};
+pub use rasterizar::{elementos_a_png, pdf_a_png, pdf_a_png_con};
 

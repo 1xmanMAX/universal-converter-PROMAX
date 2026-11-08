@@ -18,7 +18,7 @@ for f in cjk_cid_sin_incrustar.pdf cjk_incrustado.pdf arabe_incrustado.pdf dos_c
          mediabox_raro.pdf pagina_diminuta.pdf pagina_enorme.pdf basura_con_cabecera.pdf solo_cabecera.pdf vacio.pdf \
          anidadas_rtl_emoji.docx imagen_enorme_fuentes_raras.docx muchas_secciones.docx vacio.docx graficos_tabla_grupos.pptx vacio.pptx diapositiva_pancarta.pptx \
          combinadas_graficos_hojas.xlsx hoja_esquinas.xlsx vacio.xlsx proyecto_pequeno.xml proyecto_ciclico.xml proyecto_vacio.xml proyecto.mpx proyecto_incompleto.mpx \
-         cronograma.xer presupuesto.bc3 mediabox_ancho.pdf gridspan_enorme.docx tabla.csv notas.md datos.json texto.txt; do
+         cronograma.xer presupuesto.bc3 mediabox_ancho.pdf gridspan_enorme.docx pgsz_negativo.docx tabla.csv notas.md datos.json texto.txt; do
   [ -f "$tmp/a/$f" ] && cp "$tmp/a/$f" "$dest/"
 done
 for f in rotado_mixto.pdf cifrado_rc4_usuario_qa.pdf cifrado_aes256_usuario_qa.pdf cifrado_aes128_propietario.pdf \

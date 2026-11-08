@@ -387,9 +387,28 @@ fn paginar(libro: &Libro, hoja: &Hoja, rej: &Rejilla, lib: &Libreria, a: &Ajuste
     let cols = tiras(u.col0, u.col1, ancho_col, uw / e, &a.saltos_col);
     let filas = tiras(u.fila0, u.fila1, alto_fila, uh / e, &a.saltos_fila);
     let mut paginas = Vec::new();
+    // Las celdas con algo: una tira sin nada no da página (una hoja con una celda en A1 y otra
+    // en XFD1048576 no son millones de páginas en blanco).
+    let tira = |v: &[(u32, u32)], x: u32| v.partition_point(|t| t.1 < x);
+    let mut ocupadas: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for f in &hoja.filas {
+        let fi = tira(&filas, f.indice);
+        for c in hoja.celdas_de(f) {
+            if c.valor != Valor::Vacio || c.xf != 0 {
+                ocupadas.insert((fi, tira(&cols, c.col)));
+            }
+        }
+    }
+    let hay_dibujos = !hoja.cola.dibujos.is_empty();
     // Primero hacia abajo, luego a la derecha (lo de Excel por defecto).
-    for &(c0, c1) in &cols {
-        for &(f0, f1) in &filas {
+    for (ci, &(c0, c1)) in cols.iter().enumerate() {
+        for (fi, &(f0, f1)) in filas.iter().enumerate() {
+            if !hay_dibujos && !ocupadas.contains(&(fi, ci)) {
+                continue;
+            }
+            if paginas.len() >= MAX_PAGINAS {
+                break;
+            }
             let w = ((rej.x(c1 + 1) - rej.x(c0)) * PT) as f32 * e;
             let h = ((rej.y(f1 + 1) - rej.y(f0)) * PT) as f32 * e;
             let ox = m[0] + if a.centrar_h { ((uw - w) / 2.0).max(0.0) } else { 0.0 };
@@ -1048,6 +1067,11 @@ fn mostrado(libro: &Libro, hoja: &Hoja, c: &Celda) -> String {
 
 /// Una hoja (la activa si `hoja` es `None`) como CSV: los valores tal como se ven, separados
 /// por comas, RFC 4180 (comillas cuando hace falta, CRLF), UTF-8 con BOM.
+/// Lo más que se recorre celda a celda (filas × columnas) al pasar una hoja a CSV o HTML.
+const MAX_CELDAS_RECORRIDAS: u64 = 20_000_000;
+/// Lo más que se imprime de una hoja.
+const MAX_PAGINAS: usize = 10_000;
+
 pub fn a_csv(bytes: &[u8], hoja: Option<usize>) -> Result<Vec<u8>, Error> {
     let libro = abrir(bytes)?;
     let i = hoja.unwrap_or(libro.hoja_activa);
@@ -1067,6 +1091,9 @@ pub fn a_csv(bytes: &[u8], hoja: Option<usize>) -> Result<Vec<u8>, Error> {
     }
     let mut s = String::from("\u{feff}");
     let Some(ultima_f) = ultima_f else { return Ok(s.into_bytes()) };
+    if (ultima_f as u64 + 1) * (ultima_c as u64 + 1) > MAX_CELDAS_RECORRIDAS {
+        return Err(Error::Lectura(format!("la hoja ocupa {} × {} celdas: demasiado dispersa para CSV", ultima_f + 1, ultima_c + 1)));
+    }
     let mut k = 0;
     for f in 0..=ultima_f {
         let mut valores = vec![String::new(); ultima_c as usize + 1];
@@ -1208,6 +1235,11 @@ fn tabla_html(libro: &Libro, hoja: &Hoja, rej: &Rejilla, clases: &mut HashMap<St
     }
     if !algo {
         s.push_str(r#"<p style="padding:16px">(hoja vacía)</p>"#);
+        return;
+    }
+    // Una hoja con algo en una esquina lejana (XFD1048576) no se pinta celda a celda.
+    if (uf as u64 + 1) * (uc as u64 + 1) > MAX_CELDAS_RECORRIDAS {
+        let _ = write!(s, r#"<p style="padding:16px">La hoja ocupa {} × {} celdas: demasiado dispersa para mostrarla como tabla.</p>"#, uf + 1, uc + 1);
         return;
     }
     let total: f64 = (0..=uc).map(|c| rej.ancho(c)).sum::<f64>() + 40.0;

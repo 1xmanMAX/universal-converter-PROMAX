@@ -56,7 +56,8 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
         Excalidraw => vec![Svg, Html],
         Dwg => vec![Pdf, Html, Svg, Png, Dxf],
         Dxf => vec![Pdf, Html, Svg, Png],
-        Mpp | Mpx | Mspdi | Xer | Bc3 => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
+        Mpp | Mpx | Mspdi | Xer => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
+        Bc3 => vec![Pdf, Html, Xlsx, Csv, Png],
         _ => vec![],
     }
 }
@@ -268,7 +269,9 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         }
         (_, Png) => {
             let pdf = if origen == Pdf && op.paginas.is_empty() { bytes.to_vec() } else { ucx_pdf::hojas_a_pdf(&hojas_de(bytes, origen, op, lib)?, lib).map_err(Error::Escritura)? };
-            let mut pngs = ucx_pdf::pdf_a_png(&pdf, &[], op.ppp, false).map_err(Error::Escritura)?;
+            // El PDF propio (de hojas) ya va sin cifrar; el original puede llevar contraseña.
+            let clave = if origen == Pdf && op.paginas.is_empty() { op.contrasena.as_deref() } else { None };
+            let mut pngs = ucx_pdf::pdf_a_png_con(&pdf, &[], op.ppp, false, clave).map_err(Error::Lectura)?;
             if pngs.len() == 1 {
                 Ok(pngs.remove(0))
             } else {

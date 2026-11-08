@@ -422,4 +422,15 @@ partes["word/document.xml"] = partes["word/document.xml"].replace(b"<w:tcPr>", b
 with zipfile.ZipFile(ruta("gridspan_enorme.docx"), "w", zipfile.ZIP_DEFLATED) as z:
     for n, b in partes.items():
         z.writestr(n, b)
+# B7: una página de Word de ancho negativo (w:pgSz w:w="-1") → pánico de f32::clamp en el análisis.
+d = Document()
+d.add_paragraph("hola")
+d.save(ruta("pgsz_negativo.docx"))
+with zipfile.ZipFile(ruta("pgsz_negativo.docx")) as z:
+    partes = {n: z.read(n) for n in z.namelist()}
+import re
+partes["word/document.xml"] = re.sub(rb'<w:pgSz w:w="\d+"', b'<w:pgSz w:w="-1"', partes["word/document.xml"])
+with zipfile.ZipFile(ruta("pgsz_negativo.docx"), "w", zipfile.ZIP_DEFLATED) as z:
+    for n, b in partes.items():
+        z.writestr(n, b)
 print("corpus en", dest, ":", len(os.listdir(dest)), "archivos")

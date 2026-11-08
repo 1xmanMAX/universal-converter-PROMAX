@@ -101,7 +101,8 @@ impl PropCorrida {
                         p.familia_ea = Some(Familia::Nombre(e.atributo("eastAsia").to_string()));
                     }
                 }
-                "sz" => p.tam = attr_num(e, "val", 2.0).map(|v| v / 2.0),
+                // Word: de 1 a 1638 pt.
+                "sz" => p.tam = attr_num(e, "val", 2.0).map(|v| (v / 2.0).clamp(1.0, 1638.0)),
                 "b" => p.negrita = Some(interruptor(e)),
                 "i" => p.cursiva = Some(interruptor(e)),
                 "strike" | "dstrike" => p.tachado = Some(interruptor(e)),

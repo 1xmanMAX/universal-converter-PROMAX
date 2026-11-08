@@ -10,15 +10,19 @@ use ucx_modelo::{Hojas, Meta, Origen};
 
 use crate::Error;
 
+/// Lo más que se maqueta de un documento: un valor absurdo en un estilo (un tamaño de letra o
+/// un espacio de kilómetros) no debe convertir unas pocas KB en cientos de miles de hojas.
+const MAX_PAGINAS: usize = 10_000;
+
 pub fn maquetar(bytes: &[u8], tipo: Tipo, lib: &Libreria) -> Result<Hojas, Error> {
     let mut d = Documento::de_bytes(Arc::from(bytes), Some(tipo)).map_err(|e| Error::Lectura(e.to_string()))?;
-    d.maquetar_todo(lib);
+    // Se maqueta en orden y perezosamente hasta el tope de páginas (no `maquetar_todo`).
     let mut paginas = Vec::new();
     let mut n = 0;
     while let Some(p) = d.pagina(n, lib) {
         paginas.push(p);
         n += 1;
-        if n > 100_000 {
+        if n >= MAX_PAGINAS {
             break;
         }
     }

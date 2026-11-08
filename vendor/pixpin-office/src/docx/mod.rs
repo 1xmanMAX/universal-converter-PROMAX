@@ -75,22 +75,24 @@ impl Seccion {
             for e in n.elementos() {
                 match e.nombre.as_str() {
                     "pgSz" => {
+                        // Límites de Word: de 0,1" a 22" (parche de Universal Converter PROMAX: un
+                        // tamaño negativo o absurdo no debe romper la maquetación).
                         if let Some(w) = attr_num(e, "w", 20.0) {
-                            s.ancho = twips(w);
+                            s.ancho = twips(w).clamp(7.2, 1584.0);
                         }
                         if let Some(h) = attr_num(e, "h", 20.0) {
-                            s.alto = twips(h);
+                            s.alto = twips(h).clamp(7.2, 1584.0);
                         }
                     }
                     "pgMar" => {
                         let m = |k: &str, d: f32| attr_num(e, k, 20.0).map(twips).unwrap_or(d);
                         let gutter = m("gutter", 0.0);
-                        s.margen = [m("top", 72.0).abs(), m("right", 72.0), m("bottom", 72.0).abs(), m("left", 72.0) + gutter];
+                        s.margen = [m("top", 72.0).abs().min(1584.0), m("right", 72.0).clamp(-1584.0, 1584.0), m("bottom", 72.0).abs().min(1584.0), (m("left", 72.0) + gutter).clamp(-1584.0, 1584.0)];
                         s.cabecera = m("header", 36.0);
                         s.pie = m("footer", 36.0);
                     }
                     "cols" => {
-                        cols.0 = e.atributo("num").parse().unwrap_or(1).max(1);
+                        cols.0 = e.atributo("num").parse().unwrap_or(1).clamp(1, 45);
                         cols.1 = attr_num(e, "space", 20.0).map(twips).unwrap_or(36.0);
                         let iguales = !matches!(e.atributo("equalWidth"), "0" | "false");
                         if !iguales {
