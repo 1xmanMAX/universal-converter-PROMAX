@@ -77,7 +77,11 @@ Notas para quien lo repita:
 hace `app.js`: cuerpo crudo y cabeceras `x-ucx-nombre` (`informe%20a%C3%B1o.docx`),
 `x-ucx-destino` y `x-ucx-opciones` (JSON codificado). Comprueba Word → PDF y Word → PNG
 (página 1, 72 ppp), y los errores («falta el formato de destino», «página no válida»). Para poder
-hacerlo, `guardar` es genérica en el runtime y las órdenes se registran en `con_ordenes()`.
+hacerlo, `guardar` es genérica en el runtime y las órdenes se registran en `con_ordenes()`. La app
+se monta con el `tauri.conf.json` y las `capabilities/` de verdad y la petición llega desde el
+origen local (`tauri://localhost`; `http://tauri.localhost` en Windows y Android), así que también
+comprueba que los permisos dejan llamar a las órdenes. Resultado: 6 pruebas, todas bien; Clippy
+de la app (`--all-targets`) sin avisos.
 
 ## 3. Android
 

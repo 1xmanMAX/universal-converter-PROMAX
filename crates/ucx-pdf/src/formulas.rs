@@ -552,6 +552,10 @@ fn rayas_de(els: &[Elemento], dx: f32, dy: f32, out: &mut Vec<Raya>) {
 /// las de dentro del texto a tramos con fórmula. Las rayas que eran barras de fracción o de raíz
 /// dejan de pintarse como dibujo.
 pub fn reconocer(h: &mut HojaFlujo) {
+    // (`UCX_SIN_FORMULAS`: sin esta pasada, para comparar.)
+    if std::env::var_os("UCX_SIN_FORMULAS").is_some() {
+        return;
+    }
     let Some(original) = h.original.clone() else { return };
     let mut rayas = Vec::new();
     rayas_de(&original.elementos, 0.0, 0.0, &mut rayas);
@@ -653,6 +657,9 @@ fn cabe_en(a: &Renglon, b: &Renglon) -> bool {
 }
 
 fn meter_en(a: Renglon, b: &mut Renglon) {
+    if std::env::var_os("UCX_DEPURAR_FORMULAS").is_some() {
+        eprintln!("suelto «{}» ({:.1}) → renglón «{}» ({:.1})", a.texto(), a.base, b.texto().chars().take(50).collect::<String>(), b.base);
+    }
     for mut t in a.tramos {
         t.sube = b.base - (a.base - t.sube);
         b.tramos.push(t);

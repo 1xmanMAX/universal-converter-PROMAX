@@ -252,15 +252,20 @@ mod pruebas {
 mod pruebas_ipc {
     use tauri::http::{HeaderMap, HeaderName, HeaderValue};
     use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
-    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
     use tauri::webview::InvokeRequest;
-    use tauri::{App, WebviewWindow, WebviewWindowBuilder};
+    use tauri::{App, Manager, WebviewWindow, WebviewWindowBuilder};
 
     const INFORME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pruebas/archivos/informe.docx");
 
     fn app() -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
-        let app = super::con_ordenes(mock_builder()).build(mock_context(noop_assets())).expect("app simulada");
-        let w = WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("ventana simulada");
+        // El contexto de verdad (tauri.conf.json y capabilities/): así también se comprueba que los
+        // permisos dejan llamar a las órdenes desde la ventana `main`.
+        let app = super::con_ordenes(mock_builder()).build(tauri::generate_context!()).expect("app simulada");
+        let w = match app.get_webview_window("main") {
+            Some(w) => w,
+            None => WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("ventana simulada"),
+        };
         (app, w)
     }
 
@@ -275,7 +280,8 @@ mod pruebas_ipc {
                 cmd: orden.into(),
                 callback: CallbackFn(0),
                 error: CallbackFn(1),
-                url: "http://tauri.localhost".parse().unwrap(),
+                // El origen local de la app: Tauri solo deja llamar a las órdenes propias desde él.
+                url: if cfg!(any(windows, target_os = "android")) { "http://tauri.localhost" } else { "tauri://localhost" }.parse().unwrap(),
                 body: cuerpo,
                 headers: h,
                 invoke_key: INVOKE_KEY.to_string(),
