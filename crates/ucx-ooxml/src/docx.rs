@@ -151,7 +151,7 @@ impl Escritor<'_> {
             }
             // Abajo, un renglón de holgura: el contenido ya va colocado por sus espacios, y así un
             // último renglón que en Word mida un poco más no salta a otra hoja.
-            h_aj.margenes[3] = (h.margenes[3] - 18.0).max(h.margenes[3].min(12.0));
+            h_aj.margenes[3] = (h.margenes[3] - 36.0).max(h.margenes[3].min(8.0));
             let h = &h_aj;
             let mut fondo_previo = h.margenes[1];
             if h.franjas.is_empty() {
@@ -486,7 +486,9 @@ impl Escritor<'_> {
                         enlace_abierto = Some(u.clone());
                     }
                 }
-                self.run(t, &texto, s);
+                // En un renglón justificado (salvo el último) el ancho incluye el estiramiento.
+                let ajustar = !(justificado && ri + 1 < n);
+                self.run(t, &texto, ajustar, s);
             }
         }
         self.cerrar_enlace(&mut enlace_abierto, s);
@@ -498,7 +500,7 @@ impl Escritor<'_> {
         }
     }
 
-    fn run(&mut self, t: &Tramo, texto: &str, s: &mut String) {
+    fn run(&mut self, t: &Tramo, texto: &str, ajustar: bool, s: &mut String) {
         if texto.is_empty() {
             return;
         }
@@ -516,6 +518,20 @@ impl Escritor<'_> {
         }
         if (t.color.r, t.color.g, t.color.b) != (0, 0, 0) {
             let _ = write!(rpr, r#"<w:color w:val="{}"/>"#, hex(t.color));
+        }
+        // Interletrado para que el tramo mida lo que medía en el original aunque la letra se
+        // sustituya (como pdf2htmlEX con `letter-spacing`): así los renglones se parten igual.
+        let base = t.texto.trim_end();
+        let n = base.chars().count();
+        if ajustar && n >= 2 && t.ancho > 0.0 {
+            use ucx_fuentes::Medidor;
+            let mut letra = t.letra.clone();
+            letra.familia = Arc::from(f.as_str());
+            let natural = self.lib.ancho(base, &letra);
+            let extra = (t.ancho - natural) / n as f32;
+            if extra.abs() > 0.02 && extra.abs() < t.letra.tam * 0.25 {
+                let _ = write!(rpr, r#"<w:spacing w:val="{}"/>"#, tw(extra));
+            }
         }
         if t.sube.abs() > 0.5 {
             let _ = write!(rpr, r#"<w:position w:val="{}"/>"#, (t.sube * 2.0).round() as i32);
@@ -665,13 +681,13 @@ impl Escritor<'_> {
         // Estilos: la letra del cuerpo es la más usada.
         let cuerpo_letra = self.fuentes.iter().max_by_key(|x| x.1).map(|x| x.0.clone()).unwrap_or_else(|| "Calibri".into());
         let mut estilos = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="{0}" w:hAnsi="{0}" w:cs="{0}" w:eastAsia="{0}"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="es-ES"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style><w:style w:type="paragraph" w:styleId="Prrafodelista"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/></w:style><w:style w:type="table" w:default="1" w:styleId="Tablanormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style><w:style w:type="character" w:styleId="Hipervnculo"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>"#,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="{0}" w:hAnsi="{0}" w:cs="{0}" w:eastAsia="{0}"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="es-ES"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:widowControl w:val="0"/><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style><w:style w:type="paragraph" w:styleId="Prrafodelista"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/></w:style><w:style w:type="table" w:default="1" w:styleId="Tablanormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style><w:style w:type="character" w:styleId="Hipervnculo"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>"#,
             esc(&cuerpo_letra)
         );
         for n in 1..=6 {
             let _ = write!(
                 estilos,
-                r#"<w:style w:type="paragraph" w:styleId="Ttulo{n}"><w:name w:val="heading {n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:outlineLvl w:val="{}"/></w:pPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="Ttulo{n}"><w:name w:val="heading {n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/><w:pPr><w:outlineLvl w:val="{}"/></w:pPr></w:style>"#,
                 n - 1
             );
         }

@@ -1174,6 +1174,7 @@ dependencies = [
  "ucx-modelo",
  "ucx-ooxml",
  "ucx-pdf",
+ "ucx-proyecto",
  "zip",
 ]
 

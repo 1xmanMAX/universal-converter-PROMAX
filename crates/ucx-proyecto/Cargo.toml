@@ -1,7 +1,15 @@
 [package]
 name = "ucx-proyecto"
+description = "Cronogramas de obra (MS Project .mpp/.mpx/MSPDI, Primavera .xer) y presupuestos BC3 (FIEBDC-3): a Gantt imprimible, HTML y tabla"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ucx-modelo.workspace = true
+ucx-fuentes.workspace = true
+roxmltree = "0.21"
+encoding_rs = "0.8"
+
+[dev-dependencies]
+ucx-pdf.workspace = true

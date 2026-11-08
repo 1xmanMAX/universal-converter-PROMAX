@@ -42,6 +42,7 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
         Docx => vec![Pdf, Html, Png, Pptx, Xlsx, Markdown, Texto],
         Pptx => vec![Pdf, Html, Png, Docx, Markdown, Texto],
         Xlsx | Xls => vec![Pdf, Html, Csv, Xlsx, Png, Docx, Markdown, Texto],
+        Mpp | Mpx | Mspdi | Xer | Bc3 => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
         _ => vec![],
     }
 }
@@ -52,6 +53,8 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
         Formato::Docx => crate::office::maquetar(bytes, pixpin_office::Tipo::Word, lib)?,
         Formato::Pptx => crate::office::maquetar(bytes, pixpin_office::Tipo::PowerPoint, lib)?,
         Formato::Xlsx | Formato::Xls => crate::hojas_calculo::maquetar(bytes, lib)?,
+        Formato::Mpp | Formato::Mpx | Formato::Mspdi | Formato::Xer => ucx_proyecto::a_hojas(&leer_cronograma(bytes, None)?),
+        Formato::Bc3 => ucx_proyecto::bc3::obra_a_hojas(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?),
         Formato::Pdf => {
             let lo = ucx_pdf::OpcionesLectura {
                 contrasena: op.contrasena.clone(),
@@ -71,6 +74,43 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
 /// El documento editable (análisis de maquetación de las hojas).
 pub fn documento_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Result<ucx_modelo::Documento, Error> {
     Ok(ucx_pdf::analizar(&hojas_de(bytes, f, op, lib)?))
+}
+
+fn leer_cronograma(bytes: &[u8], nombre: Option<&str>) -> Result<ucx_proyecto::Proyecto, Error> {
+    ucx_proyecto::leer(bytes, nombre).map_err(|e| if e.contains("MPXJ") { Error::Falta(e) } else { Error::Lectura(e) })
+}
+
+/// Una tabla de texto a un libro de Excel (una hoja, la primera fila en negrita).
+fn tabla_a_xlsx(t: &[Vec<String>], nombre: &str) -> Result<Vec<u8>, Error> {
+    use ucx_ooxml::xlsx::{CeldaXlsx, HojaXlsx, Libro, interpretar};
+    let mut h = HojaXlsx { nombre: nombre.chars().take(31).collect(), ..Default::default() };
+    for (f, fila) in t.iter().enumerate() {
+        for (c, v) in fila.iter().enumerate() {
+            let (valor, formato) = interpretar(v);
+            let mut celda = CeldaXlsx::nueva(f as u32, c as u32, valor);
+            celda.estilo.formato_numero = formato;
+            celda.estilo.negrita = f == 0;
+            h.celdas.push(celda);
+        }
+    }
+    for c in 0..t.first().map(|f| f.len()).unwrap_or(0) {
+        let ancho = t.iter().map(|f| f.get(c).map(|v| v.chars().count()).unwrap_or(0)).max().unwrap_or(8).clamp(6, 60);
+        h.anchos.push((c as u32, ancho as f32 + 2.0));
+    }
+    ucx_ooxml::libro_a_xlsx(&Libro { hojas: vec![h] }).map_err(Error::Escritura)
+}
+
+fn tabla_a_csv(t: &[Vec<String>]) -> Vec<u8> {
+    let mut s = String::from("\u{feff}");
+    for fila in t {
+        let campos: Vec<String> = fila
+            .iter()
+            .map(|v| if v.contains([',', '"', '\n', '\r']) { format!("\"{}\"", v.replace('"', "\"\"")) } else { v.clone() })
+            .collect();
+        s.push_str(&campos.join(","));
+        s.push_str("\r\n");
+    }
+    s.into_bytes()
 }
 
 /// Varios archivos en un ZIP (una imagen por página).
@@ -106,6 +146,13 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         (Xlsx | Xls, Csv) => crate::hojas_calculo::a_csv(bytes, None),
         (Xlsx | Xls, Html) => crate::hojas_calculo::a_html(bytes, &titulo(nombre, None)).map(String::into_bytes),
         (Xlsx | Xls, Xlsx) => ucx_ooxml::libro_a_xlsx(&crate::hojas_calculo::a_libro(bytes)?).map_err(Error::Escritura),
+        (Mpp | Mpx | Mspdi | Xer, Html) => Ok(ucx_proyecto::a_html(&leer_cronograma(bytes, nombre)?).into_bytes()),
+        (Mpp | Mpx | Mspdi | Xer, Xlsx) => tabla_a_xlsx(&ucx_proyecto::a_tabla(&leer_cronograma(bytes, nombre)?), "Cronograma"),
+        (Mpp | Mpx | Mspdi | Xer, Csv) => Ok(tabla_a_csv(&ucx_proyecto::a_tabla(&leer_cronograma(bytes, nombre)?))),
+        (Mpp | Mpx | Xer, Mspdi) => ucx_proyecto::mpp::a_mspdi_con_mpxj(bytes, nombre).map_err(Error::Falta),
+        (Bc3, Html) => Ok(ucx_proyecto::bc3::obra_a_html(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?).into_bytes()),
+        (Bc3, Xlsx) => tabla_a_xlsx(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?), "Presupuesto"),
+        (Bc3, Csv) => Ok(tabla_a_csv(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?))),
         (o, d) if o == d && o != Pdf => Ok(bytes.to_vec()),
         (_, Pdf) => {
             let h = hojas_de(bytes, origen, op, lib)?;

@@ -1,0 +1,66 @@
+~V|SOFT S.A.|FIEBDC-3/2016|S10 Costos y Presupuestos 2005||ANSI||2|
+~K|\2\2\3\2\2\2\2\EUR\|
+~C|VIV##||Vivienda unifamiliar de dos plantas — Lote 14|||0|
+~C|01#||Obras provisionales y trabajos preliminares|||0|
+~C|02#||Movimiento de tierras|||0|
+~C|03#||Obras de concreto simple|||0|
+~C|04#||Obras de concreto armado|||0|
+~C|05#||Muros y tabiques de albañilería|||0|
+~C|06#||Revoques y enlucidos|||0|
+~C|MO01|hh|Operario|26.10||1|
+~C|MO02|hh|Oficial|21.35||1|
+~C|MO03|hh|Peón|19.25||1|
+~C|EQ01|hm|Mezcladora de concreto 9-11 p3|18.00||2|
+~C|EQ02|hm|Vibrador de concreto 4 HP|9.50||2|
+~C|EQ03|hm|Retroexcavadora sobre llantas 62 HP|145.00||2|
+~C|MA01|bol|Cemento portland tipo I (42.5 kg)|30.50||3|
+~C|MA02|m3|Arena gruesa|65.00||3|
+~C|MA03|m3|Piedra chancada 1/2"|80.00||3|
+~C|MA04|kg|Acero corrugado fy=4200 kg/cm² grado 60|4.35||3|
+~C|MA05|kg|Alambre negro recocido N° 16|5.20||3|
+~C|MA06|und|Ladrillo King Kong 18 huecos 9x13x24 cm|0.95||3|
+~C|MA07|p2|Madera tornillo para encofrado|5.80||3|
+~C|MA08|m3|Agua puesta en obra|8.00||3|
+~C|MA09|glb|Cartel de obra 3.60x2.40 m con gigantografía|1850.00||3|
+~C|MO%HM|%|Herramientas manuales (% de la mano de obra)|||
+~D|VIV##|01#\1\1\02#\1\1\03#\1\1\04#\1\1\05#\1\1\06#\1\1\|
+~D|01#|01.01\1\1\01.02\1\180.5\01.03\1\180.5\|
+~C|01.01|glb|Cartel de identificación de obra||||
+~D|01.01|MO03\1\4\MA09\1\1\|
+~C|01.02|m2|Limpieza de terreno manual||||
+~D|01.02|MO03\1\0.16\|
+~C|01.03|m2|Trazo, nivelación y replanteo preliminar con equipo topográfico||||
+~D|01.03|MO01\1\0.012\MO03\1\0.024\|
+~D|02#|02.01\1\52.992\02.02\1\22.4\02.03\1\38.5\|
+~C|02.01|m3|Excavación de zanjas para cimientos con maquinaria||||
+~D|02.01|EQ03\1\0.025\MO03\1\0.05\|
+~M|02#\02.01|1\1\|52.992|\Eje A-A\1\18.4\0.6\1.2\\Eje B-B\1\18.4\0.6\1.2\\Ejes 1 al 4\4\9.2\0.6\1.2\|
+~C|02.02|m3|Relleno compactado con material propio||||
+~D|02.02|MO03\1\1.6\|
+~C|02.03|m3|Eliminación de material excedente con volquete (D=10 km)||||
+~D|02.03|EQ03\1\0.02\MO03\1\0.04\|
+~D|03#|03.01\1\7.8\03.02\1\35.328\|
+~C|03.01|m3|Solado de concreto 1:12 e=4"||||
+~D|03.01|MO01\1\0.8\MO03\1\2.4\MA01\1\3.1\MA02\1\0.5\MA03\1\0.8\EQ01\1\0.4\|
+~C|03.02|m3|Concreto ciclópeo 1:10 + 30% P.G. en cimientos corridos||||
+~D|03.02|MO01\1\0.9\MO03\1\3.2\MA01\1\2.9\MA02\1\0.45\MA03\1\0.6\MA08\1\0.18\EQ01\1\0.45\|
+~M|03#\03.02|1\1\|35.328|3\2*(a*b*c)\18.4\0.6\0.8\\3\4*(a*b*c)\9.2\0.6\0.8\\|
+~D|04#|04.01\1\12.5\04.02\1\1840.0\04.03\1\96.4\04.04\1\24.8\|
+~C|04.01|m3|Concreto f'c=210 kg/cm² en zapatas||||
+~D|04.01|MO01\1\1.2\MO02\1\0.6\MO03\1\4.8\MA01\1\9.73\MA02\1\0.52\MA03\1\0.53\MA08\1\0.19\EQ01\1\0.6\EQ02\1\0.6\MO%HM\1\0.03\|
+~C|04.02|kg|Acero de refuerzo fy=4200 kg/cm² en columnas||||
+~D|04.02|MO01\1\0.064\MO03\1\0.064\MA04\1\1.07\MA05\1\0.06\|
+~C|04.03|m2|Encofrado y desencofrado normal en columnas||||
+~D|04.03|MO01\1\0.6\MO03\1\0.6\MA07\1\4.2\MA05\1\0.2\|
+~C|04.04|m3|Concreto f'c=210 kg/cm² en vigas y losa aligerada||||
+~D|04.04|MO01\1\1.4\MO02\1\0.7\MO03\1\5.6\MA01\1\9.73\MA02\1\0.52\MA03\1\0.53\MA08\1\0.19\EQ01\1\0.7\EQ02\1\0.7\|
+~D|05#|05.01\1\276.83\|
+~C|05.01|m2|Muro de ladrillo King Kong de soga con mortero 1:4, junta 1.5 cm||||
+~D|05.01|MO01\1\0.8\MO03\1\0.4\MA06\1\39\MA01\1\0.2\MA02\1\0.03\|
+~M|05#\05.01|1\1\|276.83|\Muros 1er piso\1\62.4\\2.6\\Muros 2do piso\1\58.1\\2.5\\Vanos de puertas y ventanas\-1\14.6\\2.1\|
+~D|06#|06.01\1\420.0\06.02\1\148.2\|
+~C|06.01|m2|Tarrajeo de muros interiores con mortero 1:5, e=1.5 cm||||
+~D|06.01|MO01\1\0.6\MO03\1\0.3\MA01\1\0.17\MA02\1\0.02\|
+~C|06.02|m2|Tarrajeo de cielorrasos con mortero 1:5||||
+~D|06.02|MO01\1\0.8\MO03\1\0.4\MA01\1\0.17\MA02\1\0.02\|
+~T|04.01|Concreto premezclado f'c=210 kg/cm² colocado con bomba, vibrado y curado con aditivo durante 7 días.|

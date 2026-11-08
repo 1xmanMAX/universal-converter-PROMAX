@@ -1,0 +1,135 @@
+ERMHDR	20.12	2026-11-08	Project	admin	admin	dbxDatabaseNoName	Project Management	USD
+%T	CURRTYPE
+%F	curr_id	decimal_digit_cnt	curr_symbol	decimal_symbol	digit_group_symbol	pos_curr_fmt_type	neg_curr_fmt_type	curr_type	curr_short_name	group_digit_cnt	base_exch_rate
+%R	1	2	$	.	,	#1.1	(#1.1)	US Dollar	USD	3	1
+%T	PROJECT
+%F	proj_id	fy_start_month_num	rsrc_self_add_flag	allow_complete_flag	rsrc_multi_assign_flag	checkout_flag	project_flag	step_complete_flag	cost_qty_recalc_flag	batch_sum_flag	name_sep_char	def_complete_pct_type	proj_short_name	acct_id	orig_proj_id	source_proj_id	base_type_id	clndr_id	sum_base_proj_id	task_code_base	task_code_step	priority_num	wbs_max_sum_level	strgy_priority_num	last_checksum	critical_drtn_hr_cnt	def_cost_per_qty	last_recalc_date	plan_start_date	plan_end_date	scd_end_date	add_date	last_tasksum_date	fcst_start_date	def_duration_type	task_code_prefix	guid	def_qty_type	add_by_name	web_local_root_path	proj_url	def_rate_type	add_act_remain_flag	act_this_per_link_flag	def_task_type	act_pct_link_flag	critical_path_type	task_code_prefix_flag	def_rollup_dates_flag	use_project_baseline_flag	rem_target_link_flag	reset_planned_flag	allow_neg_act_flag	sum_assign_level	last_fin_dates_id	fintmpl_id	last_baseline_update_date	cr_external_key	apply_actuals_date	last_schedule_date	location_id	loaded_scope_level	export_flag	new_fin_dates_id	baselines_to_export	baseline_names_to_export	next_data_date	close_period_flag	sum_refresh_date	trsrcsum_loaded	sumtask_loaded
+%R	1	1	Y	Y	Y	N	Y	N	N	Y	.	CP_Drtn	PROJECT					1		1000	10	10	0	100		0	0.0000		2026-03-02 08:00						DT_FixedRate	A		QT_Hour	admin			COST_PER_QTY	N	Y	TT_Task	N	CT_TotFloat	Y	Y	Y	Y	N	N	SL_Taskrsrc								7	N								
+%T	CALENDAR
+%F	clndr_id	default_flag	clndr_name	proj_id	base_clndr_id	last_chng_date	clndr_type	day_hr_cnt	week_hr_cnt	month_hr_cnt	year_hr_cnt	rsrc_private	clndr_data
+%R	1	Y	Standard				CA_Base	8	40	160	1920	N	(0||CalendarData()((0||DaysOfWeek()((0||1()())(0||2()((0||0(f|12:00|s|08:00)())(0||1(f|17:00|s|13:00)())))(0||3()((0||0(f|12:00|s|08:00)())(0||1(f|17:00|s|13:00)())))(0||4()((0||0(f|12:00|s|08:00)())(0||1(f|17:00|s|13:00)())))(0||5()((0||0(f|12:00|s|08:00)())(0||1(f|17:00|s|13:00)())))(0||6()((0||0(f|12:00|s|08:00)())(0||1(f|17:00|s|13:00)())))(0||7()())))(0||Exceptions()())))
+%T	SCHEDOPTIONS
+%F	schedoptions_id	proj_id	sched_outer_depend_type	sched_open_critical_flag	sched_lag_early_start_flag	sched_retained_logic	sched_setplantoforecast	sched_float_type	sched_calendar_on_relationship_lag	sched_use_expect_end_flag	sched_progress_override	level_float_thrs_cnt	level_outer_assign_flag	level_outer_assign_priority	level_over_alloc_pct	level_within_float_flag	level_keep_sched_date_flag	level_all_rsrc_flag	sched_use_project_end_date_for_float	enable_multiple_longest_path_calc	limit_multiple_longest_path_calc	max_multiple_longest_path	use_total_float_multiple_longest_paths	key_activity_for_multiple_longest_paths	LevelPriorityList
+%R	1	1	SD_Both	N	Y	Y	N	FT_Min	rcal_Predecessor	Y	N	1	N	5	25	N	Y	Y	Y	N	Y	10	Y		priority_type,ASC_BY_FIELD/ASC
+%T	PROJWBS
+%F	wbs_id	proj_id	obs_id	seq_num	est_wt	proj_node_flag	sum_data_flag	status_code	wbs_short_name	wbs_name	phase_id	parent_wbs_id	ev_user_pct	ev_etc_user_value	orig_cost	indep_remain_total_cost	ann_dscnt_rate_pct	dscnt_period_type	indep_remain_work_qty	anticip_start_date	anticip_end_date	ev_compute_type	ev_etc_compute_type	guid	tmpl_guid	plan_open_state
+%R	1	1		1	1	Y	Y	WS_Open	1	Edificio Multifamiliar Los Álamos			6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	2	1		2	1	N	Y	WS_Open	1	Obras preliminares		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	7	1		7	1	N	Y	WS_Open	2	Movimiento de tierras		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	11	1		11	1	N	Y	WS_Open	3	Estructuras		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	12	1		12	1	N	Y	WS_Open	1	Cimentación		11	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	16	1		16	1	N	Y	WS_Open	2	Superestructura piso 1		11	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	19	1		19	1	N	Y	WS_Open	3	Superestructura piso 2		11	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	22	1		22	1	N	Y	WS_Open	4	Superestructura piso 3 y azotea		11	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	26	1		26	1	N	Y	WS_Open	4	Arquitectura		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	33	1		33	1	N	Y	WS_Open	5	Instalaciones		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%R	38	1		38	1	N	Y	WS_Open	6	Cierre de obra		1	6	0.88	0.0000	0.0000			0			EC_Cmp_pct	EE_PF_cpi			
+%T	RSRC
+%F	rsrc_id	parent_rsrc_id	clndr_id	role_id	shift_id	user_id	pobs_id	guid	rsrc_seq_num	email_addr	employee_code	office_phone	other_phone	rsrc_name	rsrc_short_name	rsrc_title_name	def_qty_per_hr	cost_qty_type	ot_factor	active_flag	auto_compute_act_flag	def_cost_qty_link_flag	ot_flag	curr_id	unit_id	rsrc_type	location_id	rsrc_notes	load_tasks_flag	level_flag	last_checksum
+%R	1								1					Cuadrilla general	RESOURCE-1		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	2								2					Topógrafo	RESOURCE-2		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	3								3					Excavadora	RESOURCE-3		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	4								4					Volquetes	RESOURCE-4		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	5								5					Cuadrilla de concreto	RESOURCE-5		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	6								6					Albañiles	RESOURCE-6		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	7								7					Enchapadores	RESOURCE-7		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	8								8					Carpintero	RESOURCE-8		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	9								9					Vidriero	RESOURCE-9		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	10								10					Pintores	RESOURCE-10		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	11								11					Gasfitero	RESOURCE-11		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	12								12					Electricista	RESOURCE-12		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%R	13								13					Proveedor ascensor	RESOURCE-13		1	QT_Hour		Y	Y	Y	N	1		RT_Labor					
+%T	TASK
+%F	task_id	proj_id	wbs_id	clndr_id	phys_complete_pct	rev_fdbk_flag	est_wt	lock_plan_flag	auto_compute_act_flag	complete_pct_type	task_type	duration_type	status_code	task_code	task_name	rsrc_id	total_float_hr_cnt	free_float_hr_cnt	remain_drtn_hr_cnt	act_work_qty	remain_work_qty	target_work_qty	target_drtn_hr_cnt	target_equip_qty	act_equip_qty	remain_equip_qty	cstr_date	act_start_date	act_end_date	late_start_date	late_end_date	expect_end_date	early_start_date	early_end_date	restart_date	reend_date	target_start_date	target_end_date	rem_late_start_date	rem_late_end_date	cstr_type	priority_type	suspend_date	resume_date	float_path	float_path_order	guid	tmpl_guid	cstr_date2	cstr_type2	driving_path_flag	act_this_per_work_qty	act_this_per_equip_qty	external_early_start_date	external_late_end_date	create_date	update_date	create_user	update_user	location_id
+%R	3	1	2			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.1.1	Inicio de obra		0	0	0	0	0	0	0	0	0	0				2026-02-27 17:00	2026-02-27 17:00		2026-03-02 08:00	2026-03-02 08:00																	N	0	0							
+%R	4	1	2			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.1.2	Movilización y campamento		0	0	40	0	0	0	40	0	0	0				2026-03-02 08:00	2026-03-06 17:00		2026-03-02 08:00	2026-03-06 17:00																	N	0	0							
+%R	5	1	2			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.1.3	Trazo, nivelación y replanteo		0	0	24	0	0	0	24	0	0	0				2026-03-09 08:00	2026-03-11 17:00		2026-03-09 08:00	2026-03-11 17:00																	N	0	0							
+%R	6	1	2			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.1.4	Limpieza del terreno		16	16	32	0	0	0	32	0	0	0				2026-03-06 08:00	2026-03-11 17:00		2026-03-04 08:00	2026-03-09 17:00																	N	0	0							
+%R	8	1	7			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.2.1	Excavación masiva con maquinaria		0	0	80	0	0	0	80	0	0	0				2026-03-12 08:00	2026-03-25 17:00		2026-03-12 08:00	2026-03-25 17:00																	N	0	0							
+%R	9	1	7			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.2.2	Eliminación de material excedente		744	744	64	0	0	0	64	0	0	0				2026-07-24 08:00	2026-08-04 17:00		2026-03-17 08:00	2026-03-26 17:00																	N	0	0							
+%R	10	1	7			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.2.3	Relleno y compactación		704	704	48	0	0	0	48	0	0	0				2026-07-28 08:00	2026-08-04 17:00		2026-03-26 08:00	2026-04-02 17:00																	N	0	0							
+%R	13	1	12			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.1.1	Solado e = 4""		0	0	24	0	0	0	24	0	0	0				2026-03-26 08:00	2026-03-30 17:00		2026-03-26 08:00	2026-03-30 17:00																	N	0	0							
+%R	14	1	12			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.1.2	Zapatas y vigas de cimentación		0	0	96	0	0	0	96	0	0	0				2026-03-31 08:00	2026-04-15 17:00		2026-03-31 08:00	2026-04-15 17:00																	N	0	0							
+%R	15	1	12			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.1.3	Cimentación terminada		0	0	0	0	0	0	0	0	0	0				2026-04-15 17:00	2026-04-15 17:00		2026-04-15 17:00	2026-04-15 17:00																	N	0	0							
+%R	17	1	16			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.2.1	Columnas y placas piso 1		0	0	64	0	0	0	64	0	0	0				2026-04-16 08:00	2026-04-27 17:00		2026-04-16 08:00	2026-04-27 17:00																	N	0	0							
+%R	18	1	16			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.2.2	Vigas y losa aligerada piso 1		0	0	80	0	0	0	80	0	0	0				2026-04-28 08:00	2026-05-11 17:00		2026-04-28 08:00	2026-05-11 17:00																	N	0	0							
+%R	20	1	19			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.3.1	Columnas y placas piso 2		48	0	64	0	0	0	64	0	0	0				2026-05-20 08:00	2026-05-29 17:00		2026-05-12 08:00	2026-05-21 17:00																	N	0	0							
+%R	21	1	19			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.3.2	Vigas y losa aligerada piso 2		48	0	80	0	0	0	80	0	0	0				2026-06-01 08:00	2026-06-12 17:00		2026-05-22 08:00	2026-06-04 17:00																	N	0	0							
+%R	23	1	22			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.4.1	Columnas y placas piso 3		48	0	64	0	0	0	64	0	0	0				2026-06-15 08:00	2026-06-24 17:00		2026-06-05 08:00	2026-06-16 17:00																	N	0	0							
+%R	24	1	22			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.4.2	Vigas y losa de azotea		48	0	80	0	0	0	80	0	0	0				2026-06-25 08:00	2026-07-08 17:00		2026-06-17 08:00	2026-06-30 17:00																	N	0	0							
+%R	25	1	11			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.3.5	Casco estructural terminado		48	0	0	0	0	0	0	0	0	0				2026-07-08 17:00	2026-07-08 17:00		2026-06-30 17:00	2026-06-30 17:00																	N	0	0							
+%R	27	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.1	Muros de albañilería pisos 1–3		0	0	192	0	0	0	192	0	0	0				2026-05-05 08:00	2026-06-05 17:00		2026-05-05 08:00	2026-06-05 17:00																	N	0	0							
+%R	28	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.2	Tarrajeo de muros y cielorrasos		0	0	208	0	0	0	208	0	0	0				2026-05-19 08:00	2026-06-23 17:00		2026-05-19 08:00	2026-06-23 17:00																	N	0	0							
+%R	29	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.3	Contrapisos y pisos cerámicos		96	96	144	0	0	0	144	0	0	0				2026-06-16 08:00	2026-07-09 17:00		2026-05-29 08:00	2026-06-23 17:00																	N	0	0							
+%R	30	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.4	Carpintería de madera y metálica		0	0	96	0	0	0	96	0	0	0				2026-06-24 08:00	2026-07-09 17:00		2026-06-24 08:00	2026-07-09 17:00																	N	0	0							
+%R	31	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.5	Vidrios y cristales		96	96	48	0	0	0	48	0	0	0				2026-07-28 08:00	2026-08-04 17:00		2026-07-10 08:00	2026-07-17 17:00																	N	0	0							
+%R	32	1	26			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.4.6	Pintura general		0	0	112	0	0	0	112	0	0	0				2026-07-10 08:00	2026-07-29 17:00		2026-07-10 08:00	2026-07-29 17:00																	N	0	0							
+%R	34	1	33			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.5.1	Instalaciones sanitarias		296	8	240	0	0	0	240	0	0	0				2026-06-11 08:00	2026-07-22 17:00		2026-04-21 08:00	2026-06-01 17:00																	N	0	0							
+%R	35	1	33			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.5.2	Instalaciones eléctricas		288	0	272	0	0	0	272	0	0	0				2026-06-12 08:00	2026-07-29 17:00		2026-04-23 08:00	2026-06-09 17:00																	N	0	0							
+%R	36	1	33			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.5.3	Ascensor (montaje y pruebas)		48	48	120	0	0	0	120	0	0	0				2026-07-09 08:00	2026-07-29 17:00		2026-07-01 08:00	2026-07-21 17:00																	N	0	0							
+%R	37	1	33			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.5.4	Pruebas hidráulicas y eléctricas		288	288	40	0	0	0	40	0	0	0				2026-07-23 08:00	2026-07-29 17:00		2026-06-03 08:00	2026-06-09 17:00																	N	0	0							
+%R	39	1	38			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.6.1	Limpieza final		0	0	32	0	0	0	32	0	0	0				2026-07-30 08:00	2026-08-04 17:00		2026-07-30 08:00	2026-08-04 17:00																	N	0	0							
+%R	40	1	38			N	1	N	Y	CP_Drtn	TT_Rsrc	DT_FixedRate	TK_NotStart	1.6.2	Recepción de obra		0	0	0	0	0	0	0	0	0	0				2026-08-04 17:00	2026-08-04 17:00		2026-08-04 17:00	2026-08-04 17:00																	N	0	0							
+%T	TASKPRED
+%F	task_pred_id	task_id	pred_task_id	proj_id	pred_proj_id	pred_type	lag_hr_cnt	comments	float_path	aref	arls
+%R	1	4	3	1	1	PR_FS	0				
+%R	2	5	4	1	1	PR_FS	0				
+%R	3	6	4	1	1	PR_SS	16				
+%R	4	8	5	1	1	PR_FS	0				
+%R	5	8	6	1	1	PR_FS	0				
+%R	6	9	8	1	1	PR_SS	24				
+%R	7	10	8	1	1	PR_FS	0				
+%R	8	13	8	1	1	PR_FS	0				
+%R	9	14	13	1	1	PR_FS	0				
+%R	10	15	14	1	1	PR_FS	0				
+%R	11	17	15	1	1	PR_FS	0				
+%R	12	18	17	1	1	PR_FS	0				
+%R	13	20	18	1	1	PR_FS	0				
+%R	14	21	20	1	1	PR_FS	0				
+%R	15	23	21	1	1	PR_FS	0				
+%R	16	24	23	1	1	PR_FS	0				
+%R	17	25	24	1	1	PR_FS	0				
+%R	18	27	18	1	1	PR_SS	40				
+%R	19	28	27	1	1	PR_SS	80				
+%R	20	29	28	1	1	PR_SS	64				
+%R	21	30	28	1	1	PR_FS	0				
+%R	22	31	30	1	1	PR_FS	0				
+%R	23	32	29	1	1	PR_FS	0				
+%R	24	32	30	1	1	PR_FS	0				
+%R	25	34	17	1	1	PR_SS	24				
+%R	26	35	17	1	1	PR_SS	40				
+%R	27	36	25	1	1	PR_FS	0				
+%R	28	37	34	1	1	PR_FS	0				
+%R	29	37	35	1	1	PR_FF	0				
+%R	30	39	32	1	1	PR_FS	0				
+%R	31	39	37	1	1	PR_FS	0				
+%R	32	39	36	1	1	PR_FS	0				
+%R	33	40	39	1	1	PR_FS	0				
+%T	TASKRSRC
+%F	taskrsrc_id	task_id	proj_id	cost_qty_link_flag	role_id	acct_id	rsrc_id	pobs_id	skill_level	remain_qty	target_qty	remain_qty_per_hr	target_lag_drtn_hr_cnt	target_qty_per_hr	act_ot_qty	act_reg_qty	relag_drtn_hr_cnt	ot_factor	cost_per_qty	target_cost	act_reg_cost	act_ot_cost	remain_cost	act_start_date	act_end_date	restart_date	reend_date	target_start_date	target_end_date	rem_late_start_date	rem_late_end_date	rollup_dates_flag	target_crv	remain_crv	actual_crv	ts_pend_act_end_flag	guid	rate_type	act_this_per_cost	act_this_per_qty	curv_id	rsrc_type	cost_per_qty_source_type	create_user	create_date	has_rsrchours	taskrsrc_sum_id
+%R	1	4	1	Y			1			40	40	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	2	5	1	Y			2			24	24	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	3	6	1	Y			1			32	32	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	4	8	1	Y			3			80	80	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	5	9	1	Y			4			64	64	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	6	10	1	Y			1			48	48	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	7	13	1	Y			5			24	24	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	8	14	1	Y			5			96	96	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	9	17	1	Y			5			64	64	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	10	18	1	Y			5			80	80	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	11	20	1	Y			5			64	64	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	12	21	1	Y			5			80	80	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	13	23	1	Y			5			64	64	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	14	24	1	Y			5			80	80	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	15	27	1	Y			6			192	192	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	16	28	1	Y			6			208	208	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	17	29	1	Y			7			144	144	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	18	30	1	Y			8			96	96	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	19	31	1	Y			9			48	48	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	20	32	1	Y			10			112	112	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	21	34	1	Y			11			240	240	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	22	35	1	Y			12			272	272	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	23	36	1	Y			13			120	120	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	24	37	1	Y			12			40	40	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%R	25	39	1	Y			1			32	32	1		1		0					0.0000											Y				N		COST_PER_QTY	0.0000	0		RT_Labor	ST_Rsrc				
+%E
