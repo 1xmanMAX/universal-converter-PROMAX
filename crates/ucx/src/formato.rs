@@ -47,6 +47,10 @@ pub enum Formato {
     /// Escena de Excalidraw (los lienzos de PixPin).
     Excalidraw,
     Rtf,
+    /// AutoCAD (binario).
+    Dwg,
+    /// Intercambio de AutoCAD (texto o binario).
+    Dxf,
 }
 
 impl Formato {
@@ -84,6 +88,8 @@ impl Formato {
             Pixpin => "pixpin",
             Excalidraw => "excalidraw",
             Rtf => "rtf",
+            Dwg => "dwg",
+            Dxf => "dxf",
         }
     }
 
@@ -150,6 +156,8 @@ impl Formato {
             "pixpin" | "pindesk" => Pixpin,
             "excalidraw" => Excalidraw,
             "rtf" => Rtf,
+            "dwg" => Dwg,
+            "dxf" => Dxf,
             _ => return None,
         })
     }
@@ -167,6 +175,12 @@ impl Formato {
         if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
             return Some(dentro_de_ole(bytes).or(por_ext).unwrap_or(Formato::Doc));
         }
+        if bytes.len() > 6 && bytes.starts_with(b"AC10") && bytes[4..6].iter().all(u8::is_ascii_digit) {
+            return Some(Formato::Dwg);
+        }
+        if bytes.starts_with(b"AutoCAD Binary DXF") {
+            return Some(Formato::Dxf);
+        }
         let img = ucx_pdf::escribir::tipo_imagen(bytes);
         match img {
             "png" => return Some(Formato::Png),
@@ -181,6 +195,12 @@ impl Formato {
         let t = texto.trim_start_matches('\u{feff}').trim_start();
         if t.starts_with("{\\rtf") {
             return Some(Formato::Rtf);
+        }
+        {
+            let mut l = t.lines().map(str::trim);
+            if l.next() == Some("0") && l.next().is_some_and(|x| x == "SECTION") {
+                return Some(Formato::Dxf);
+            }
         }
         if t.starts_with("MPX,") {
             return Some(Formato::Mpx);

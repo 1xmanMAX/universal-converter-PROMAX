@@ -10,9 +10,11 @@ members = [
     "crates/ucx-ooxml",
     "crates/ucx-html",
     "crates/ucx-proyecto",
+    "crates/ucx-ocr",
     "crates/ucx",
     "crates/ucx-cli",
     "crates/ucx-ffi",
+    "crates/ucx-legado",
 ]
 default-members = ["crates/ucx-cli"]
 
@@ -34,7 +36,9 @@ ucx-pdf = { path = "crates/ucx-pdf" }
 ucx-ooxml = { path = "crates/ucx-ooxml" }
 ucx-html = { path = "crates/ucx-html" }
 ucx-proyecto = { path = "crates/ucx-proyecto" }
+ucx-ocr = { path = "crates/ucx-ocr" }
 ucx = { path = "crates/ucx" }
+ucx-legado = { path = "crates/ucx-legado" }
 ttf-parser = "0.25"
 lopdf = { version = "0.47", default-features = false }
 krilla = { version = "0.8", default-features = false, features = ["raster-images"] }
@@ -59,3 +63,6 @@ opt-level = 2
 # Type1 y estándar), para conservar familia, negrita y cursiva al leer un PDF.
 [patch.crates-io]
 hayro-font = { path = "vendor/hayro-font" }
+
+[profile.dev]
+debug = "line-tables-only"
