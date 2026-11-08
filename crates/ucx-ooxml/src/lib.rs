@@ -3,6 +3,7 @@
 //! en un ZIP con `deflate`.
 
 pub mod docx;
+pub mod omml;
 pub mod paquete;
 pub mod pptx;
 pub mod xlsx;

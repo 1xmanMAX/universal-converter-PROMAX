@@ -24,8 +24,9 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: windows-latest, target: aarch64-pc-windows-msvc }
-          - { os: macos-13, target: x86_64-apple-darwin }
-          - { os: macos-14, target: aarch64-apple-darwin }
+          # macos-13 (Intel) ya no existe: x86_64 se compila cruzado desde un Mac ARM.
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +41,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nombre="ucx-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          nombre="ucx-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           dir="dist/$nombre"
           mkdir -p "$dir/include" "$dir/lib"
           sal="target/${{ matrix.target }}/release"
@@ -84,10 +85,13 @@ jobs:
             build --release --locked -p ucx-ffi --features jni
       - name: Empaquetar
         run: |
+          # cargo-ndk copia también las .so que dejan de paso otras dependencias (rten, ocrs);
+          # libucx_ffi.so no las necesita (solo libc, libm y libdl).
+          find dist/jniLibs -name '*.so' ! -name 'libucx_ffi.so' -delete
           mkdir -p dist/kotlin/com/forge/ucx
           cp bindings/kotlin/Ucx.kt dist/kotlin/com/forge/ucx/
           cp bindings/README.md dist/
-          (cd dist && zip -r "ucx-${GITHUB_REF_NAME}-android.zip" jniLibs kotlin README.md)
+          (cd dist && zip -r "ucx-${GITHUB_REF_NAME//\//-}-android.zip" jniLibs kotlin README.md)
       - uses: actions/upload-artifact@v4
         with:
           name: android
@@ -96,7 +100,7 @@ jobs:
   # ---------------------------------------------------------------- iOS (XCFramework)
   ios:
     name: iOS (XCFramework)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -122,7 +126,7 @@ jobs:
             -library dist/libucx_ffi-sim.a -headers crates/ucx-ffi/include \
             -output dist/UcxFFI.xcframework
           cp bindings/swift/Ucx.swift dist/
-          (cd dist && zip -r "ucx-${GITHUB_REF_NAME}-ios-xcframework.zip" UcxFFI.xcframework Ucx.swift)
+          (cd dist && zip -r "ucx-${GITHUB_REF_NAME//\//-}-ios-xcframework.zip" UcxFFI.xcframework Ucx.swift)
       - uses: actions/upload-artifact@v4
         with:
           name: ios
@@ -136,16 +140,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-22.04, nombre: linux-x64, args: "" }
-          - { os: windows-latest, nombre: windows-x64, args: "" }
-          - { os: macos-14, nombre: macos-arm64, args: "--target aarch64-apple-darwin" }
-          - { os: macos-13, nombre: macos-x64, args: "--target x86_64-apple-darwin" }
+          # ubuntu-22.04: glibc más antigua, así el .deb/.AppImage arranca en más distribuciones.
+          - { os: ubuntu-22.04, nombre: linux-x64, objetivo: x86_64-unknown-linux-gnu, args: "" }
+          - { os: windows-latest, nombre: windows-x64, objetivo: x86_64-pc-windows-msvc, args: "" }
+          - { os: macos-latest, nombre: macos-arm64, objetivo: aarch64-apple-darwin, args: "--target aarch64-apple-darwin" }
+          - { os: macos-latest, nombre: macos-x64, objetivo: x86_64-apple-darwin, args: "--target x86_64-apple-darwin" }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.objetivo }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri
+          workspaces: app/src-tauri -> target
+          key: ${{ matrix.nombre }}
       - name: Dependencias del sistema
         if: runner.os == 'Linux'
         run: |
@@ -154,14 +162,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: CLI de Tauri
-        run: npm install -g @tauri-apps/cli@2
+      - name: CLI de Tauri (app/package.json)
+        working-directory: app
+        run: npm ci
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: app
-          tauriScript: tauri
+          tauriScript: npm run tauri
           args: ${{ matrix.args }}
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           releaseName: Universal Converter PROMAX ${{ github.ref_name }}
@@ -179,6 +188,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          key: app-android
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -186,14 +199,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # gen/android no está en el repositorio (.gitignore): se genera en cada ejecución.
       - name: Compilar APK
         env:
           NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         working-directory: app
+        # Con `npm run tauri`, el proyecto de Gradle generado llama a la CLI con `npm run -- tauri`
+        # (con una CLI global llamaría a `node tauri`, que no existe).
         run: |
-          npm install -g @tauri-apps/cli@2
-          tauri android init --ci
-          tauri android build --apk --ci
+          npm ci
+          npm run tauri -- android init --ci
+          npm run tauri -- android build --apk --ci
       - uses: actions/upload-artifact@v4
         with:
           name: app-android
@@ -203,7 +219,7 @@ jobs:
   publicar:
     name: Adjuntar a la publicación
     if: github.ref_type == 'tag'
-    needs: [cli, android, ios, app]
+    needs: [cli, android, ios, app, app-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -219,7 +235,13 @@ jobs:
         with:
           name: ios
           path: artefactos
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-android
+          path: artefactos
       - uses: softprops/action-gh-release@v2
         with:
           draft: true
-          files: artefactos/*
+          files: |
+            artefactos/*
+            artefactos/**/*.apk

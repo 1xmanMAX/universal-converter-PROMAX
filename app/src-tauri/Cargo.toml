@@ -32,6 +32,10 @@ tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+# `tauri::test`: el runtime simulado para probar las órdenes por el IPC, sin ventana.
+tauri = { version = "2", features = ["test"] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

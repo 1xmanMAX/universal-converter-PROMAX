@@ -1038,6 +1038,15 @@ pub fn documento_a_libro(d: &Documento) -> Libro {
                     fila = tabla_a_celdas(t, &rejilla, fila, &mut hoja);
                     previo_tabla = Some(true);
                 }
+                Bloque::Formula(e) => {
+                    // La fórmula en su forma lineal, en la columna A.
+                    if previo_tabla == Some(true) {
+                        fila += 1;
+                    }
+                    hoja.celdas.push(CeldaXlsx { fila, col: 0, valor: ValorXlsx::Texto(e.formula.texto()), estilo: EstiloXlsx::default() });
+                    fila += 1;
+                    previo_tabla = Some(false);
+                }
                 Bloque::Imagen(_) | Bloque::Dibujo(_) => {}
             }
         }
@@ -1301,6 +1310,7 @@ mod pruebas {
             sube: 0.0,
             enlace: None,
             resaltado: None,
+            formula: None,
         }
     }
 

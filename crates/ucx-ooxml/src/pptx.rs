@@ -124,6 +124,7 @@ fn pagina_de_hoja(h: &HojaFlujo, numero: u32) -> Pagina {
             }
             Bloque::Imagen(i) => els.push(Elemento::Imagen { id: i.id.clone(), rect: i.caja, recorte: None, opacidad: 1.0 }),
             Bloque::Dibujo(d) => els.extend(d.elementos.iter().cloned()),
+            Bloque::Formula(e) => els.extend(e.elementos.iter().cloned()),
         }
     }
     for b in &h.flotantes {

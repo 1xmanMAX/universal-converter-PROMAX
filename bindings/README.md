@@ -47,7 +47,10 @@ cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 \
     build --release -p ucx-ffi --features jni
 ```
 
-Eso deja `jniLibs/<abi>/libucx_ffi.so`. Copie `bindings/kotlin/Ucx.kt` en
+Eso deja `jniLibs/<abi>/libucx_ffi.so` (arm64-v8a: 27 MB, 12,6 MB comprimida en el APK; solo
+necesita `libc`, `libm` y `libdl`, y sus segmentos van alineados a 16 KB, como pide Android 15).
+cargo-ndk copia también `librten-*.so` y `libocrs-*.so`, que deja de paso una dependencia:
+`libucx_ffi.so` no las usa, bórrelas (`find jniLibs -name '*.so' ! -name libucx_ffi.so -delete`). Copie `bindings/kotlin/Ucx.kt` en
 `app/src/main/java/com/forge/ucx/Ucx.kt` (el paquete **debe** ser `com.forge.ucx`: los nombres
 JNI exportados son `Java_com_forge_ucx_Ucx_*`) y:
 
@@ -115,6 +118,10 @@ cargo build --release -p ucx-ffi
 # target\release\ucx_ffi.dll + ucx_ffi.dll.lib (importación) + ucx_ffi.lib (estática)
 ```
 
+Desde Linux se puede compilar cruzado con MinGW (`sudo apt install mingw-w64`,
+`rustup target add x86_64-pc-windows-gnu`, `cargo build --release -p ucx-cli -p ucx-ffi --target
+x86_64-pc-windows-gnu`): sale `ucx_ffi.dll` + `libucx_ffi.dll.a` (importación para MinGW).
+
 Enlace con `ucx_ffi.dll.lib` e incluya `ucx.h` (que declara `__declspec(dllimport)`); para
 enlazar la estática defina `UCX_STATIC` y añada `ws2_32.lib userenv.lib ntdll.lib bcrypt.lib`.
 Desde C#:
@@ -136,3 +143,5 @@ cc demo.c -Icrates/ucx-ffi/include -Ltarget/release -lucx_ffi -o demo
 `cargo test -p ucx-ffi` llama a las funciones `extern "C"` desde Rust (punteros nulos, JSON
 malo, errores por hilo, pánicos atrapados, liberar dos veces lo vacío, una conversión real).
 `cargo check -p ucx-ffi --features jni` comprueba las exportaciones JNI.
+
+Lo verificado en cada plataforma (tamaños, exportaciones, pruebas con wine y con la JVM): [docs/plataformas.md](../docs/plataformas.md).

@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ucx_fuentes::Libreria;
-use ucx_modelo::{Alineacion, Bloque, Celda, Documento, HojaFlujo, ImagenBloque, Parrafo, Rect, Renglon, Tabla, Tramo, hex};
+use ucx_modelo::{Alineacion, Bloque, Celda, Documento, Ecuacion, HojaFlujo, ImagenBloque, Parrafo, Rect, Renglon, Tabla, Tramo, hex};
 
 use crate::paquete::{Paquete, R_DOC, R_ENLACE, R_ESTILOS, R_IMAGEN, Relaciones, ext_imagen, propiedades};
 use crate::{emu, esc, tw};
@@ -31,7 +31,7 @@ pub struct OpcionesDocx {
     pub exacto: bool,
 }
 
-const NS: &str = r#"xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14""#;
+const NS: &str = r#"xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" mc:Ignorable="w14""#;
 
 /// Una sección de Word: hoja, márgenes y columnas.
 #[derive(Debug, Clone, PartialEq)]
@@ -264,6 +264,9 @@ impl Escritor<'_> {
 
     /// Una hoja en modo exacto (marcos y tablas flotantes), con su sección.
     fn pagina_exacta(&mut self, h: &HojaFlujo, hi: usize) -> (String, Seccion) {
+        if std::env::var_os("UCX_DEPURAR").is_some() {
+            eprintln!("hoja {}: EXACTA", hi + 1);
+        }
         let mut s = String::new();
         self.lista_abierta = None;
         self.hoja_exacta(h, &mut s);
@@ -335,6 +338,13 @@ impl Escritor<'_> {
                 self.recorte = recorte_previo;
                 if col.is_empty() && n > 1 {
                     self.parrafo_vacio(&mut s);
+                }
+                // LibreOffice empieza las demás columnas de la sección donde empieza el texto
+                // del primer párrafo de la primera, tras su espacio antes: con un párrafo mínimo
+                // delante, todas empiezan arriba de la sección.
+                if n > 1 && ci == 0 && col.first().is_some_and(|b| tope_de(b) - previo > 1.5) {
+                    s.push_str(PARRAFO_MINIMO);
+                    previo += 1.0;
                 }
                 let lado = lado_a_lado(col);
                 for (bi, b) in col.iter().enumerate() {
@@ -460,6 +470,90 @@ impl Escritor<'_> {
                 previo + antes + im.caja.alto * (im.caja.ancho.min(ancho_col) / im.caja.ancho.max(0.01))
             }
             Bloque::Dibujo(_) => previo,
+            Bloque::Formula(e) => {
+                // Un renglón exacto del alto de la fórmula (con holgura: LibreOffice la pinta a
+                // 12 pt), centrado sobre donde estaba.
+                self.lista_abierta = None;
+                let alto = alto_ecuacion(e);
+                let tope = e.caja.y - (alto - e.caja.alto) / 2.0;
+                let antes = (tope - previo).max(0.0);
+                let k = self.k_antes;
+                self.antes_total += antes;
+                self.recorte += antes * (1.0 - k);
+                self.ecuacion(e, c, antes * k, alto, None, s);
+                previo + antes + alto
+            }
+        }
+    }
+
+    /// Una fórmula aparte: `m:oMathPara` (centrada o en su sitio) o, con número, la fórmula y el
+    /// número separados por tabulaciones (centrada y a la derecha, como en LaTeX). `marco`: su
+    /// caja si va en un marco (modo exacto).
+    fn ecuacion(&mut self, e: &Ecuacion, c: (f32, f32), antes: f32, alto: f32, marco: Option<Rect>, s: &mut String) {
+        let mut ppr = String::new();
+        let c = match marco {
+            Some(m) => {
+                let _ = write!(
+                    ppr,
+                    r#"<w:framePr w:w="{}" w:x="{}" w:y="{}" w:hAnchor="page" w:vAnchor="page" w:wrap="none"/>"#,
+                    tw(m.ancho),
+                    tw(m.x),
+                    tw(m.y)
+                );
+                (m.x, m.derecha())
+            }
+            None => c,
+        };
+        let fx = crate::omml::omml(&e.formula, e.tam);
+        let centro = e.caja.x + e.caja.ancho / 2.0;
+        match &e.numero {
+            Some(n) => {
+                let pos = if e.centrada { centro - c.0 } else { (e.caja.x - c.0).max(0.0) };
+                let der = (e.derecha_numero.min(c.1) - c.0).max(pos + 10.0);
+                let _ = write!(
+                    ppr,
+                    r#"<w:tabs><w:tab w:val="{}" w:pos="{}"/><w:tab w:val="right" w:pos="{}"/></w:tabs><w:spacing w:before="{}" w:after="0" w:line="{}" w:lineRule="exact"/><w:jc w:val="left"/>"#,
+                    if e.centrada { "center" } else { "left" },
+                    tw(pos),
+                    tw(der),
+                    tw(antes),
+                    tw(alto)
+                );
+                let mp = (e.letra.tam * 2.0).round().max(2.0) as i32;
+                let f = ucx_fuentes::nombre_office(&e.letra.familia);
+                let rpr = format!(r#"<w:rPr><w:rFonts w:ascii="{0}" w:hAnsi="{0}" w:cs="{0}"/><w:sz w:val="{mp}"/><w:szCs w:val="{mp}"/></w:rPr>"#, esc(&f));
+                let anclas = std::mem::take(&mut self.anclas);
+                let _ = write!(
+                    s,
+                    r#"<w:p><w:pPr>{ppr}</w:pPr>{anclas}<w:r>{rpr}<w:tab/></w:r><m:oMath>{fx}</m:oMath><w:r>{rpr}<w:tab/><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#,
+                    esc(n)
+                );
+            }
+            None => {
+                let (mut izq, mut der) = (0.0f32, 0.0f32);
+                if e.centrada {
+                    // Centrada respecto a otro eje que el de la columna: las sangrías la llevan.
+                    let d = centro - (c.0 + c.1) / 2.0;
+                    if d.abs() > 1.0 {
+                        izq = (2.0 * d).max(0.0);
+                        der = (-2.0 * d).max(0.0);
+                    }
+                } else {
+                    izq = (e.caja.x - c.0).max(0.0);
+                }
+                let jc = if e.centrada { "center" } else { "left" };
+                let _ = write!(ppr, r#"<w:spacing w:before="{}" w:after="0" w:line="{}" w:lineRule="exact"/>"#, tw(antes), tw(alto));
+                if izq > 0.05 || der > 0.05 {
+                    let _ = write!(ppr, r#"<w:ind w:left="{}" w:right="{}"/>"#, tw(izq), tw(der));
+                }
+                let _ = write!(ppr, r#"<w:jc w:val="{jc}"/>"#);
+                let anclas = std::mem::take(&mut self.anclas);
+                let _ = write!(
+                    s,
+                    r#"<w:p><w:pPr>{ppr}</w:pPr>{anclas}<m:oMathPara><m:oMathParaPr><m:jc m:val="{}"/></m:oMathParaPr><m:oMath>{fx}</m:oMath></m:oMathPara></w:p>"#,
+                    if e.centrada { "center" } else { "left" }
+                );
+            }
         }
     }
 
@@ -675,6 +769,15 @@ impl Escritor<'_> {
         if texto.is_empty() {
             return 0.0;
         }
+        if t.formula.is_some() {
+            // Una fórmula: lo que medía en el original con algo de holgura (lo que mide en
+            // Word con Cambria Math), repartido entre sus caracteres; los espacios, como texto.
+            let nucleo = texto.trim();
+            let total = t.texto.trim().chars().count().max(1);
+            let espacios = texto.chars().count() - nucleo.chars().count();
+            let ancho = (t.ancho * 1.06).max(t.formula.as_deref().map_or(0.0, |f| crate::omml::ancho_en_linea(f, t.letra.tam.max(11.0))));
+            return ancho * nucleo.chars().count() as f32 / total as f32 + self.lib.ancho(&" ".repeat(espacios), &letra_office(t));
+        }
         self.lib.ancho(texto, &letra_office(t)) + extra * texto.chars().count() as f32
     }
 
@@ -685,7 +788,7 @@ impl Escritor<'_> {
         use ucx_fuentes::Medidor;
         let base = t.texto.trim_end();
         let n = base.chars().count();
-        if n < 2 || t.ancho <= 0.0 {
+        if n < 2 || t.ancho <= 0.0 || t.formula.is_some() {
             return 0.0;
         }
         let natural = self.lib.ancho(base, &letra_office(t));
@@ -713,7 +816,7 @@ impl Escritor<'_> {
                 }
                 for t in &r.tramos {
                     let base = t.texto.trim_end();
-                    if base.chars().count() < 4 || t.ancho <= 0.0 {
+                    if base.chars().count() < 4 || t.ancho <= 0.0 || t.formula.is_some() {
                         continue;
                     }
                     let natural = self.lib.ancho(base, &letra_office(t));
@@ -848,7 +951,8 @@ impl Escritor<'_> {
                 Pieza::Texto { ri: r, ti, texto, extra, .. } if *r == ri => {
                     let t = &renglones[ri].tramos[*ti];
                     x += self.ancho_word(texto, t, *extra);
-                    letras += texto.chars().count();
+                    // (El interletrado no estrecha una fórmula.)
+                    letras += if t.formula.is_some() { 0 } else { texto.chars().count() };
                     let fin = texto.len() - texto.trim_end().len();
                     sobra = self.ancho_word(&texto[texto.len() - fin..], t, *extra);
                     if desde.is_none() {
@@ -973,6 +1077,19 @@ impl Escritor<'_> {
 
     fn run(&mut self, t: &Tramo, texto: &str, extra: f32, guion: bool, salto: bool, s: &mut String) {
         if texto.is_empty() && !guion && !salto {
+            return;
+        }
+        if let Some(fx) = &t.formula {
+            // Fórmula en línea: `m:oMath` entre los espacios que la rodeaban.
+            let mut plano = t.clone();
+            plano.formula = None;
+            let ini = &texto[..texto.len() - texto.trim_start().len()];
+            let fin = &texto[texto.trim_end().len()..];
+            self.run(&plano, ini, 0.0, false, false, s);
+            if !texto.trim().is_empty() {
+                s.push_str(&crate::omml::omath(fx, t.letra.tam));
+            }
+            self.run(&plano, if texto.trim().is_empty() { "" } else { fin }, 0.0, guion, salto, s);
             return;
         }
         let f = familia(t);
@@ -1118,15 +1235,35 @@ impl Escritor<'_> {
         } else {
             let caja = (x0, x1);
             let y0 = t.ys[cel.fila];
-            let mut previo = y0;
-            for p in &cel.parrafos {
-                let linea = linea_de(p);
-                let tope = p.renglones[0].base - linea * 0.8;
-                let antes = (tope - previo).max(0.0);
-                let n = self.parrafo(p, caja, antes, None, s);
-                previo += antes + linea * n as f32;
+            let disponible = t.ys[(cel.fila + cel.filas.max(1)).min(t.ys.len() - 1)] - y0;
+            let lista = self.lista_abierta;
+            // Con los espacios antes tal cual; si así la celda no cabe en su fila pero sus
+            // renglones sí, se escribe otra vez con los espacios encogidos (piezas a media
+            // altura, como los corchetes de una matriz, no deben hacer crecer la fila).
+            let mut k = 1.0f32;
+            for intento in 0..2 {
+                let mut cuerpo = String::new();
+                let mut previo = y0;
+                let mut total_antes = 0.0f32;
+                for p in &cel.parrafos {
+                    let linea = linea_de(p);
+                    let tope = p.renglones[0].base - linea * 0.8;
+                    let antes = (tope - previo).max(0.0);
+                    total_antes += antes;
+                    let n = self.parrafo(p, caja, antes * k, None, &mut cuerpo);
+                    previo += antes + linea * n as f32;
+                }
+                let medido = previo - y0 - total_antes * (1.0 - k);
+                let renglones = previo - y0 - total_antes;
+                if intento == 0 && medido > disponible + 0.3 && total_antes > 0.5 && renglones <= disponible {
+                    k = ((disponible - renglones) / total_antes).clamp(0.0, 1.0);
+                    self.lista_abierta = lista;
+                    continue;
+                }
+                s.push_str(&cuerpo);
+                alto = medido;
+                break;
             }
-            alto = previo - y0;
         }
         s.push_str("</w:tc>");
         alto
@@ -1170,6 +1307,15 @@ impl Escritor<'_> {
                             }
                         }
                         Bloque::Dibujo(_) => {}
+                        Bloque::Formula(e) => {
+                            let alto = alto_ecuacion(e);
+                            let x1 = if e.numero.is_some() { e.derecha_numero } else { e.caja.derecha() };
+                            // Holgura a los lados: la fórmula de Word puede medir algo más.
+                            let extra = (e.caja.ancho * 0.25).max(8.0);
+                            let caja = Rect::nuevo((e.caja.x - extra / 2.0).max(0.0), e.caja.y - (alto - e.caja.alto) / 2.0, x1 - e.caja.x + extra, alto);
+                            self.ecuacion(e, (caja.x, caja.derecha()), 0.0, alto, Some(caja), s);
+                            s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
+                        }
                     }
                 }
             }
@@ -1290,6 +1436,14 @@ fn piezas_exactas(p: &Parrafo) -> Vec<Parrafo> {
     out
 }
 
+/// El alto del renglón de una fórmula aparte (el de su tinta en el original, con algo de aire).
+fn alto_ecuacion(e: &Ecuacion) -> f32 {
+    // El alto de la tinta del original y un poco de aire: así la hoja mide lo mismo que el
+    // original (LibreOffice, que la pinta a 12 pt, puede recortar algo arriba o abajo).
+    let alto = (e.caja.alto + 0.2 * e.tam).max(1.15 * e.tam);
+    tw(alto) as f32 / 20.0
+}
+
 fn tope_de(b: &Bloque) -> f32 {
     match b {
         Bloque::Parrafo(p) => p.renglones[0].base - linea_de(p) * 0.8,
@@ -1338,18 +1492,38 @@ fn lado_a_lado(col: &[Bloque]) -> Vec<bool> {
 /// ven mejor en modo exacto (cada cosa en su sitio) que en flujo.
 fn pagina_de_formulario(h: &HojaFlujo) -> bool {
     let Some(pg) = &h.original else { return false };
-    // Rectángulos y líneas de la hoja (las cajas del formulario).
-    fn contar(els: &[ucx_modelo::Elemento], n: &mut usize) {
+    // Rectángulos y líneas de la hoja (las cajas del formulario), salvo los de las figuras (los
+    // dibujos que el análisis juntó con sus rótulos: una gráfica, un diagrama).
+    let figuras: Vec<Rect> = h
+        .flotantes
+        .iter()
+        .filter_map(|b| match b {
+            Bloque::Dibujo(d) if d.elementos.iter().any(|e| matches!(e, ucx_modelo::Elemento::Texto(_))) => Some(d.caja),
+            _ => None,
+        })
+        .collect();
+    fn contar(els: &[ucx_modelo::Elemento], dx: f32, dy: f32, figuras: &[Rect], n: &mut usize) {
+        let en_figura = |x0: f32, y0: f32, x1: f32, y1: f32| figuras.iter().any(|f| x0.min(x1) >= f.x - 2.0 && x0.max(x1) <= f.derecha() + 2.0 && y0.min(y1) >= f.y - 2.0 && y0.max(y1) <= f.abajo() + 2.0);
         for e in els {
             match e {
-                ucx_modelo::Elemento::Rect { .. } | ucx_modelo::Elemento::Linea { .. } => *n += 1,
-                ucx_modelo::Elemento::Grupo { elementos, .. } | ucx_modelo::Elemento::Efecto { elementos, .. } => contar(elementos, n),
+                ucx_modelo::Elemento::Rect { rect: r, .. } => *n += usize::from(!en_figura(r.x + dx, r.y + dy, r.derecha() + dx, r.abajo() + dy)),
+                ucx_modelo::Elemento::Linea { desde: a, hasta: b, .. } => *n += usize::from(!en_figura(a.0 + dx, a.1 + dy, b.0 + dx, b.1 + dy)),
+                ucx_modelo::Elemento::Grupo { elementos, transformada: m, .. } => {
+                    // Solo los traslados se siguen con su desplazamiento (lo girado o escalado
+                    // cuenta como fuera de las figuras).
+                    if (m[0] - 1.0).abs() < 1e-3 && m[1].abs() < 1e-3 && m[2].abs() < 1e-3 && (m[3] - 1.0).abs() < 1e-3 {
+                        contar(elementos, dx + m[4], dy + m[5], figuras, n)
+                    } else {
+                        contar(elementos, dx, dy, &[], n)
+                    }
+                }
+                ucx_modelo::Elemento::Efecto { elementos, .. } => contar(elementos, dx, dy, figuras, n),
                 _ => {}
             }
         }
     }
     let mut cajas = 0;
-    contar(&pg.elementos, &mut cajas);
+    contar(&pg.elementos, 0.0, 0.0, &figuras, &mut cajas);
     let mut parrafos = 0usize;
     let mut cortos = 0usize;
     let mut letras = 0usize;
@@ -1371,10 +1545,6 @@ fn pagina_de_formulario(h: &HojaFlujo) -> bool {
                     for p in &c.parrafos {
                         let n = p.texto().chars().count();
                         en_tablas += n;
-                        parrafos += 1;
-                        if p.renglones.len() == 1 && n < 45 {
-                            cortos += 1;
-                        }
                     }
                 }
             }
@@ -1382,9 +1552,10 @@ fn pagina_de_formulario(h: &HojaFlujo) -> bool {
         }
     }
     let total = (letras + en_tablas).max(1);
-    // Muchas cajas y casi todo rótulos cortos, o casi todo el texto en una rejilla irregular
-    // de muchas celdas.
-    cajas >= 40 && parrafos >= 12 && (cortos * 10 >= parrafos * 6 || en_tablas * 10 >= total * 4 && celdas >= 20)
+    // Muchas cajas y casi todo rótulos cortos sueltos (las celdas de una tabla no cuentan: una
+    // tabla de resultados en un artículo no hace de la hoja un formulario), o casi todo el texto
+    // en una rejilla de muchas celdas.
+    cajas >= 40 && (parrafos >= 12 && cortos * 10 >= parrafos * 6 || en_tablas * 10 >= total * 4 && celdas >= 20)
 }
 
 /// El formato de numeración de Word para un rótulo, y su valor inicial.
@@ -1565,6 +1736,33 @@ mod pruebas {
     }
 
     #[test]
+    fn una_tabla_de_rayas_horizontales_es_una_tabla_de_word_en_flujo() {
+        // Una tabla de artículo (booktabs) entre párrafos: tabla de Word con los bordes de las
+        // rayas, y la hoja sigue en flujo (sus celdas cortas no la hacen un formulario).
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let raya = |y: f32| Elemento::Linea { desde: (95.0, y), hasta: (340.0, y), trazo: ucx_modelo::Trazo::solido(Color::NEGRO, 0.5) };
+        for i in 0..6 {
+            let r = format!("renglón {i} de un párrafo corriente del cuerpo del texto");
+            p.elementos.push(texto(72.0, 100.0 + i as f32 * 12.0, &r, 10.0, natural(&r, 10.0)));
+        }
+        for (x, r) in [(100.0, "Model"), (220.0, "BLEU"), (300.0, "Cost")] {
+            p.elementos.push(texto(x, 220.0, r, 9.0, natural(r, 9.0)));
+        }
+        for i in 0..12 {
+            let b = 236.0 + i as f32 * 11.0;
+            for (x, r) in [(100.0, format!("Modelo {i}")), (220.0, format!("{}.{}", 20 + i, i)), (300.0, format!("{}", i + 1))] {
+                p.elementos.push(texto(x, b, &r, 9.0, natural(&r, 9.0)));
+            }
+        }
+        for y in [210.0, 225.0, 236.0 + 11.0 * 11.0 + 5.0] {
+            p.elementos.push(raya(y));
+        }
+        let x = docx(vec![p]);
+        assert!(x.contains("<w:tbl>") && !x.contains("framePr"));
+        assert!(x.contains(r#"<w:top w:val="single""#) && x.contains(r#"<w:left w:val="nil"/>"#));
+    }
+
+    #[test]
     fn lo_que_comparte_altura_no_va_en_el_flujo() {
         let im = |x: f32, y: f32| Bloque::Imagen(ImagenBloque { id: Arc::from("i"), caja: Rect::nuevo(x, y, 100.0, 100.0), flotante: false });
         // Dos imágenes lado a lado: las dos ancladas.
@@ -1607,6 +1805,7 @@ mod pruebas {
             sube: 0.0,
             enlace: None,
             resaltado: None,
+            formula: None,
         };
         let r = Renglon { base: 10.0, caja: Rect::nuevo(0.0, 0.0, 100.0, 10.0), tramos: vec![t.clone()] };
         let ps = vec![Pieza::Texto { ri: 0, ti: 0, texto: t.texto.clone(), extra: 0.0, guion: false, salto: false }];

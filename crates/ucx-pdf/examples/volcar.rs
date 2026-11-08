@@ -29,10 +29,21 @@ fn main() {
         for (i, c) in f.bloques.iter().enumerate() {
             for b in c {
                 match b {
-                    Bloque::Parrafo(p) => println!("  [{i}] P t{:?} l{:?} {:?} sang {:.1}/{:.1} int {:.1} «{}»", p.titulo, p.lista.as_ref().map(|l| &l.rotulo), p.alineacion, p.sangria, p.sangria_primera, p.interlineado, p.texto().chars().take(60).collect::<String>()),
+                    Bloque::Parrafo(p) => {
+                        println!("  [{i}] P t{:?} l{:?} {:?} sang {:.1}/{:.1} int {:.1} «{}»", p.titulo, p.lista.as_ref().map(|l| &l.rotulo), p.alineacion, p.sangria, p.sangria_primera, p.interlineado, p.texto().chars().take(60).collect::<String>());
+                        if std::env::var_os("UCX_TRAMOS").is_some() {
+                            for r in &p.renglones {
+                                println!("      renglón {:.1}: {}", r.base, r.tramos.iter().map(|t| format!("[{} x{:.1} w{:.1} s{:.1} {}pt]", t.texto, t.x, t.ancho, t.sube, t.letra.tam)).collect::<Vec<_>>().join(" "));
+                            }
+                        }
+                        for t in p.renglones.iter().flat_map(|r| &r.tramos).filter_map(|t| t.formula.as_ref()) {
+                            println!("        en línea «{}» ${}$", t.texto(), t.latex());
+                        }
+                    }
                     Bloque::Tabla(t) => println!("  [{i}] TABLA {}×{} líneas:{} {:?}", t.filas(), t.cols(), t.con_lineas, t.caja),
                     Bloque::Imagen(im) => println!("  [{i}] IMAGEN {:?}", im.caja),
                     Bloque::Dibujo(d) => println!("  [{i}] DIBUJO {:?}", d.caja),
+                    Bloque::Formula(e) => println!("  [{i}] FÓRMULA {:?} n.º {:?} «{}» ${}$", e.caja, e.numero, e.formula.texto(), e.formula.latex()),
                 }
             }
         }

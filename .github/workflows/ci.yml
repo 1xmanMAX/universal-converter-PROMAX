@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "claude/**"]
   pull_request:
   workflow_dispatch:
 
@@ -10,14 +10,24 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Las pruebas corren en `release` (las de robustez tienen límites de tiempo), pero sin el LTO
+  # completo ni `codegen-units = 1` del perfil de publicación: compila varias veces más rápido.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Los modelos de OCR (tools/ocr/modelos) y MPXJ (tools/mpxj/lib) no están en el repositorio:
+  # las pruebas que los necesitan se omiten solas.
 
 jobs:
   pruebas:
     name: Pruebas (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -26,47 +36,50 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Compilar
-        run: cargo build --workspace --release --all-targets
       - name: Probar
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --locked
       - name: ABI de C con JNI (comprobar)
-        run: cargo check -p ucx-ffi --features jni --release
+        run: cargo check -p ucx-ffi --features jni --release --locked
 
   clippy:
-    name: Clippy y formato
+    name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features
-      - name: Clippy de la app
+        with:
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+      - name: Dependencias del sistema (Tauri)
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
-          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked
+      - name: Clippy de la app
+        run: cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets --locked
 
   app:
-    name: App Tauri (comprobar y probar la interfaz)
+    name: App Tauri (probar órdenes e interfaz)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri
+          workspaces: app/src-tauri -> target
       - name: Dependencias del sistema
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
-      - name: Comprobar y probar la app
-        run: |
-          cargo check --manifest-path app/src-tauri/Cargo.toml
-          cargo test --manifest-path app/src-tauri/Cargo.toml
+      - name: Probar la app (órdenes de Tauri con el IPC simulado)
+        run: cargo test --manifest-path app/src-tauri/Cargo.toml --locked
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -81,3 +94,38 @@ jobs:
           name: capturas-ui
           path: ${{ runner.temp }}/capturas
           if-no-files-found: ignore
+
+  android:
+    name: Android (comprobar JNI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Comprobar ucx-ffi para arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: cargo ndk -t arm64-v8a -P 24 check -p ucx-ffi --features jni --locked
+
+  ios:
+    name: iOS (comprobar)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Comprobar ucx-ffi para aarch64-apple-ios
+        run: cargo check -p ucx-ffi --target aarch64-apple-ios --locked

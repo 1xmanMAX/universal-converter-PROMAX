@@ -14,8 +14,9 @@ app/
 │   ├── capabilities/   permisos (diálogos y escritura de archivos)
 │   └── icons/          generados con scripts/generar_iconos.py
 └── scripts/
-    ├── generar_iconos.py   iconos PNG/ICO/ICNS con Pillow
-    └── probar_ui.js        prueba de la interfaz en Chromium (Playwright, núcleo simulado)
+    ├── generar_iconos.py       iconos PNG/ICO/ICNS con Pillow
+    ├── probar_ui.js            prueba de la interfaz en Chromium (Playwright, núcleo simulado)
+    └── probar_escritorio.sh    prueba de humo de la app compilada (Xvfb + xdotool, núcleo real)
 ```
 
 ## Qué hace
@@ -38,8 +39,11 @@ Los bytes viajan **crudos** por IPC (cuerpo binario + cabeceras `x-ucx-*`), no c
 
 ## Requisitos
 
-- Rust estable (≥ 1.92) y la CLI de Tauri 2: `cargo install tauri-cli --version "^2" --locked`
-  (o `npm i -g @tauri-apps/cli@2`, y use `tauri` en lugar de `cargo tauri`).
+- Rust estable (≥ 1.92) y la CLI de Tauri 2: `cd app && npm ci` (la de `package.json`; use
+  `npm run tauri --` en lugar de `cargo tauri`) o `cargo install tauri-cli --version "^2" --locked`.
+  Para **Android** use una de esas dos, no una CLI instalada con `npm i -g`: el proyecto de Gradle
+  que genera `android init` vuelve a llamar a la CLI y con la global busca `node tauri`, que no
+  existe.
 - Linux: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev`
 - Windows: WebView2 (viene con Windows 10/11) y las herramientas de compilación de MSVC.
 - macOS/iOS: Xcode.
@@ -88,7 +92,7 @@ cd app && cargo tauri icon mi-icono-1024.png
 ## Pruebas
 
 ```sh
-cargo test --manifest-path app/src-tauri/Cargo.toml        # opciones, páginas, URI, destinos
+cargo test --manifest-path app/src-tauri/Cargo.toml        # opciones, páginas, URI y las órdenes por IPC
 npm i --no-save playwright && npx playwright install chromium
 node app/scripts/probar_ui.js /tmp/capturas                 # interfaz con el núcleo simulado
 ```
@@ -97,3 +101,18 @@ node app/scripts/probar_ui.js /tmp/capturas                 # interfaz con el n�
 (con nombres con `ñ`), los omitidos y los errores, la vista previa sin scripts y que no haya
 desplazamiento horizontal, y deja capturas de escritorio (1280×800) y teléfono (390×844) en
 claro y oscuro.
+
+Las pruebas de `src-tauri` llaman a las órdenes **a través del IPC de Tauri** con el runtime
+simulado (`tauri::test`, sin ventana): los mismos cuerpos crudos y cabeceras `x-ucx-*` que manda
+`app.js`, con un `.docx` real convertido a PDF y a PNG y los errores de opciones.
+
+Prueba de humo de la app de escritorio ya compilada, con la interfaz y el núcleo de verdad
+(Linux; elige `pruebas/archivos/informe.docx` en el diálogo de GTK, lo pasa a PDF, lo
+previsualiza y lo guarda con el diálogo nativo):
+
+```sh
+sudo apt install xvfb xdotool imagemagick poppler-utils
+app/scripts/probar_escritorio.sh ucx-app /tmp/capturas-escritorio   # o la ruta del binario
+```
+
+Lo que se ha compilado y probado en cada sistema está en [docs/plataformas.md](../docs/plataformas.md).

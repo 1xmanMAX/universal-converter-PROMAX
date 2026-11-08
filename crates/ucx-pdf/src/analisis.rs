@@ -69,6 +69,9 @@ struct Seg {
 #[derive(Default)]
 struct Recogido {
     tramos: Vec<(Tramo, f32)>, // (tramo, línea base)
+    /// El texto original de cada tramo (mismo orden), ya trasladado a la hoja: lo que se pinta
+    /// si el tramo acaba siendo el rótulo de una figura.
+    textos: Vec<Texto>,
     segs: Vec<Seg>,
     fondos: Vec<(Rect, Color)>,
     imagenes: Vec<ImagenBloque>,
@@ -88,6 +91,7 @@ fn tramo_de(t: &Texto, dx: f32, dy: f32) -> (Tramo, f32) {
             sube: 0.0,
             enlace: t.enlace.clone(),
             resaltado: None,
+            formula: None,
         },
         t.y + dy,
     )
@@ -99,6 +103,10 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
             Elemento::Texto(t) => {
                 if !t.texto.trim().is_empty() {
                     r.tramos.push(tramo_de(t, dx, dy));
+                    let mut o = t.clone();
+                    o.x += dx;
+                    o.y += dy;
+                    r.textos.push(o);
                 }
             }
             Elemento::Linea { desde, hasta, trazo } => {
@@ -288,7 +296,32 @@ fn tablas_con_lineas(segs: &[Seg]) -> Vec<TablaCruda> {
         grupos.entry(r).or_default().push(segs[i]);
     }
     let mut out = Vec::new();
-    for (_, g) in grupos {
+    for (_, mut g) in grupos {
+        // Tabla abierta por los lados (solo rayas verticales por dentro, como las de LaTeX con
+        // `c|c|c`): las rayas horizontales que pasan de la última vertical marcan el borde.
+        let (mut vmin, mut vmax) = (f32::MAX, f32::MIN);
+        let (mut ymin, mut ymax) = (f32::MAX, f32::MIN);
+        for s in g.iter() {
+            if s.h {
+                ymin = ymin.min(s.pos);
+                ymax = ymax.max(s.pos);
+            } else {
+                vmin = vmin.min(s.pos);
+                vmax = vmax.max(s.pos);
+            }
+        }
+        if vmin <= vmax {
+            let largas: Vec<Seg> = g.iter().filter(|s| s.h).copied().collect();
+            let izq = largas.iter().map(|s| s.a).fold(f32::MAX, f32::min);
+            let der = largas.iter().map(|s| s.b).fold(f32::MIN, f32::max);
+            let color = largas.first().map(|s| s.color).unwrap_or(Color::NEGRO);
+            if izq < vmin - 8.0 && largas.iter().filter(|s| (s.a - izq).abs() <= CRUCE).count() >= 2 {
+                g.push(Seg { h: false, pos: izq, a: ymin, b: ymax, color, grosor: 0.0 });
+            }
+            if der > vmax + 8.0 && largas.iter().filter(|s| (s.b - der).abs() <= CRUCE).count() >= 2 {
+                g.push(Seg { h: false, pos: der, a: ymin, b: ymax, color, grosor: 0.0 });
+            }
+        }
         let hs = g.iter().filter(|s| s.h).count();
         let vs = g.len() - hs;
         if hs < 2 || vs < 2 {
@@ -362,11 +395,706 @@ fn dedup_cerca(v: &mut Vec<f32>) {
     *v = out;
 }
 
+// ───────────────────────────── tablas sin rejilla ─────────────────────────────
+
+/// Las tablas que no tienen la rejilla entera dibujada: solo rayas horizontales (las de los
+/// artículos, *booktabs*: una arriba, otra bajo la cabecera y otra abajo, sin verticales), solo
+/// rayas verticales, o solo filas sombreadas a rayas (cebra). Las rayas o las bandas delimitan
+/// la tabla; las filas salen de las líneas base y las columnas de la alineación del texto.
+/// `ocupado`: lo que ya es tabla con rejilla o figura.
+fn tablas_sin_rejilla(tramos: &[(Tramo, f32)], segs: &[Seg], fondos: &[(Rect, Color)], ocupado: &[Rect]) -> Vec<TablaCruda> {
+    let mut out: Vec<TablaCruda> = Vec::new();
+    let libre = |c: &Rect, out: &[TablaCruda]| !ocupado.iter().any(|o| solapa(o, c) > 1.0) && !out.iter().any(|t| solapa(&t.caja(), c) > 1.0);
+
+    // Rayas horizontales (booktabs): la de arriba y la de abajo miden lo mismo; las de en medio
+    // (bajo la cabecera, entre grupos) cortan filas.
+    let mut hs: Vec<&Seg> = segs.iter().filter(|s| s.h && s.b - s.a >= 40.0).collect();
+    hs.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    let mut i = 0;
+    while i < hs.len() {
+        let arriba = hs[i];
+        let mut hecha = None;
+        // De la más lejana a la más cercana: la primera que delimite una tabla válida.
+        for j in (i + 1..hs.len()).rev() {
+            let abajo = hs[j];
+            if (abajo.a - arriba.a).abs() > 4.0 || (abajo.b - arriba.b).abs() > 4.0 || abajo.pos - arriba.pos < 10.0 {
+                continue;
+            }
+            let caja = Rect::nuevo(arriba.a, arriba.pos, arriba.b - arriba.a, abajo.pos - arriba.pos);
+            if !libre(&caja, &out) {
+                continue;
+            }
+            // Las rayas de en medio (también las parciales, `\cmidrule`).
+            let medio: Vec<f32> = hs[i + 1..j].iter().filter(|s| s.a >= arriba.a - 4.0 && s.b <= arriba.b + 4.0).map(|s| s.pos).collect();
+            let cabecera = hs[i + 1..j].iter().find(|s| (s.a - arriba.a).abs() <= 4.0 && (s.b - arriba.b).abs() <= 4.0).map(|s| s.pos);
+            // Las rayas verticales de dentro (las que separan grupos de columnas).
+            let verticales: Vec<f32> = segs.iter().filter(|v| !v.h && v.pos > caja.x + 2.0 && v.pos < caja.derecha() - 2.0 && v.a >= caja.y - 3.0 && v.b <= caja.abajo() + 3.0 && v.b - v.a > 0.3 * caja.alto).map(|v| v.pos).collect();
+            if let Some(t) = rejilla_de_texto(tramos, caja, &medio, &verticales, cabecera, arriba.color, arriba.grosor) {
+                hecha = Some((j, t));
+                break;
+            }
+        }
+        match hecha {
+            Some((j, t)) => {
+                out.push(t);
+                i = j + 1;
+            }
+            None => i += 1,
+        }
+    }
+
+    // Solo rayas verticales de la misma altura: separan columnas.
+    let mut vs: Vec<&Seg> = segs.iter().filter(|s| !s.h && s.b - s.a >= 20.0).collect();
+    vs.sort_by(|a, b| a.a.total_cmp(&b.a).then(a.pos.total_cmp(&b.pos)));
+    let mut usadas = vec![false; vs.len()];
+    for k in 0..vs.len() {
+        if usadas[k] {
+            continue;
+        }
+        let g: Vec<usize> = (k..vs.len()).filter(|&m| !usadas[m] && (vs[m].a - vs[k].a).abs() <= 4.0 && (vs[m].b - vs[k].b).abs() <= 4.0).collect();
+        if g.len() < 2 {
+            continue;
+        }
+        for &m in &g {
+            usadas[m] = true;
+        }
+        let mut xs: Vec<f32> = g.iter().map(|&m| vs[m].pos).collect();
+        xs.sort_by(f32::total_cmp);
+        let (y0, y1) = (vs[k].a, vs[k].b);
+        // Lo que hay a los lados, si va pegado (la primera y la última columna sin raya fuera).
+        let en_alto: Vec<&(Tramo, f32)> = tramos.iter().filter(|(t, b)| b - t.letra.tam * 0.3 > y0 && *b - t.letra.tam * 0.3 < y1).collect();
+        // (Hasta lo que mide una columna de dentro: la primera y la última suelen ser así.)
+        let alcance = 1.5 * xs.windows(2).map(|w| w[1] - w[0]).fold(20.0f32, f32::max);
+        let mut x0 = xs[0];
+        let mut x1 = *xs.last().unwrap();
+        for (t, _) in &en_alto {
+            if t.x + t.ancho <= xs[0] && xs[0] - t.x < alcance {
+                x0 = x0.min(t.x - 2.0);
+            }
+            if t.x >= *xs.last().unwrap() && t.x + t.ancho - xs.last().unwrap() < alcance {
+                x1 = x1.max(t.x + t.ancho + 2.0);
+            }
+        }
+        let caja = Rect::nuevo(x0, y0, x1 - x0, y1 - y0);
+        if !libre(&caja, &out) {
+            continue;
+        }
+        let dentro: Vec<f32> = xs.iter().copied().filter(|x| *x > x0 + 2.0 && *x < x1 - 2.0).collect();
+        let s = vs[k];
+        if let Some(t) = rejilla_de_texto(tramos, caja, &[], &dentro, None, s.color, s.grosor) {
+            out.push(t);
+        }
+    }
+
+    // Cebra: bandas rellenas iguales (mismo ancho y alto) apiladas a intervalos regulares.
+    let mut bandas: Vec<&(Rect, Color)> = fondos.iter().filter(|(r, _)| r.alto >= 6.0 && r.alto <= 40.0 && r.ancho >= 60.0).collect();
+    bandas.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let mut usadas = vec![false; bandas.len()];
+    for k in 0..bandas.len() {
+        if usadas[k] {
+            continue;
+        }
+        let r0 = bandas[k].0;
+        let mut g = vec![k];
+        for m in k + 1..bandas.len() {
+            let (u, r) = (bandas[*g.last().unwrap()].0, bandas[m].0);
+            if usadas[m] || (r.x - r0.x).abs() > 3.0 || (r.ancho - r0.ancho).abs() > 3.0 || (r.alto - r0.alto).abs() > 2.0 {
+                continue;
+            }
+            let hueco = r.y - u.abajo();
+            if hueco < -1.0 {
+                continue;
+            }
+            if hueco > 2.5 * r0.alto {
+                break;
+            }
+            g.push(m);
+        }
+        if g.len() < 3 {
+            continue;
+        }
+        for &m in &g {
+            usadas[m] = true;
+        }
+        let ultimo = bandas[*g.last().unwrap()].0;
+        let paso = (ultimo.y - r0.y) / (g.len() - 1) as f32;
+        // La fila sin sombra de arriba (cabecera) y de abajo, si llevan texto.
+        let hay_texto = |y0: f32, y1: f32| tramos.iter().any(|(t, b)| t.x >= r0.x - 1.0 && t.x + t.ancho <= r0.derecha() + 1.0 && b - t.letra.tam * 0.3 > y0 && b - t.letra.tam * 0.3 < y1);
+        let mut y0 = r0.y;
+        let mut y1 = ultimo.abajo();
+        let alto_fila = (paso - r0.alto).max(r0.alto);
+        if hay_texto(y0 - alto_fila, y0) {
+            y0 -= alto_fila;
+        }
+        if hay_texto(y1, y1 + alto_fila) {
+            y1 += alto_fila;
+        }
+        let caja = Rect::nuevo(r0.x, y0, r0.ancho, y1 - y0);
+        if !libre(&caja, &out) {
+            continue;
+        }
+        let mut cortes: Vec<f32> = Vec::new();
+        for &m in &g {
+            cortes.push(bandas[m].0.y);
+            cortes.push(bandas[m].0.abajo());
+        }
+        if let Some(t) = rejilla_de_texto(tramos, caja, &cortes, &[], None, Color::NEGRO, 0.5) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Parte un tramo que cruza las líneas `cortes` (una fila de cabecera escrita de una vez,
+/// «Sampling prop. Epochs Disk size») por los espacios más cercanos a cada una, repartiendo el
+/// ancho por caracteres. `None` si no cruza ninguna o si alguna cae lejos de un espacio.
+fn partir_en(t: &Tramo, cortes: &[f32]) -> Option<Vec<Tramo>> {
+    let letras: Vec<char> = t.texto.chars().collect();
+    let n = letras.len();
+    if n < 2 || t.ancho <= 0.0 || t.formula.is_some() {
+        return None;
+    }
+    let w = t.ancho / n as f32;
+    let mut puntos: Vec<usize> = Vec::new();
+    for &c in cortes {
+        if c <= t.x + 1.0 || c >= t.x + t.ancho - 1.0 {
+            continue;
+        }
+        let idx = (c - t.x) / w;
+        let esp = (0..n).filter(|&i| letras[i] == ' ').min_by(|a, b| (*a as f32 + 0.5 - idx).abs().total_cmp(&(*b as f32 + 0.5 - idx).abs()))?;
+        if (esp as f32 + 0.5 - idx).abs() > 3.0 {
+            return None;
+        }
+        puntos.push(esp);
+    }
+    if puntos.is_empty() {
+        return None;
+    }
+    puntos.sort();
+    puntos.dedup();
+    let mut out = Vec::new();
+    let mut desde = 0;
+    for p in puntos.into_iter().chain([n]) {
+        let trozo: String = letras[desde..p].iter().collect();
+        let lead = trozo.len() - trozo.trim_start().len();
+        let texto = trozo.trim().to_string();
+        if !texto.is_empty() {
+            let i0 = desde + trozo[..lead].chars().count();
+            let mut u = t.clone();
+            u.x = t.x + i0 as f32 * w;
+            u.ancho = texto.chars().count() as f32 * w;
+            u.texto = texto;
+            out.push(u);
+        }
+        desde = (p + 1).min(n);
+    }
+    Some(out)
+}
+
+impl TablaCruda {
+    fn caja(&self) -> Rect {
+        Rect::nuevo(self.xs[0], self.ys[0], self.xs.last().unwrap() - self.xs[0], self.ys.last().unwrap() - self.ys[0])
+    }
+}
+
+/// La rejilla de una tabla sin líneas dentro de `caja`: filas por líneas base (cortadas en
+/// `cortes_y` si caen entre dos filas), columnas por los huecos verticales comunes del texto
+/// (más los `cortes_x` dados, las rayas verticales). Las filas de antes de `cabecera` no cuentan
+/// para buscar las columnas (sus rótulos suelen abarcar varias); lo que cruza una columna en su
+/// fila queda en una celda combinada. `None` si lo de dentro no parece una tabla.
+fn rejilla_de_texto(tramos: &[(Tramo, f32)], caja: Rect, cortes_y: &[f32], cortes_x: &[f32], cabecera: Option<f32>, color: Color, grosor: f32) -> Option<TablaCruda> {
+    let centro_y = |t: &Tramo, b: f32| b - t.letra.tam * 0.3;
+    let mut sel: Vec<&(Tramo, f32)> = tramos
+        .iter()
+        .filter(|(t, b)| {
+            let cx = t.x + t.ancho / 2.0;
+            let cy = centro_y(t, *b);
+            cx > caja.x && cx < caja.derecha() && cy > caja.y && cy < caja.abajo()
+        })
+        .collect();
+    if sel.len() < 4 {
+        return None;
+    }
+    sel.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut tams: Vec<f32> = sel.iter().map(|x| x.0.letra.tam).collect();
+    tams.sort_by(f32::total_cmp);
+    let tam = tams[tams.len() / 2].max(1.0);
+    // Filas: líneas base cercanas (los índices suben o bajan menos de media letra).
+    let mut filas: Vec<Vec<&(Tramo, f32)>> = Vec::new();
+    for x in sel {
+        match filas.last_mut() {
+            Some(f) if x.1 - f.iter().map(|y| y.1).fold(f32::MIN, f32::max) <= 0.45 * tam => f.push(x),
+            _ => filas.push(vec![x]),
+        }
+    }
+    if filas.len() < 2 {
+        return None;
+    }
+    let arriba = |f: &[&(Tramo, f32)]| f.iter().map(|(t, b)| b - t.letra.tam * 0.8).fold(f32::MAX, f32::min);
+    let abajo = |f: &[&(Tramo, f32)]| f.iter().map(|(t, b)| b + t.letra.tam * 0.2).fold(f32::MIN, f32::max);
+    // Columnas: los huecos que (casi) ninguna fila del cuerpo cruza.
+    let paso = 0.5f32;
+    let n = ((caja.ancho / paso).ceil() as usize).clamp(1, 20_000);
+    let mut cubre = vec![0u32; n];
+    let cuerpo: Vec<&Vec<&(Tramo, f32)>> = filas.iter().filter(|f| cabecera.is_none_or(|c| arriba(f) > c - 1.0)).collect();
+    let cuerpo = if cuerpo.len() >= 2 { cuerpo } else { filas.iter().collect() };
+    for f in &cuerpo {
+        let mut marca = vec![false; n];
+        for (t, _) in f.iter() {
+            let a = (((t.x - caja.x) / paso).floor().max(0.0) as usize).min(n - 1);
+            let b = (((t.x + t.ancho - caja.x) / paso).ceil().max(0.0) as usize).min(n - 1);
+            for m in marca.iter_mut().take(b + 1).skip(a) {
+                *m = true;
+            }
+        }
+        for (c, m) in cubre.iter_mut().zip(&marca) {
+            *c += u32::from(*m);
+        }
+    }
+    let tolera = (cuerpo.len() / 8) as u32;
+    let minimo = (0.6 * tam).max(4.0) / paso;
+    let primero = cubre.iter().position(|c| *c > 0)?;
+    let ultimo = cubre.iter().rposition(|c| *c > 0)?;
+    let mut seps: Vec<f32> = Vec::new();
+    let mut huecos: Vec<(f32, f32)> = Vec::new();
+    let mut k = primero;
+    while k < ultimo {
+        if cubre[k] > tolera {
+            k += 1;
+            continue;
+        }
+        let a = k;
+        while k < ultimo && cubre[k] <= tolera {
+            k += 1;
+        }
+        if (k - a) as f32 >= minimo {
+            // Dentro del hueco, donde no lo cruce ningún texto de la cabecera (un rótulo más
+            // ancho que su columna, centrado sobre ella, se mete en el hueco).
+            let (ga, gb) = (caja.x + a as f32 * paso, caja.x + k as f32 * paso);
+            let mut libres = vec![(ga, gb)];
+            for f in &filas {
+                for (t, _) in f.iter() {
+                    let (ta, tb) = (t.x, t.x + t.ancho);
+                    libres = libres.into_iter().flat_map(|(p, q)| if tb <= p || ta >= q { vec![(p, q)] } else { [(p, ta), (tb, q)].into_iter().filter(|(u, v)| v - u > 0.5).collect() }).collect();
+                }
+            }
+            // Si no queda nada libre, el borde de un texto (donde no parte ninguno).
+            let medio = (ga + gb) / 2.0;
+            let borde = || {
+                let mut cand = vec![ga, gb];
+                for f in &filas {
+                    for (t, _) in f.iter() {
+                        cand.extend([t.x, t.x + t.ancho].into_iter().filter(|x| *x > ga - 1.5 && *x < gb + 1.5));
+                    }
+                }
+                cand.into_iter().filter(|&x| !filas.iter().flatten().any(|(t, _)| t.x < x - 0.3 && t.x + t.ancho > x + 0.3)).min_by(|u, v| (u - medio).abs().total_cmp(&(v - medio).abs()))
+            };
+            let x = libres.iter().max_by(|u, v| (u.1 - u.0).total_cmp(&(v.1 - v.0))).map(|(u, v)| (u + v) / 2.0).or_else(borde).unwrap_or(medio);
+            seps.push(x);
+            huecos.push((ga, gb));
+        }
+    }
+    // Una raya vertical manda sobre el hueco en que cae.
+    for &x in cortes_x {
+        let mut i = 0;
+        while i < seps.len() {
+            if (seps[i] - x).abs() <= 4.0 || x >= huecos[i].0 - 4.0 && x <= huecos[i].1 + 4.0 {
+                seps.remove(i);
+                huecos.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        seps.push(x);
+        huecos.push((x, x));
+    }
+    seps.sort_by(f32::total_cmp);
+    if seps.is_empty() {
+        return None;
+    }
+    let mut xs = vec![caja.x];
+    xs.extend(seps.iter().copied());
+    xs.push(caja.derecha());
+    let ncol = xs.len() - 1;
+    // Una fila con texto largo que cruza columnas es prosa (un pie, un párrafo), no una tabla.
+    let col_de = |x: f32| xs.windows(2).position(|w| x >= w[0] && x < w[1]).unwrap_or(ncol - 1);
+    let mut con_varias = 0;
+    for f in &filas {
+        let mut cols: Vec<usize> = f.iter().map(|(t, _)| col_de(t.x + t.ancho.min(t.letra.tam * 2.0) / 2.0)).collect();
+        cols.sort();
+        cols.dedup();
+        if cols.len() >= 2 {
+            con_varias += 1;
+        }
+        let cruza_largo = f.iter().any(|(t, _)| t.texto.chars().count() > 40 && t.ancho > 0.6 * caja.ancho && seps.iter().any(|s| t.x < s - 1.0 && t.x + t.ancho > s + 1.0));
+        if cruza_largo {
+            return None;
+        }
+    }
+    if con_varias * 10 < filas.len() * 6 {
+        return None;
+    }
+    // Cada columna con algo en al menos dos filas (si no, eran huecos de casualidad).
+    for c in 0..ncol {
+        let llenas = filas.iter().filter(|f| f.iter().any(|(t, _)| col_de(t.x + t.ancho.min(t.letra.tam * 2.0) / 2.0) == c)).count();
+        if llenas < 2.min(filas.len()) {
+            return None;
+        }
+    }
+    // Límites de fila: la raya o el borde de banda que haya entre dos filas, o el punto medio.
+    let mut ys = vec![caja.y];
+    for w in filas.windows(2) {
+        let (a, b) = (abajo(&w[0]), arriba(&w[1]));
+        let base_a = w[0].iter().map(|x| x.1).fold(f32::MIN, f32::max);
+        let base_b = w[1].iter().map(|x| x.1).fold(f32::MAX, f32::min);
+        let corte = cortes_y.iter().copied().filter(|y| *y > base_a - 0.2 * tam && *y < base_b - 0.6 * tam).min_by(|p, q| (p - (a + b) / 2.0).abs().total_cmp(&(q - (a + b) / 2.0).abs()));
+        let y = corte.unwrap_or((a + b) / 2.0).max(ys.last().unwrap() + 0.5);
+        ys.push(y);
+    }
+    ys.push(caja.abajo().max(ys.last().unwrap() + 0.5));
+    // Celdas: una por columna, combinadas donde un texto de la fila cruza la línea.
+    let mut celdas = Vec::new();
+    for (fi, f) in filas.iter().enumerate() {
+        let mut c = 0;
+        while c < ncol {
+            let mut fin = c + 1;
+            // (Un rótulo solo en su fila, «GPT-2 Medium» centrado sobre la tabla, abarca las
+            // columnas; uno entre otros de la cabecera se parte.)
+            while fin < ncol && f.iter().any(|(t, _)| t.x < xs[fin] - 1.0 && t.x + t.ancho > xs[fin] + 1.0 && t.x < xs[c + 1] && (f.len() == 1 || partir_en(t, &[xs[fin]]).is_none())) {
+                fin += 1;
+            }
+            celdas.push((fi, c, 1, fin - c));
+            c = fin;
+        }
+    }
+    Some(TablaCruda { xs, ys, celdas, color, grosor: grosor.clamp(0.25, 3.0) })
+}
+
+// ───────────────────────────── figuras ─────────────────────────────
+
+/// De dónde sale una pieza gráfica de la hoja.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Origen {
+    Dibujo(usize),
+    Seg(usize),
+    Fondo(usize),
+    Imagen(usize),
+}
+
+/// Una figura reconocida: sus piezas gráficas, sus rótulos (índices en los tramos) y su caja.
+#[derive(Debug)]
+struct Figura {
+    caja: Rect,
+    piezas: Vec<Origen>,
+    rotulos: Vec<usize>,
+    /// Las tablas con líneas (vacías de texto) que eran su rejilla.
+    tablas: Vec<usize>,
+}
+
+/// Cuántos trozos no rectos (curvas, diagonales) pinta un elemento: lo que distingue la gráfica
+/// de una figura (curvas de datos, flechas, arcos) de las cajas y rayas de un formulario.
+fn trozos_curvos(e: &Elemento) -> usize {
+    match e {
+        Elemento::Linea { desde, hasta, .. } => usize::from((desde.0 - hasta.0).abs() >= 0.5 && (desde.1 - hasta.1).abs() >= 0.5),
+        Elemento::Trayecto { figuras, .. } => {
+            let mut n = 0;
+            for f in figuras {
+                let mut p = f.inicio;
+                for t in &f.tramos {
+                    match t {
+                        ucx_modelo::TramoTrayecto::Linea(x, y) => {
+                            if (p.0 - x).abs() >= 0.5 && (p.1 - y).abs() >= 0.5 {
+                                n += 1;
+                            }
+                            p = (*x, *y);
+                        }
+                        ucx_modelo::TramoTrayecto::Bezier(_, _, d) => {
+                            n += 1;
+                            p = *d;
+                        }
+                    }
+                }
+            }
+            n
+        }
+        Elemento::Grupo { elementos, .. } | Elemento::Efecto { elementos, .. } => elementos.iter().map(trozos_curvos).sum(),
+        _ => 0,
+    }
+}
+
+/// Las figuras de la hoja: grupos de piezas gráficas cercanas (trazos, rellenos, imágenes) con
+/// curvas o diagonales (una gráfica, un diagrama con flechas) y sus rótulos pequeños (marcas de
+/// los ejes, leyendas, nombres de las cajas). Una figura va entera como un dibujo, rótulos
+/// incluidos: así sus rótulos no se toman por texto del flujo (ni por los rótulos sueltos de un
+/// formulario) y su rejilla no se toma por una tabla.
+fn figuras(r: &Recogido, segs: &[Seg], crudas: &[TablaCruda], hoja: (f32, f32), cuerpo: f32) -> Vec<Figura> {
+    // Las piezas con su caja.
+    let mut piezas: Vec<(Rect, Origen, usize)> = Vec::new();
+    for (i, e) in r.dibujos.iter().enumerate() {
+        piezas.push((caja_elemento(e), Origen::Dibujo(i), trozos_curvos(e)));
+    }
+    for (i, s) in segs.iter().enumerate() {
+        let c = if s.h { Rect::nuevo(s.a, s.pos - 0.5, s.b - s.a, 1.0) } else { Rect::nuevo(s.pos - 0.5, s.a, 1.0, s.b - s.a) };
+        piezas.push((c, Origen::Seg(i), 0));
+    }
+    for (i, (c, _)) in r.fondos.iter().enumerate() {
+        piezas.push((*c, Origen::Fondo(i), 0));
+    }
+    for (i, im) in r.imagenes.iter().enumerate() {
+        piezas.push((im.caja, Origen::Imagen(i), 0));
+    }
+    // Lo que abarca casi toda la hoja (marcos, fondos) no es de ninguna figura.
+    piezas.retain(|(c, _, _)| !(c.ancho > hoja.0 * 0.85 && c.alto > hoja.1 * 0.5) && c.ancho.is_finite() && c.alto.is_finite());
+    if piezas.iter().all(|p| p.2 == 0) {
+        return Vec::new();
+    }
+    // Grupos de piezas a menos de 3 pt (unión por cercanía, barriendo en y).
+    const CERCA: f32 = 3.0;
+    let n = piezas.len();
+    let mut orden: Vec<usize> = (0..n).collect();
+    orden.sort_by(|a, b| piezas[*a].0.y.total_cmp(&piezas[*b].0.y));
+    let mut padre: Vec<usize> = (0..n).collect();
+    fn raiz(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut activos: Vec<usize> = Vec::new();
+    for &i in &orden {
+        let c = piezas[i].0;
+        activos.retain(|&j| piezas[j].0.abajo() + CERCA >= c.y);
+        for &j in &activos {
+            let d = piezas[j].0;
+            if c.x <= d.derecha() + CERCA && d.x <= c.derecha() + CERCA {
+                let (a, b) = (raiz(&mut padre, i), raiz(&mut padre, j));
+                if a != b {
+                    padre[a] = b;
+                }
+            }
+        }
+        activos.push(i);
+    }
+    let mut grupos: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let k = raiz(&mut padre, i);
+        grupos.entry(k).or_default().push(i);
+    }
+    let mut grupos: Vec<Vec<usize>> = grupos.into_values().collect();
+    grupos.sort_by_key(|g| g[0]);
+    // Los grupos cercanos (las cajas de un diagrama separadas por sus flechas, las columnas de
+    // uno) se juntan: hasta 10 pt entre sus cajas.
+    let caja_de = |g: &[usize]| g[1..].iter().fold(piezas[g[0]].0, |c, &i| union(c, piezas[i].0));
+    let mut cajas: Vec<Rect> = grupos.iter().map(|g| caja_de(g)).collect();
+    loop {
+        let mut junto = false;
+        let mut a = 0;
+        while a < grupos.len() {
+            let mut b = a + 1;
+            while b < grupos.len() {
+                let (ca, cb) = (cajas[a], cajas[b]);
+                if ca.x <= cb.derecha() + 10.0 && cb.x <= ca.derecha() + 10.0 && ca.y <= cb.abajo() + 10.0 && cb.y <= ca.abajo() + 10.0 {
+                    let g = grupos.swap_remove(b);
+                    cajas.swap_remove(b);
+                    grupos[a].extend(g);
+                    cajas[a] = union(ca, cb);
+                    junto = true;
+                } else {
+                    b += 1;
+                }
+            }
+            a += 1;
+        }
+        if !junto {
+            break;
+        }
+    }
+
+    let centro = |t: &Tramo, base: f32| (t.x + t.ancho / 2.0, base - t.letra.tam * 0.3);
+    let dentro = |c: &Rect, (x, y): (f32, f32), m: f32| x >= c.x - m && x <= c.derecha() + m && y >= c.y - m && y <= c.abajo() + m;
+    let mut tomados = vec![false; r.tramos.len()];
+    let mut out = Vec::new();
+    for g in grupos {
+        let curvos: usize = g.iter().map(|&i| piezas[i].2).sum();
+        let con_curvas = g.iter().filter(|&&i| piezas[i].2 > 0).count();
+        let imagenes = g.iter().filter(|&&i| matches!(piezas[i].1, Origen::Imagen(_))).count();
+        let caja = caja_de(&g);
+        if caja.ancho < 40.0 || caja.alto < 25.0 {
+            continue;
+        }
+        // Curvas de verdad: varias (una gráfica con su curva y sus flechas, un diagrama) o
+        // muchos trozos. Un solo recuadro redondeado (4 curvas) o una casilla no lo son.
+        let grafica = con_curvas >= 2 && curvos >= 6 || curvos >= 24;
+        // Una imagen (una gráfica pegada como foto) cuenta si lleva rótulos alrededor (se mira
+        // después, con los rótulos).
+        if !grafica && imagenes == 0 {
+            continue;
+        }
+        // Los rótulos: lo de dentro de la caja, y lo pequeño y corto pegado por fuera (las
+        // marcas de los ejes, sus títulos), en dos pasadas (las marcas y, tras ellas, el título).
+        let mut rotulos: Vec<usize> = Vec::new();
+        let mut grandes = 0usize;
+        let mut letras = 0usize;
+        for (i, (t, base)) in r.tramos.iter().enumerate() {
+            if !tomados[i] && dentro(&caja, centro(t, *base), 0.0) {
+                let n = t.texto.trim().chars().count();
+                letras += n;
+                if t.letra.tam >= 0.9 * cuerpo {
+                    grandes += n;
+                }
+                rotulos.push(i);
+            }
+        }
+        // Prosa dentro (un recuadro redondeado con texto, una fórmula grande con sus
+        // delimitadores dibujados): no es una figura.
+        if grandes > 150 || letras > 0 && grandes * 10 > letras * 6 && curvos < 24 && imagenes == 0 {
+            continue;
+        }
+        let mut total = caja;
+        for (i, _) in rotulos.iter().map(|&i| (i, ())) {
+            let (t, base) = &r.tramos[i];
+            total = union(total, Rect::nuevo(t.x, base - t.letra.tam * 0.8, t.ancho, t.letra.tam));
+        }
+        for _ in 0..2 {
+            let antes = rotulos.len();
+            for (i, (t, base)) in r.tramos.iter().enumerate() {
+                if tomados[i] || rotulos.contains(&i) {
+                    continue;
+                }
+                let corto = t.texto.trim().chars().count() <= 30;
+                let pequeno = t.letra.tam <= 0.8 * cuerpo;
+                let margen = 1.2 * t.letra.tam + 2.0;
+                let caja_t = Rect::nuevo(t.x, base - t.letra.tam * 0.8, t.ancho, t.letra.tam);
+                let cerca = caja_t.x <= total.derecha() + margen && total.x <= caja_t.derecha() + margen && caja_t.y <= total.abajo() + margen && total.y <= caja_t.abajo() + margen;
+                if corto && pequeno && cerca {
+                    rotulos.push(i);
+                }
+            }
+            for &i in &rotulos[antes..] {
+                let (t, base) = &r.tramos[i];
+                total = union(total, Rect::nuevo(t.x, base - t.letra.tam * 0.8, t.ancho, t.letra.tam));
+            }
+            if rotulos.len() == antes {
+                break;
+            }
+        }
+        // Una imagen sin trazos es una figura si lleva varios rótulos pequeños (las marcas de
+        // los ejes de una gráfica); una foto sola, o con un pie, sigue siendo una imagen.
+        if !grafica && rotulos.iter().filter(|&&i| r.tramos[i].0.letra.tam <= 0.8 * cuerpo && r.tramos[i].0.texto.trim().chars().count() <= 30).count() < 3 {
+            continue;
+        }
+        // Las tablas con líneas de dentro: si llevan texto en sus celdas son tablas de verdad
+        // (y esto no es una figura); si no, eran la rejilla de la gráfica.
+        let mut tablas = Vec::new();
+        let mut es_tabla = false;
+        for (ti, tc) in crudas.iter().enumerate() {
+            let tcaja = Rect::nuevo(tc.xs[0], tc.ys[0], tc.xs.last().unwrap() - tc.xs[0], tc.ys.last().unwrap() - tc.ys[0]);
+            if solapa(&tcaja, &total) <= 0.0 {
+                continue;
+            }
+            let con_texto = tc
+                .celdas
+                .iter()
+                .filter(|&&(f, c, nf, nc)| {
+                    let cel = Rect::nuevo(tc.xs[c], tc.ys[f], tc.xs[c + nc] - tc.xs[c], tc.ys[f + nf] - tc.ys[f]);
+                    r.tramos.iter().any(|(t, b)| dentro(&cel, centro(t, *b), 0.0))
+                })
+                .count();
+            // Una curva ancha dentro (la de una gráfica con su marco y su rejilla) dice que no
+            // es una tabla aunque la leyenda caiga en alguna «celda».
+            let curva_ancha = g.iter().any(|&i| piezas[i].2 > 0 && piezas[i].0.ancho >= 0.3 * tcaja.ancho && solapa(&piezas[i].0, &tcaja) > 0.0);
+            if con_texto * 10 >= tc.celdas.len() * 3 && con_texto >= 3 && !curva_ancha {
+                es_tabla = true;
+            }
+            tablas.push(ti);
+        }
+        if es_tabla {
+            continue;
+        }
+        for &i in &rotulos {
+            tomados[i] = true;
+        }
+        out.push(Figura { caja: total, piezas: g.iter().map(|&i| piezas[i].1).collect(), rotulos, tablas });
+    }
+    out
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    Rect::nuevo(x0, y0, a.derecha().max(b.derecha()) - x0, a.abajo().max(b.abajo()) - y0)
+}
+
 // ───────────────────────────── renglones ─────────────────────────────
 
 /// Junta los tramos en renglones (misma línea base) y parte cada renglón en piezas donde hay
 /// un hueco grande (columnas, tabulaciones).
-fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
+fn renglones(tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
+    renglones_con(tramos, &[])
+}
+
+/// Los canales entre columnas de la hoja: franjas verticales (de 6 pt o más, por el centro de
+/// la hoja) que casi ningún renglón cruza y con mucho texto a los dos lados. Un renglón que pasa
+/// por encima de uno se parte ahí aunque el hueco sea estrecho (las columnas de un artículo de
+/// ACL van a 0,6 cm, menos de lo que separa dos piezas de un renglón).
+fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
+    if !(ancho.is_finite() && ancho > 50.0) || tramos.len() < 40 {
+        return Vec::new();
+    }
+    let n = ancho.ceil() as usize + 1;
+    // Por cada x, cuántos renglones (líneas base distintas) la cubren.
+    let mut bases: Vec<(f32, f32, f32)> = tramos.iter().map(|(t, b)| (*b, t.x, t.x + t.ancho)).collect();
+    bases.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cubre = vec![0u32; n];
+    let mut lineas = 0u32;
+    let mut i = 0;
+    while i < bases.len() {
+        let mut j = i;
+        while j < bases.len() && bases[j].0 - bases[i].0 < 1.0 {
+            j += 1;
+        }
+        let mut marca = vec![false; n];
+        for &(_, x0, x1) in &bases[i..j] {
+            let (a, b) = (x0.max(0.0) as usize, (x1.max(0.0) as usize).min(n - 1));
+            for m in marca.iter_mut().take(b + 1).skip(a) {
+                *m = true;
+            }
+        }
+        for (c, m) in cubre.iter_mut().zip(&marca) {
+            *c += u32::from(*m);
+        }
+        lineas += 1;
+        i = j;
+    }
+    if lineas < 20 {
+        return Vec::new();
+    }
+    let vacio = (lineas / 20).max(2);
+    let lleno = lineas * 3 / 10;
+    let mut out = Vec::new();
+    let mut x = (ancho * 0.25) as usize;
+    let fin = ((ancho * 0.75) as usize).min(n - 1);
+    while x < fin {
+        if cubre[x] > vacio {
+            x += 1;
+            continue;
+        }
+        let a = x;
+        while x < fin && cubre[x] <= vacio {
+            x += 1;
+        }
+        let b = x;
+        let izq = cubre[a.saturating_sub(4)..a].iter().copied().max().unwrap_or(0);
+        let der = cubre[b..(b + 4).min(n)].iter().copied().max().unwrap_or(0);
+        if b - a >= 6 && izq >= lleno && der >= lleno {
+            out.push((a as f32, b as f32));
+        }
+    }
+    out
+}
+
+fn renglones_con(mut tramos: Vec<(Tramo, f32)>, canales: &[(f32, f32)]) -> Vec<Renglon> {
     tramos.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.x.total_cmp(&b.0.x)));
     let mut lineas: Vec<(f32, Vec<(Tramo, f32)>)> = Vec::new();
     for (t, base) in tramos {
@@ -377,6 +1105,13 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
             let tam_l = ts.iter().map(|x| x.0.letra.tam).fold(0.0, f32::max);
             let tol = 0.3 * t.letra.tam.min(tam_l).max(1.0);
             let d = base - b;
+            // Si el renglón empezó por un exponente («ᴸ» de «Adapterᴸ (0.37M)»), lo de la
+            // letra mayor también vale como su base.
+            let b_mayor = ts.iter().max_by(|x, y| x.0.letra.tam.total_cmp(&y.0.letra.tam)).map(|x| x.1).unwrap_or(*b);
+            if (base - b_mayor).abs() <= tol && (t.letra.tam - tam_l).abs() < 0.05 * tam_l && !ts.iter().any(|(o, _)| t.x < o.x + o.ancho - 1.5 && o.x < t.x + t.ancho - 1.5) {
+                mejor = Some(i);
+                break;
+            }
             let solapa_x = ts.iter().any(|(o, _)| t.x < o.x + o.ancho - 1.5 && o.x < t.x + t.ancho - 1.5);
             if solapa_x && d.abs() > 0.05 * t.letra.tam {
                 continue;
@@ -468,7 +1203,8 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
             t.sube = base - b;
             let hueco = t.x - fin;
             let tam = t.letra.tam.max(tam_p);
-            if !pieza.is_empty() && hueco > 1.6 * tam.max(4.0) {
+            let en_canal = hueco > 0.5 * tam && canales.iter().any(|c| fin <= c.0 + 1.0 && t.x >= c.1 - 1.0);
+            if !pieza.is_empty() && (hueco > 1.6 * tam.max(4.0) || en_canal) {
                 out.push(cerrar_renglon(std::mem::take(&mut pieza), base));
                 tam_p = 0.0;
             } else if let Some(u) = pieza.last_mut()
@@ -497,6 +1233,40 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
     }
     out.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.caja.x.total_cmp(&b.caja.x)));
     out
+}
+
+/// En una celda, un trozo suelto que queda a media altura junto a otros renglones (el «×2» a la
+/// derecha de una matriz de dos renglones) va en el renglón más cercano: en Word cada renglón de
+/// una celda ocupa su alto entero y la fila crecería.
+fn juntar_superpuestos(mut rs: Vec<Renglon>) -> Vec<Renglon> {
+    let mut i = 0;
+    while i < rs.len() {
+        let r = &rs[i];
+        let largo = |x: &Renglon| x.tramos.iter().map(|t| t.texto.chars().count()).sum::<usize>();
+        let destino = (0..rs.len())
+            .filter(|&j| {
+                let q = &rs[j];
+                let tam = tam_renglon(q).max(tam_renglon(r));
+                j != i && largo(q) >= largo(r) && (q.base - r.base).abs() > 0.05 * tam && (q.base - r.base).abs() < 0.75 * tam && (r.caja.x >= q.caja.derecha() || r.caja.derecha() <= q.caja.x)
+            })
+            .min_by(|&a, &b| (rs[a].base - r.base).abs().total_cmp(&(rs[b].base - r.base).abs()));
+        match destino {
+            Some(j) => {
+                let r = rs.remove(i);
+                let j = if j > i { j - 1 } else { j };
+                let q = &mut rs[j];
+                q.tramos.extend(r.tramos);
+                q.tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let x0 = q.caja.x.min(r.caja.x);
+                let x1 = q.caja.derecha().max(r.caja.derecha());
+                q.caja.x = x0;
+                q.caja.ancho = x1 - x0;
+                i = 0;
+            }
+            None => i += 1,
+        }
+    }
+    rs
 }
 
 fn mismo_formato(a: &Tramo, b: &Tramo) -> bool {
@@ -707,7 +1477,8 @@ fn rotulo_de_lista(texto: &str) -> Option<(String, bool)> {
     let cuerpo = r.trim_start_matches('(').trim_end_matches(['.', ')']);
     let termina = r.ends_with('.') || r.ends_with(')');
     if termina && !cuerpo.is_empty() {
-        let num = cuerpo.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        // (Hasta tres cifras: «1983.» al principio de un renglón es un año, no un número de lista.)
+        let num = cuerpo.split('.').all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()));
         let letra = cuerpo.len() == 1 && cuerpo.chars().all(|c| c.is_ascii_alphabetic());
         let romano = cuerpo.len() <= 4 && cuerpo.chars().all(|c| "ivxlcIVXLC".contains(c));
         if num || letra || romano {
@@ -945,28 +1716,112 @@ fn hoja_enderezada(p: &Pagina) -> Option<Pagina> {
     let esquinas = [rt(0.0, 0.0), rt(w, 0.0), rt(0.0, h), rt(w, h)];
     let mx = esquinas.iter().map(|e| e.0).fold(f32::MAX, f32::min);
     let my = esquinas.iter().map(|e| e.1).fold(f32::MAX, f32::min);
-    let elementos = girados
-        .into_iter()
-        .filter(|(g, _)| *g == q)
-        .map(|(_, mut t)| {
-            let (x, y) = rt(t.x, t.y);
-            t.x = x - mx;
-            t.y = y - my;
-            Elemento::Texto(t)
-        })
-        .collect();
+    // Lo que no es texto girado (rayas, cajas, imágenes, trayectos, el texto que iba derecho)
+    // también se gira, para que las tablas, las figuras y los fondos sigan con su texto.
+    let mut elementos = Vec::new();
+    enderezar(&p.elementos, [a, c, b, d, -mx, -my], &mut elementos);
+    elementos.extend(girados.into_iter().filter(|(g, _)| *g == q).map(|(_, mut t)| {
+        let (x, y) = rt(t.x, t.y);
+        t.x = x - mx;
+        t.y = y - my;
+        Elemento::Texto(t)
+    }));
     let (ancho, alto) = if q[0] == 0 { (h, w) } else { (w, h) };
     Some(Pagina { ancho, alto, fondo: p.fondo.clone(), elementos, numero: p.numero })
 }
 
-fn analizar_hoja(p: &Pagina, cuerpo: f32) -> HojaFlujo {
-    if let Some(derecha) = hoja_enderezada(p) {
-        return analizar_hoja_recta(&derecha, cuerpo);
-    }
-    analizar_hoja_recta(p, cuerpo)
+/// La transformada `m` seguida de `n` (primero `m`, luego `n`), en la forma `[a, b, c, d, e, f]`.
+fn componer(n: [f32; 6], m: [f32; 6]) -> [f32; 6] {
+    [
+        n[0] * m[0] + n[2] * m[1],
+        n[1] * m[0] + n[3] * m[1],
+        n[0] * m[2] + n[2] * m[3],
+        n[1] * m[2] + n[3] * m[3],
+        n[0] * m[4] + n[2] * m[5] + n[4],
+        n[1] * m[4] + n[3] * m[5] + n[5],
+    ]
 }
 
-fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
+/// Los elementos de una hoja que se lee girada, llevados con `m` al marco derecho, salvo los
+/// textos que ya van derechos en ese marco (los que [`textos_girados`] sacó). Las rayas, cajas
+/// y trayectos se giran de verdad (así siguen siendo tablas y figuras); el texto y las imágenes
+/// que quedan girados van en un grupo con su transformada.
+fn enderezar(els: &[Elemento], m: [f32; 6], out: &mut Vec<Elemento>) {
+    let recto = (m[0] - 1.0).abs() < 1e-3 && m[1].abs() < 1e-3 && m[2].abs() < 1e-3 && (m[3] - 1.0).abs() < 1e-3;
+    let giro_recto = [m[0], m[1], m[2], m[3]].iter().all(|v| v.abs() < 1e-3 || (v.abs() - 1.0).abs() < 1e-3);
+    let p = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    for e in els {
+        match e {
+            // Los textos que quedan derechos ya están; los demás, girados en un grupo.
+            Elemento::Texto(_) => {
+                if !recto {
+                    out.push(Elemento::Grupo { transformada: m, recorte: None, elementos: vec![e.clone()] });
+                }
+            }
+            Elemento::Linea { desde, hasta, trazo } => out.push(Elemento::Linea { desde: p(desde.0, desde.1), hasta: p(hasta.0, hasta.1), trazo: *trazo }),
+            Elemento::Rect { rect, relleno, borde } if giro_recto => {
+                let (x0, y0) = p(rect.x, rect.y);
+                let (x1, y1) = p(rect.derecha(), rect.abajo());
+                out.push(Elemento::Rect { rect: Rect::nuevo(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs()), relleno: relleno.clone(), borde: *borde });
+            }
+            Elemento::Trayecto { figuras, relleno, borde } => {
+                let mut figuras = figuras.clone();
+                for f in &mut figuras {
+                    f.inicio = p(f.inicio.0, f.inicio.1);
+                    for t in &mut f.tramos {
+                        match t {
+                            ucx_modelo::TramoTrayecto::Linea(x, y) => (*x, *y) = p(*x, *y),
+                            ucx_modelo::TramoTrayecto::Bezier(a, b, c) => {
+                                *a = p(a.0, a.1);
+                                *b = p(b.0, b.1);
+                                *c = p(c.0, c.1);
+                            }
+                        }
+                    }
+                }
+                out.push(Elemento::Trayecto { figuras, relleno: relleno.clone(), borde: *borde });
+            }
+            Elemento::Imagen { .. } | Elemento::Rect { .. } => {
+                if recto {
+                    let mut e = e.clone();
+                    e.trasladar(m[4], m[5]);
+                    out.push(e);
+                } else {
+                    out.push(Elemento::Grupo { transformada: m, recorte: None, elementos: vec![e.clone()] });
+                }
+            }
+            Elemento::Grupo { transformada, recorte, elementos } => {
+                let n = componer(m, *transformada);
+                let n_recto = (n[0] - 1.0).abs() < 1e-3 && n[1].abs() < 1e-3 && n[2].abs() < 1e-3 && (n[3] - 1.0).abs() < 1e-3;
+                if n_recto {
+                    // (Sin su recorte: sus textos ya salieron como texto derecho.)
+                    enderezar(elementos, n, out);
+                } else {
+                    out.push(Elemento::Grupo { transformada: n, recorte: *recorte, elementos: elementos.clone() });
+                }
+            }
+            Elemento::Efecto { efectos, elementos } => {
+                let mut dentro = Vec::new();
+                enderezar(elementos, m, &mut dentro);
+                if !dentro.is_empty() {
+                    out.push(Elemento::Efecto { efectos: efectos.clone(), elementos: dentro });
+                }
+            }
+        }
+    }
+}
+
+fn analizar_hoja(p: &Pagina, cuerpo: f32) -> HojaFlujo {
+    let mut h = match hoja_enderezada(p) {
+        Some(derecha) => analizar_hoja_recta(&derecha, cuerpo),
+        None => analizar_hoja_recta(p, cuerpo),
+    };
+    // Las fórmulas (aparte y en línea), sobre la hoja ya analizada: ver `formulas.rs`.
+    crate::formulas::reconocer(&mut h);
+    h
+}
+
+fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     let mut r = Recogido::default();
     recoger(&p.elementos, 0.0, 0.0, p.ancho, p.alto, &mut r);
     let fondo = match &p.fondo {
@@ -986,10 +1841,94 @@ fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
             }
         }
     }
-    let segs: Vec<Seg> = segs.into_iter().zip(usados).filter(|(_, u)| !u).map(|(s, _)| s).collect();
+    let mut segs: Vec<Seg> = segs.into_iter().zip(usados).filter(|(_, u)| !u).map(|(s, _)| s).collect();
 
-    // 2. Tablas con líneas, y el texto que cae en sus celdas.
-    let crudas = tablas_con_lineas(&segs);
+    // 2. Tablas con líneas y figuras (una gráfica con su rejilla y sus rótulos va entera como
+    //    un dibujo; su rejilla no es una tabla), y el texto que cae en las celdas.
+    let mut crudas = tablas_con_lineas(&segs);
+    let figs = figuras(&r, &segs, &crudas, (p.ancho, p.alto), cuerpo);
+    let mut dibujos_figura: Vec<Dibujo> = Vec::new();
+    if !figs.is_empty() {
+        let mut fuera = (vec![false; r.dibujos.len()], vec![false; segs.len()], vec![false; r.fondos.len()], vec![false; r.imagenes.len()], vec![false; r.tramos.len()], vec![false; crudas.len()]);
+        for f in &figs {
+            let mut els: Vec<Elemento> = Vec::new();
+            for o in &f.piezas {
+                match *o {
+                    Origen::Dibujo(i) => {
+                        fuera.0[i] = true;
+                        els.push(r.dibujos[i].clone());
+                    }
+                    Origen::Seg(i) => {
+                        fuera.1[i] = true;
+                        let s = segs[i];
+                        let (desde, hasta) = if s.h { ((s.a, s.pos), (s.b, s.pos)) } else { ((s.pos, s.a), (s.pos, s.b)) };
+                        els.push(Elemento::Linea { desde, hasta, trazo: ucx_modelo::Trazo::solido(s.color, s.grosor) });
+                    }
+                    Origen::Fondo(i) => {
+                        fuera.2[i] = true;
+                        let (rc, c) = r.fondos[i];
+                        els.push(Elemento::Rect { rect: rc, relleno: Some(Relleno::Solido(c)), borde: None });
+                    }
+                    Origen::Imagen(i) => {
+                        fuera.3[i] = true;
+                        let im = &r.imagenes[i];
+                        els.push(Elemento::Imagen { id: im.id.clone(), rect: im.caja, recorte: None, opacidad: 1.0 });
+                    }
+                }
+            }
+            for &i in &f.rotulos {
+                fuera.4[i] = true;
+                els.push(Elemento::Texto(r.textos[i].clone()));
+            }
+            for &i in &f.tablas {
+                fuera.5[i] = true;
+            }
+            if std::env::var_os("UCX_DEPURAR").is_some() {
+                eprintln!("figura {:?}: {} piezas, {} rótulos, {} rejillas", f.caja, f.piezas.len(), f.rotulos.len(), f.tablas.len());
+            }
+            dibujos_figura.push(Dibujo { caja: f.caja, elementos: els });
+        }
+        fn quitar<T>(v: &mut Vec<T>, f: &[bool]) {
+            let mut i = 0;
+            v.retain(|_| {
+                i += 1;
+                !f[i - 1]
+            });
+        }
+        quitar(&mut r.dibujos, &fuera.0);
+        quitar(&mut segs, &fuera.1);
+        quitar(&mut r.fondos, &fuera.2);
+        quitar(&mut r.imagenes, &fuera.3);
+        quitar(&mut r.tramos, &fuera.4);
+        quitar(&mut r.textos, &fuera.4);
+        quitar(&mut crudas, &fuera.5);
+    }
+    let ocupado: Vec<Rect> = crudas.iter().map(|t| t.caja()).chain(dibujos_figura.iter().map(|d| d.caja)).collect();
+    let sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado);
+    // Los textos de una fila escritos de una vez por encima de varias columnas, partidos.
+    if !sin_rejilla.is_empty() {
+        let mut partidos = Vec::with_capacity(r.tramos.len());
+        for (t, b) in std::mem::take(&mut r.tramos) {
+            let cy = b - t.letra.tam * 0.3;
+            // Las líneas de columna de su fila que no quedan dentro de una celda combinada.
+            let mut cortes: Vec<f32> = Vec::new();
+            for tc in sin_rejilla.iter().filter(|tc| cy > tc.ys[0] && cy < *tc.ys.last().unwrap()) {
+                let fila = tc.ys.windows(2).position(|w| cy >= w[0] && cy < w[1]).unwrap_or(0);
+                for k in 1..tc.xs.len() - 1 {
+                    if !tc.celdas.iter().any(|&(f, c, _, nc)| f == fila && c < k && c + nc > k) {
+                        cortes.push(tc.xs[k]);
+                    }
+                }
+            }
+            match partir_en(&t, &cortes) {
+                Some(v) => partidos.extend(v.into_iter().map(|u| (u, b))),
+                None => partidos.push((t, b)),
+            }
+        }
+        r.tramos = partidos;
+        r.textos.clear();
+    }
+    crudas.extend(sin_rejilla);
     let mut tablas: Vec<Tabla> = Vec::new();
     let mut tramos_libres: Vec<(Tramo, f32)> = Vec::new();
     let mut en_tabla: Vec<Vec<Vec<(Tramo, f32)>>> = crudas.iter().map(|t| vec![Vec::new(); t.celdas.len()]).collect();
@@ -1014,9 +1953,15 @@ fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         let mut celdas = Vec::new();
         for (ci, &(f, c, nf, nc)) in tc.celdas.iter().enumerate() {
             let col = (tc.xs[c], tc.xs[c + nc]);
-            let rs = renglones(std::mem::take(&mut en_tabla[ti][ci]));
+            let crudos = std::mem::take(&mut en_tabla[ti][ci]);
+            let rs = juntar_superpuestos(renglones(crudos));
             let b = BloqueTexto::de(rs);
-            let ps = if b.renglones.is_empty() { Vec::new() } else { parrafos(&b, col) };
+            let mut ps = if b.renglones.is_empty() { Vec::new() } else { parrafos(&b, col) };
+            // En una celda, «8.» es el número de la fila, no una lista de Word (que lo
+            // escribiría con su propia letra y su sangría).
+            for p in &mut ps {
+                p.lista = None;
+            }
             // Fondo de la celda: un relleno que la cubre.
             let caja = Rect::nuevo(col.0, tc.ys[f], col.1 - col.0, tc.ys[f + nf] - tc.ys[f]);
             let fondo = r.fondos.iter().find(|(fr, _)| fr.x <= caja.x + 2.0 && fr.derecha() >= caja.derecha() - 2.0 && fr.y <= caja.y + 2.0 && fr.abajo() >= caja.abajo() - 2.0).map(|x| x.1);
@@ -1046,7 +1991,8 @@ fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     // 3. Renglones, bloques y bandas del texto libre. Las tablas y las imágenes del flujo
     //    entran en las bandas como un bloque más: así una tabla o una foto en una columna (o
     //    junto a una) deja las columnas como están y va en la suya.
-    let rs = renglones(tramos_libres);
+    let canales = canales(&tramos_libres, p.ancho);
+    let rs = renglones_con(tramos_libres, &canales);
     let mut objetos: Vec<Option<Bloque>> = Vec::new();
     let mut flotantes: Vec<Bloque> = Vec::new();
     for mut im in std::mem::take(&mut r.imagenes) {
@@ -1229,6 +2175,9 @@ fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     for d in agrupar_dibujos(resto) {
         flotantes.push(Bloque::Dibujo(d));
     }
+    for d in dibujos_figura {
+        flotantes.push(Bloque::Dibujo(d));
+    }
 
     // 6. Espacio antes de cada bloque (exacto, desde lo anterior de su columna).
     for f in &mut franjas {
@@ -1335,52 +2284,55 @@ fn en_alguna_tabla(s: &Seg, franjas: &[Franja]) -> bool {
     })
 }
 
-/// Junta lo vectorial que está cerca en dibujos (un logotipo, un diagrama).
-fn agrupar_dibujos(els: Vec<Elemento>) -> Vec<Dibujo> {
-    let caja_de = |e: &Elemento| -> Rect {
-        match e {
-            Elemento::Rect { rect, .. } | Elemento::Imagen { rect, .. } => *rect,
-            Elemento::Linea { desde, hasta, .. } => {
-                let x0 = desde.0.min(hasta.0);
-                let y0 = desde.1.min(hasta.1);
-                Rect::nuevo(x0, y0, (desde.0 - hasta.0).abs().max(0.5), (desde.1 - hasta.1).abs().max(0.5))
-            }
-            Elemento::Trayecto { figuras, .. } => {
-                let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for f in figuras {
-                    let mut ver = |p: (f32, f32)| {
-                        c = (c.0.min(p.0), c.1.min(p.1), c.2.max(p.0), c.3.max(p.1));
-                    };
-                    ver(f.inicio);
-                    for t in &f.tramos {
-                        match t {
-                            ucx_modelo::TramoTrayecto::Linea(x, y) => ver((*x, *y)),
-                            ucx_modelo::TramoTrayecto::Bezier(a, b, d) => {
-                                ver(*a);
-                                ver(*b);
-                                ver(*d);
-                            }
+/// La caja de un elemento en la hoja.
+fn caja_elemento(e: &Elemento) -> Rect {
+    match e {
+        Elemento::Rect { rect, .. } | Elemento::Imagen { rect, .. } => *rect,
+        Elemento::Linea { desde, hasta, .. } => {
+            let x0 = desde.0.min(hasta.0);
+            let y0 = desde.1.min(hasta.1);
+            Rect::nuevo(x0, y0, (desde.0 - hasta.0).abs().max(0.5), (desde.1 - hasta.1).abs().max(0.5))
+        }
+        Elemento::Trayecto { figuras, .. } => {
+            let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for f in figuras {
+                let mut ver = |p: (f32, f32)| {
+                    c = (c.0.min(p.0), c.1.min(p.1), c.2.max(p.0), c.3.max(p.1));
+                };
+                ver(f.inicio);
+                for t in &f.tramos {
+                    match t {
+                        ucx_modelo::TramoTrayecto::Linea(x, y) => ver((*x, *y)),
+                        ucx_modelo::TramoTrayecto::Bezier(a, b, d) => {
+                            ver(*a);
+                            ver(*b);
+                            ver(*d);
                         }
                     }
                 }
-                if c.0 > c.2 { Rect::default() } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
             }
-            Elemento::Grupo { transformada: m, elementos, .. } => {
-                // La caja de lo de dentro, transformada (sus cuatro esquinas).
-                let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for e in elementos {
-                    let r = caja_simple(e);
-                    for (x, y) in [(r.x, r.y), (r.derecha(), r.y), (r.x, r.abajo()), (r.derecha(), r.abajo())] {
-                        let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
-                        c = (c.0.min(tx), c.1.min(ty), c.2.max(tx), c.3.max(ty));
-                    }
-                }
-                if c.0 > c.2 { Rect::nuevo(m[4], m[5], 1.0, 1.0) } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
-            }
-            Elemento::Texto(t) => Rect::nuevo(t.x, t.y - t.letra.tam, t.ancho, t.letra.tam),
-            Elemento::Efecto { .. } => Rect::default(),
+            if c.0 > c.2 { Rect::default() } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
         }
-    };
+        Elemento::Grupo { transformada: m, elementos, .. } => {
+            // La caja de lo de dentro, transformada (sus cuatro esquinas).
+            let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for e in elementos {
+                let r = caja_simple(e);
+                for (x, y) in [(r.x, r.y), (r.derecha(), r.y), (r.x, r.abajo()), (r.derecha(), r.abajo())] {
+                    let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                    c = (c.0.min(tx), c.1.min(ty), c.2.max(tx), c.3.max(ty));
+                }
+            }
+            if c.0 > c.2 { Rect::nuevo(m[4], m[5], 1.0, 1.0) } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
+        }
+        Elemento::Texto(t) => Rect::nuevo(t.x, t.y - t.letra.tam, t.ancho, t.letra.tam),
+        Elemento::Efecto { .. } => Rect::default(),
+    }
+}
+
+/// Junta lo vectorial que está cerca en dibujos (un logotipo, un diagrama).
+fn agrupar_dibujos(els: Vec<Elemento>) -> Vec<Dibujo> {
+    let caja_de = caja_elemento;
     let mut ds: Vec<Dibujo> = Vec::new();
     for e in els {
         let c = caja_de(&e);
@@ -1638,6 +2590,246 @@ mod pruebas {
         let ps: Vec<&Parrafo> = d.hojas[0].bloques().filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).collect();
         // Ningún tramo de 8 pt queda subido o bajado como índice del de 100 pt.
         assert!(ps.iter().flat_map(|p| p.renglones.iter()).flat_map(|r| r.tramos.iter()).all(|t| t.sube.abs() < 0.5));
+    }
+
+    fn tablas_de(d: &Documento) -> Vec<Tabla> {
+        d.hojas.iter().flat_map(|h| h.bloques()).filter_map(|b| if let Bloque::Tabla(t) = b { Some(t.clone()) } else { None }).collect()
+    }
+
+    fn raya(x0: f32, y0: f32, x1: f32, y1: f32) -> Elemento {
+        Elemento::Linea { desde: (x0, y0), hasta: (x1, y1), trazo: ucx_modelo::Trazo::solido(Color::NEGRO, 0.5) }
+    }
+
+    /// Una curva de datos: una quebrada de muchos trozos en diagonal.
+    fn curva(x0: f32, y0: f32, n: usize, paso: f32) -> Elemento {
+        let tramos = (1..=n).map(|i| ucx_modelo::TramoTrayecto::Linea(x0 + i as f32 * paso, y0 - ((i % 3) as f32) * 4.0 - i as f32)).collect();
+        Elemento::Trayecto {
+            figuras: vec![ucx_modelo::Figura { inicio: (x0, y0), tramos, cerrada: false, rellenar: false, trazar: true, ..Default::default() }],
+            relleno: None,
+            borde: Some(ucx_modelo::Trazo::solido(Color::NEGRO, 0.8)),
+        }
+    }
+
+    /// Un párrafo de cuerpo (renglones largos a 10 pt) a partir de `y`.
+    fn cuerpo_de_texto(p: &mut Pagina, x: f32, y: f32, n: usize) {
+        for i in 0..n {
+            p.elementos.push(texto(x, y + i as f32 * 12.0, &format!("renglón {i} de un párrafo corriente del cuerpo"), 10.0));
+        }
+    }
+
+    #[test]
+    fn una_grafica_con_sus_rotulos_es_una_sola_figura() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        cuerpo_de_texto(&mut p, 72.0, 100.0, 8);
+        // Ejes, rejilla, dos curvas y las marcas de los ejes (rótulos de 6 pt).
+        p.elementos.push(raya(100.0, 400.0, 300.0, 400.0));
+        p.elementos.push(raya(100.0, 250.0, 100.0, 400.0));
+        for k in 1..5 {
+            p.elementos.push(raya(100.0, 400.0 - k as f32 * 30.0, 300.0, 400.0 - k as f32 * 30.0));
+        }
+        p.elementos.push(curva(105.0, 390.0, 30, 6.0));
+        p.elementos.push(curva(105.0, 380.0, 30, 6.0));
+        for k in 0..5 {
+            p.elementos.push(texto(88.0, 402.0 - k as f32 * 30.0, &format!("{}", k * 10), 6.0));
+            p.elementos.push(texto(100.0 + k as f32 * 50.0, 410.0, &format!("{}", k), 6.0));
+        }
+        p.elementos.push(texto(260.0, 300.0, "56-layer", 6.0));
+        p.elementos.push(texto(72.0, 440.0, "Figure 1. Training error (left) and test error (right).", 9.0));
+        let d = analizar(&hojas_de(p));
+        let t = d.texto();
+        assert!(!t.contains("56-layer") && !t.contains("\n30\n"), "{t}");
+        assert!(t.contains("Figure 1."));
+        let figura = d.hojas[0].flotantes.iter().find_map(|b| if let Bloque::Dibujo(x) = b { x.elementos.iter().any(|e| matches!(e, Elemento::Texto(_))).then_some(x) } else { None });
+        let figura = figura.expect("una figura con sus rótulos");
+        assert!(figura.caja.x < 90.0 && figura.caja.abajo() > 409.0, "{:?}", figura.caja);
+        // La rejilla de la gráfica no es una tabla.
+        assert!(tablas_de(&d).is_empty());
+    }
+
+    #[test]
+    fn un_formulario_con_cajas_no_es_una_figura() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let t = ucx_modelo::Trazo::solido(Color::NEGRO, 0.5);
+        for i in 0..10 {
+            let y = 100.0 + i as f32 * 20.0;
+            p.elementos.push(Elemento::Rect { rect: Rect::nuevo(60.0, y, 200.0, 16.0), relleno: None, borde: Some(t) });
+            p.elementos.push(texto(64.0, y + 11.0, &format!("Casilla {i}"), 7.0));
+        }
+        let d = analizar(&hojas_de(p));
+        assert!(d.texto().contains("Casilla 9"));
+    }
+
+    /// Una tabla de un artículo: rótulos y números a 9 pt en tres columnas a partir de `y`.
+    fn filas_de_tabla(p: &mut Pagina, y: f32, filas: usize) -> Vec<f32> {
+        let mut bases = Vec::new();
+        p.elementos.push(texto(100.0, y, "Model", 9.0));
+        p.elementos.push(texto(220.0, y, "BLEU", 9.0));
+        p.elementos.push(texto(300.0, y, "Cost", 9.0));
+        bases.push(y);
+        for i in 0..filas {
+            let b = y + 16.0 + i as f32 * 11.0;
+            p.elementos.push(texto(100.0, b, &format!("Modelo {i}"), 9.0));
+            p.elementos.push(texto(220.0, b, &format!("{}.{}", 20 + i, i), 9.0));
+            p.elementos.push(texto(300.0, b, &format!("{}·10", i + 1), 9.0));
+            bases.push(b);
+        }
+        bases
+    }
+
+    #[test]
+    fn una_tabla_de_rayas_horizontales_es_una_tabla() {
+        // booktabs: raya arriba, bajo la cabecera y abajo; ninguna vertical.
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        cuerpo_de_texto(&mut p, 72.0, 100.0, 6);
+        let bases = filas_de_tabla(&mut p, 220.0, 4);
+        p.elementos.push(raya(95.0, 210.0, 340.0, 210.0));
+        p.elementos.push(raya(95.0, 225.0, 340.0, 225.0));
+        p.elementos.push(raya(95.0, bases.last().unwrap() + 5.0, 340.0, bases.last().unwrap() + 5.0));
+        let d = analizar(&hojas_de(p));
+        let ts = tablas_de(&d);
+        assert_eq!(ts.len(), 1, "{}", d.texto());
+        let t = &ts[0];
+        assert_eq!((t.filas(), t.cols()), (5, 3));
+        assert_eq!(t.celda(0, 1).unwrap().texto(), "BLEU");
+        assert_eq!(t.celda(4, 0).unwrap().texto(), "Modelo 3");
+        // Las rayas son los bordes de arriba y de abajo; entre filas del cuerpo, nada.
+        assert!(t.celda(0, 0).unwrap().bordes[0].is_some() && t.celda(0, 0).unwrap().bordes[2].is_some());
+        assert!(t.celda(2, 0).unwrap().bordes[2].is_none() && t.celda(4, 2).unwrap().bordes[2].is_some());
+        assert!(t.celdas.iter().all(|c| c.bordes[1].is_none() && c.bordes[3].is_none()));
+        // El texto de la tabla no se repite fuera.
+        assert_eq!(d.texto().matches("Modelo 2").count(), 1);
+    }
+
+    #[test]
+    fn una_cabecera_escrita_de_una_vez_se_parte_en_sus_columnas() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let bases = filas_de_tabla(&mut p, 220.0, 4);
+        // La cabecera, un solo texto que pasa por encima de las columnas 2 y 3.
+        p.elementos.retain(|e| !matches!(e, Elemento::Texto(t) if t.texto == "BLEU" || t.texto == "Cost"));
+        let mut cab = texto(220.0, 220.0, "BLEU score Cost", 9.0);
+        if let Elemento::Texto(t) = &mut cab {
+            t.ancho = 300.0 + 4.0 * 4.5 - 220.0;
+        }
+        p.elementos.push(cab);
+        p.elementos.push(raya(95.0, 210.0, 340.0, 210.0));
+        p.elementos.push(raya(95.0, 225.0, 340.0, 225.0));
+        p.elementos.push(raya(95.0, bases.last().unwrap() + 5.0, 340.0, bases.last().unwrap() + 5.0));
+        let d = analizar(&hojas_de(p));
+        let ts = tablas_de(&d);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].celda(0, 1).unwrap().texto(), "BLEU score");
+        assert_eq!(ts[0].celda(0, 2).unwrap().texto(), "Cost");
+    }
+
+    #[test]
+    fn un_texto_entre_rayas_no_es_una_tabla() {
+        // Un resumen enmarcado por dos rayas (prosa): no es una tabla.
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        cuerpo_de_texto(&mut p, 100.0, 220.0, 6);
+        p.elementos.push(raya(95.0, 205.0, 400.0, 205.0));
+        p.elementos.push(raya(95.0, 290.0, 400.0, 290.0));
+        let d = analizar(&hojas_de(p));
+        assert!(tablas_de(&d).is_empty());
+    }
+
+    #[test]
+    fn una_tabla_de_rayas_verticales_es_una_tabla() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let bases = filas_de_tabla(&mut p, 220.0, 4);
+        let abajo = bases.last().unwrap() + 4.0;
+        p.elementos.push(raya(205.0, 208.0, 205.0, abajo));
+        p.elementos.push(raya(285.0, 208.0, 285.0, abajo));
+        let d = analizar(&hojas_de(p));
+        let ts = tablas_de(&d);
+        assert_eq!(ts.len(), 1, "{}", d.texto());
+        assert_eq!(ts[0].cols(), 3, "{:?} {:?}", ts[0].xs, ts[0].ys);
+        assert_eq!(ts[0].celda(3, 1).unwrap().texto(), "22.2");
+        // Las rayas son los bordes de dentro.
+        assert!(ts[0].celda(1, 1).unwrap().bordes[3].is_some() && ts[0].celda(1, 0).unwrap().bordes[3].is_none(), "{:?} {:?} {:?}", ts[0].xs, ts[0].ys, ts[0].celdas.iter().map(|c| c.bordes).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn una_tabla_a_rayas_de_colores_es_una_tabla() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let bases = filas_de_tabla(&mut p, 220.0, 6);
+        let gris = Relleno::Solido(Color { r: 220, g: 220, b: 220, a: 255 });
+        // Una fila sí y otra no, sombreada.
+        for b in bases.iter().skip(1).step_by(2) {
+            p.elementos.push(Elemento::Rect { rect: Rect::nuevo(95.0, b - 8.5, 250.0, 11.0), relleno: Some(gris.clone()), borde: None });
+        }
+        let d = analizar(&hojas_de(p));
+        let ts = tablas_de(&d);
+        assert_eq!(ts.len(), 1, "{}", d.texto());
+        assert_eq!(ts[0].cols(), 3);
+        assert!(ts[0].celdas.iter().any(|c| c.fondo.is_some()) && ts[0].celdas.iter().any(|c| c.fondo.is_none() && !c.parrafos.is_empty()));
+    }
+
+    #[test]
+    fn una_tabla_sin_rayas_por_fuera_conserva_sus_columnas_de_los_lados() {
+        // Rayas horizontales enteras y verticales solo por dentro (LaTeX `c|c|c`).
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let bases = filas_de_tabla(&mut p, 220.0, 3);
+        let ys: Vec<f32> = bases.iter().map(|b| b - 10.0).chain([bases.last().unwrap() + 4.0]).collect();
+        for y in &ys {
+            p.elementos.push(raya(95.0, *y, 340.0, *y));
+        }
+        for x in [205.0, 285.0] {
+            p.elementos.push(raya(x, ys[0], x, *ys.last().unwrap()));
+        }
+        let d = analizar(&hojas_de(p));
+        let ts = tablas_de(&d);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].cols(), 3);
+        assert_eq!(ts[0].celda(0, 0).unwrap().texto(), "Model");
+        assert_eq!(ts[0].celda(0, 2).unwrap().texto(), "Cost");
+        // Sin raya por fuera, sin borde por fuera.
+        assert!(ts[0].celda(1, 0).unwrap().bordes[3].is_none());
+    }
+
+    #[test]
+    fn dos_columnas_con_un_canal_estrecho_se_separan() {
+        // Columnas a 12 pt (como las de ACL): menos de lo que separa dos piezas de un renglón.
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        for i in 0..30 {
+            let y = 100.0 + i as f32 * 12.0;
+            let mut a = texto(72.0, y, &format!("izquierda {i} con un texto que llena la columna"), 10.0);
+            let mut b = texto(306.0, y, &format!("derecha {i} con otro texto que llena la suya"), 10.0);
+            for e in [&mut a, &mut b] {
+                if let Elemento::Texto(t) = e {
+                    t.ancho = 222.0;
+                }
+            }
+            p.elementos.push(a);
+            p.elementos.push(b);
+        }
+        let d = analizar(&hojas_de(p));
+        assert_eq!(d.hojas[0].franjas[0].columnas.len(), 2);
+        let t = d.texto();
+        assert!(t.find("izquierda 29").unwrap() < t.find("derecha 0").unwrap());
+    }
+
+    #[test]
+    fn un_ano_al_principio_de_un_renglon_no_es_una_lista() {
+        assert!(rotulo_de_lista("1983. You must sign").is_none());
+        assert!(rotulo_de_lista("12. Partnership").is_some());
+    }
+
+    #[test]
+    fn una_hoja_girada_conserva_sus_rayas_y_dibujos() {
+        // La hoja de lado: renglones girados 90° y una tabla de rayas horizontales girada igual.
+        let mut p = Pagina { ancho: 792.0, alto: 612.0, ..Default::default() };
+        let giro = |e: Elemento, x: f32, y: f32| Elemento::Grupo { transformada: [0.0, 1.0, -1.0, 0.0, x, y], recorte: None, elementos: vec![e] };
+        for i in 0..5 {
+            p.elementos.push(giro(texto(0.0, 0.0, &format!("renglón {i} de un texto girado que hay que leer"), 10.0), 750.0 - i as f32 * 14.0, 50.0));
+        }
+        // Una raya diagonal suelta (un dibujo) en el mismo marco girado.
+        p.elementos.push(giro(raya(0.0, 0.0, 80.0, 60.0), 500.0, 300.0));
+        let d = analizar(&hojas_de(p));
+        assert_eq!((d.hojas[0].ancho, d.hojas[0].alto), (612.0, 792.0));
+        let h = &d.hojas[0];
+        let dibujo = h.flotantes.iter().find_map(|b| if let Bloque::Dibujo(x) = b { Some(x) } else { None }).expect("la raya sigue en la hoja");
+        // En el marco derecho la raya cae dentro de la hoja.
+        assert!(dibujo.caja.x >= 0.0 && dibujo.caja.derecha() <= 612.0 && dibujo.caja.y >= 0.0 && dibujo.caja.abajo() <= 792.0, "{:?}", dibujo.caja);
     }
 
     #[test]

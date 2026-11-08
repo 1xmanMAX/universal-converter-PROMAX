@@ -10,6 +10,7 @@
 
 pub mod analisis;
 pub mod escribir;
+pub mod formulas;
 pub mod leer;
 pub mod rasterizar;
 

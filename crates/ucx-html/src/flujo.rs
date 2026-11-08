@@ -5,7 +5,7 @@
 
 use std::fmt::Write;
 
-use ucx_modelo::{Alineacion, Bloque, Color, Documento, Franja, HojaFlujo, ImagenBloque, Parrafo, Recursos, Tabla, Tramo};
+use ucx_modelo::{Alineacion, Bloque, Color, Documento, Ecuacion, Formula, Franja, HojaFlujo, ImagenBloque, Parrafo, Recursos, Tabla, Tramo};
 
 use crate::comun::{color_css, data_uri_imagen, enlace_seguro, escapar, escapar_en, num, pagina_web};
 use crate::exacto::dibujo_a_svg;
@@ -73,7 +73,9 @@ fn tramos_cosidos(p: &Parrafo) -> Vec<Tramo> {
 }
 
 fn mismo_formato(a: &Tramo, b: &Tramo) -> bool {
-    a.letra.negrita == b.letra.negrita
+    a.formula.is_none()
+        && b.formula.is_none()
+        && a.letra.negrita == b.letra.negrita
         && a.letra.cursiva == b.letra.cursiva
         && (a.letra.tam - b.letra.tam).abs() < 0.6
         && a.color == b.color
@@ -115,6 +117,14 @@ struct Html<'d> {
 impl Html<'_> {
     fn tramos(&mut self, v: &[Tramo], titulo: bool) {
         for t in v {
+            if let Some(f) = &t.formula {
+                let ini = &t.texto[..t.texto.len() - t.texto.trim_start().len()];
+                let fin = &t.texto[t.texto.trim_end().len()..];
+                escapar_en(&mut self.o, ini);
+                mathml(f, false, &mut self.o);
+                escapar_en(&mut self.o, fin);
+                continue;
+            }
             let centro = t.texto.trim();
             if centro.is_empty() {
                 escapar_en(&mut self.o, &t.texto);
@@ -407,6 +417,7 @@ impl Html<'_> {
                 Bloque::Parrafo(p) => self.parrafo(p),
                 Bloque::Tabla(t) => self.tabla(t),
                 Bloque::Imagen(im) => self.imagen(im),
+                Bloque::Formula(e) => self.ecuacion(e),
                 Bloque::Dibujo(d) => {
                     if d.elementos.is_empty() || d.caja.ancho < 2.0 || d.caja.alto < 2.0 {
                         i += 1;
@@ -419,6 +430,17 @@ impl Html<'_> {
             }
             i += 1;
         }
+    }
+
+    fn ecuacion(&mut self, e: &Ecuacion) {
+        self.o.push_str("<div class=\"ecuacion\">");
+        mathml(&e.formula, true, &mut self.o);
+        if let Some(n) = &e.numero {
+            self.o.push_str("<span class=\"num-ec\">");
+            escapar_en(&mut self.o, n);
+            self.o.push_str("</span>");
+        }
+        self.o.push_str("</div>\n");
     }
 
     fn franja(&mut self, f: &Franja) {
@@ -472,6 +494,9 @@ const ESTILO_FLUJO: &str = r#"
 .lectura figure{margin:1em 0;text-align:center}
 .lectura figure img{border-radius:2px}
 .lectura .dibujo svg{max-width:100%}
+.lectura .ecuacion{display:flex;align-items:center;margin:.8em 0;overflow-x:auto}
+.lectura .ecuacion math{flex:1;font-size:1.1em}
+.lectura .num-ec{margin-left:1em}
 .lectura .columnas{column-gap:2.2em;margin:.6em 0}
 .lectura .columnas>*{break-inside:avoid-column}
 .lectura .salto-col{break-before:column;height:0}
@@ -545,6 +570,12 @@ fn md_tramos(v: &[Tramo], titulo: bool) -> String {
     let mut o = String::new();
     for t in v {
         let texto = t.texto.as_str();
+        if let Some(f) = &t.formula {
+            let ini = &texto[..texto.len() - texto.trim_start().len()];
+            let fin = &texto[texto.trim_end().len()..];
+            let _ = write!(o, "{ini}${}${fin}", f.latex());
+            continue;
+        }
         // Los espacios de los bordes van fuera de las marcas (`** hola**` no es negrita).
         let ini = &texto[..texto.len() - texto.trim_start().len()];
         let fin = &texto[texto.trim_end().len()..];
@@ -645,11 +676,157 @@ fn md_bloques(o: &mut String, bs: &[Bloque], r: &Recursos) {
                     let _ = write!(o, "![imagen]({uri})\n\n");
                 }
             }
+            Bloque::Formula(e) => {
+                let numero = e.numero.as_deref().map(|n| format!(" \\tag{{{}}}", n.trim_start_matches('(').trim_end_matches(')'))).unwrap_or_default();
+                let _ = write!(o, "$${}{numero}$$\n\n", e.formula.latex());
+            }
             Bloque::Dibujo(_) => {}
         }
     }
     if en_lista {
         o.push('\n');
+    }
+}
+
+// ───────────────────────────── MathML ─────────────────────────────
+
+/// Una fórmula como MathML (`<math>`), que pintan todos los navegadores.
+fn mathml(f: &Formula, aparte: bool, o: &mut String) {
+    o.push_str(if aparte { "<math display=\"block\">" } else { "<math>" });
+    mml(f, o);
+    o.push_str("</math>");
+}
+
+fn mml(f: &Formula, o: &mut String) {
+    let fila = |f: &Formula, o: &mut String| {
+        o.push_str("<mrow>");
+        mml(f, o);
+        o.push_str("</mrow>");
+    };
+    match f {
+        Formula::Fila(v) => v.iter().for_each(|x| mml(x, o)),
+        Formula::Texto { s, italica } => mml_texto(s, *italica, o),
+        Formula::Sub { base, sub } => {
+            o.push_str("<msub>");
+            fila(base, o);
+            fila(sub, o);
+            o.push_str("</msub>");
+        }
+        Formula::Sup { base, sup } => {
+            o.push_str("<msup>");
+            fila(base, o);
+            fila(sup, o);
+            o.push_str("</msup>");
+        }
+        Formula::SubSup { base, sub, sup } => {
+            o.push_str("<msubsup>");
+            fila(base, o);
+            fila(sub, o);
+            fila(sup, o);
+            o.push_str("</msubsup>");
+        }
+        Formula::Fraccion { num, den } => {
+            o.push_str("<mfrac>");
+            fila(num, o);
+            fila(den, o);
+            o.push_str("</mfrac>");
+        }
+        Formula::Raiz { radicando, indice: None } => {
+            o.push_str("<msqrt>");
+            mml(radicando, o);
+            o.push_str("</msqrt>");
+        }
+        Formula::Raiz { radicando, indice: Some(i) } => {
+            o.push_str("<mroot>");
+            fila(radicando, o);
+            fila(i, o);
+            o.push_str("</mroot>");
+        }
+        Formula::Delimitado { abre, cierra, contenido } => {
+            o.push_str("<mrow><mo>");
+            escapar_en(o, abre);
+            o.push_str("</mo>");
+            mml(contenido, o);
+            o.push_str("<mo>");
+            escapar_en(o, cierra);
+            o.push_str("</mo></mrow>");
+        }
+        Formula::Operador { op, bajo, sobre, cuerpo } => {
+            let etq = match (bajo, sobre) {
+                (Some(_), Some(_)) => "munderover",
+                (Some(_), None) => "munder",
+                (None, Some(_)) => "mover",
+                (None, None) => "",
+            };
+            if !etq.is_empty() {
+                let _ = write!(o, "<{etq}>");
+            }
+            o.push_str("<mo>");
+            escapar_en(o, op);
+            o.push_str("</mo>");
+            if let Some(b) = bajo {
+                fila(b, o);
+            }
+            if let Some(s) = sobre {
+                fila(s, o);
+            }
+            if !etq.is_empty() {
+                let _ = write!(o, "</{etq}>");
+            }
+            mml(cuerpo, o);
+        }
+        Formula::Matriz { filas } => {
+            o.push_str("<mtable>");
+            for f in filas {
+                o.push_str("<mtr>");
+                for c in f {
+                    o.push_str("<mtd>");
+                    mml(c, o);
+                    o.push_str("</mtd>");
+                }
+                o.push_str("</mtr>");
+            }
+            o.push_str("</mtable>");
+        }
+    }
+}
+
+/// Un texto de fórmula en piezas de MathML: variables (`mi`, una por letra), números (`mn`),
+/// signos (`mo`) y palabras rectas (`mi mathvariant="normal"`).
+fn mml_texto(s: &str, italica: bool, o: &mut String) {
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() {
+            o.push_str("<mspace width=\"0.3em\"/>");
+            i += 1;
+        } else if c.is_ascii_digit() {
+            let j = (i..cs.len()).find(|&j| !(cs[j].is_ascii_digit() || cs[j] == '.')).unwrap_or(cs.len());
+            o.push_str("<mn>");
+            escapar_en(o, &cs[i..j].iter().collect::<String>());
+            o.push_str("</mn>");
+            i = j;
+        } else if c.is_alphabetic() {
+            let j = (i..cs.len()).find(|&j| !cs[j].is_alphabetic()).unwrap_or(cs.len());
+            if italica {
+                for ch in &cs[i..j] {
+                    o.push_str("<mi>");
+                    escapar_en(o, &ch.to_string());
+                    o.push_str("</mi>");
+                }
+            } else {
+                o.push_str("<mi mathvariant=\"normal\">");
+                escapar_en(o, &cs[i..j].iter().collect::<String>());
+                o.push_str("</mi>");
+            }
+            i = j;
+        } else {
+            o.push_str("<mo>");
+            escapar_en(o, &c.to_string());
+            o.push_str("</mo>");
+            i += 1;
+        }
     }
 }
 
@@ -692,7 +869,7 @@ mod pruebas {
     fn tramo(s: &str, negrita: bool) -> Tramo {
         let mut letra = Letra::nueva("Calibri", 11.0);
         letra.negrita = negrita;
-        Tramo { texto: s.into(), letra, color: Color::NEGRO, x: 0.0, ancho: 10.0, subrayado: false, tachado: false, sube: 0.0, enlace: None, resaltado: None }
+        Tramo { texto: s.into(), letra, color: Color::NEGRO, x: 0.0, ancho: 10.0, subrayado: false, tachado: false, sube: 0.0, enlace: None, resaltado: None, formula: None }
     }
 
     fn parrafo(renglones: Vec<Vec<Tramo>>) -> Parrafo {

@@ -84,6 +84,10 @@ pub struct Tramo {
     pub sube: f32,
     pub enlace: Option<Arc<str>>,
     pub resaltado: Option<Color>,
+    /// Si el tramo es una fórmula en línea (`d_k`, `1/√d_k`): su árbol. `texto` lleva entonces
+    /// su forma lineal (UnicodeMath) para quien no sepa escribir fórmulas, y `x`/`ancho` lo que
+    /// ocupaba toda la fórmula en el original.
+    pub formula: Option<Arc<Formula>>,
 }
 
 /// Un renglón: tramos sobre una misma línea base.
@@ -227,12 +231,35 @@ pub struct Dibujo {
     pub elementos: Vec<Elemento>,
 }
 
+/// Una fórmula aparte (`display`): centrada o en su sitio, con su número de ecuación.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ecuacion {
+    /// Lo que ocupa la tinta de la fórmula (sin el número).
+    pub caja: Rect,
+    pub formula: Arc<Formula>,
+    /// El número de la ecuación tal como se ve («(1)»), a la derecha.
+    pub numero: Option<String>,
+    /// Dónde acaba el número (su borde derecho), en la hoja.
+    pub derecha_numero: f32,
+    /// Centrada en su columna (si no, va a la izquierda, en su x).
+    pub centrada: bool,
+    /// El tamaño de la letra principal de la fórmula.
+    pub tam: f32,
+    /// La línea base principal (la del signo igual), en la hoja.
+    pub base: f32,
+    /// La letra del texto de la fórmula (para el número y las salidas que no saben de fórmulas).
+    pub letra: Letra,
+    /// Lo que se pintaba en el original (textos y rayas), para las salidas fijas.
+    pub elementos: Vec<Elemento>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bloque {
     Parrafo(Parrafo),
     Tabla(Tabla),
     Imagen(ImagenBloque),
     Dibujo(Dibujo),
+    Formula(Ecuacion),
 }
 
 impl Bloque {
@@ -242,6 +269,7 @@ impl Bloque {
             Bloque::Tabla(t) => t.caja,
             Bloque::Imagen(i) => i.caja,
             Bloque::Dibujo(d) => d.caja,
+            Bloque::Formula(e) => e.caja,
         }
     }
 }
@@ -306,6 +334,14 @@ impl Documento {
                             s.push('\n');
                         }
                     }
+                    Bloque::Formula(e) => {
+                        s.push_str(&e.formula.texto());
+                        if let Some(n) = &e.numero {
+                            s.push('\t');
+                            s.push_str(n);
+                        }
+                        s.push('\n');
+                    }
                     _ => {}
                 }
             }
@@ -313,6 +349,313 @@ impl Documento {
         }
         s
     }
+}
+
+// ───────────────────────────── fórmulas ─────────────────────────────
+
+/// Una fórmula matemática como árbol (lo que se escribe como OMML en Word, MathML en HTML y
+/// LaTeX en Markdown).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Formula {
+    /// Una sucesión de piezas.
+    Fila(Vec<Formula>),
+    /// Letras, números u operadores; `italica` = variable (las palabras rectas como «softmax»
+    /// van con `italica` falso).
+    Texto { s: String, italica: bool },
+    Sub { base: Box<Formula>, sub: Box<Formula> },
+    Sup { base: Box<Formula>, sup: Box<Formula> },
+    SubSup { base: Box<Formula>, sub: Box<Formula>, sup: Box<Formula> },
+    Fraccion { num: Box<Formula>, den: Box<Formula> },
+    Raiz { radicando: Box<Formula>, indice: Option<Box<Formula>> },
+    /// Entre delimitadores que crecen con lo de dentro.
+    Delimitado { abre: String, cierra: String, contenido: Box<Formula> },
+    /// Un operador grande (∑ ∫ ∏) con sus límites y lo que abarca.
+    Operador { op: String, bajo: Option<Box<Formula>>, sobre: Option<Box<Formula>>, cuerpo: Box<Formula> },
+    /// Filas de celdas.
+    Matriz { filas: Vec<Vec<Formula>> },
+}
+
+impl Formula {
+    pub fn texto_recto(s: &str) -> Formula {
+        Formula::Texto { s: s.to_string(), italica: false }
+    }
+    pub fn variable(s: &str) -> Formula {
+        Formula::Texto { s: s.to_string(), italica: true }
+    }
+
+    /// Si es una sola pieza (no hace falta agruparla entre paréntesis en forma lineal).
+    fn simple(&self) -> bool {
+        match self {
+            Formula::Texto { s, .. } => s.chars().count() <= 1 || s.chars().all(|c| c.is_alphanumeric()),
+            Formula::Fila(v) => v.len() == 1 && v[0].simple(),
+            Formula::Delimitado { .. } | Formula::Raiz { .. } => true,
+            Formula::Sub { .. } | Formula::Sup { .. } | Formula::SubSup { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// La forma lineal (UnicodeMath, la que entiende Word al teclear): `d_k`, `(QK^T)/√(d_k)`.
+    pub fn texto(&self) -> String {
+        let mut o = String::new();
+        self.lineal(&mut o);
+        o
+    }
+
+    fn lineal(&self, o: &mut String) {
+        let grupo = |f: &Formula, o: &mut String| {
+            if f.simple() {
+                f.lineal(o);
+            } else {
+                o.push('(');
+                f.lineal(o);
+                o.push(')');
+            }
+        };
+        match self {
+            Formula::Fila(v) => v.iter().for_each(|f| f.lineal(o)),
+            Formula::Texto { s, .. } => o.push_str(s),
+            Formula::Sub { base, sub } => {
+                base.lineal(o);
+                o.push('_');
+                grupo(sub, o);
+            }
+            Formula::Sup { base, sup } => {
+                base.lineal(o);
+                o.push('^');
+                grupo(sup, o);
+            }
+            Formula::SubSup { base, sub, sup } => {
+                base.lineal(o);
+                o.push('_');
+                grupo(sub, o);
+                o.push('^');
+                grupo(sup, o);
+            }
+            Formula::Fraccion { num, den } => {
+                grupo(num, o);
+                o.push('/');
+                grupo(den, o);
+            }
+            Formula::Raiz { radicando, indice } => {
+                match indice {
+                    Some(i) => {
+                        o.push_str("√(");
+                        i.lineal(o);
+                        o.push('&');
+                        radicando.lineal(o);
+                        o.push(')');
+                        return;
+                    }
+                    None => o.push('√'),
+                }
+                grupo(radicando, o);
+            }
+            Formula::Delimitado { abre, cierra, contenido } => {
+                o.push_str(abre);
+                contenido.lineal(o);
+                o.push_str(cierra);
+            }
+            Formula::Operador { op, bajo, sobre, cuerpo } => {
+                o.push_str(op);
+                if let Some(b) = bajo {
+                    o.push('_');
+                    grupo(b, o);
+                }
+                if let Some(s) = sobre {
+                    o.push('^');
+                    grupo(s, o);
+                }
+                o.push('▒');
+                grupo(cuerpo, o);
+            }
+            Formula::Matriz { filas } => {
+                o.push_str("■(");
+                for (i, f) in filas.iter().enumerate() {
+                    if i > 0 {
+                        o.push('@');
+                    }
+                    for (j, c) in f.iter().enumerate() {
+                        if j > 0 {
+                            o.push('&');
+                        }
+                        c.lineal(o);
+                    }
+                }
+                o.push(')');
+            }
+        }
+    }
+
+    /// La fórmula en LaTeX (sin los `$`).
+    pub fn latex(&self) -> String {
+        let mut o = String::new();
+        self.tex(&mut o);
+        o.trim().to_string()
+    }
+
+    fn tex(&self, o: &mut String) {
+        let llaves = |f: &Formula, o: &mut String| {
+            o.push('{');
+            f.tex(o);
+            o.push('}');
+        };
+        match self {
+            Formula::Fila(v) => v.iter().for_each(|f| f.tex(o)),
+            Formula::Texto { s, italica } => tex_texto(s, *italica, o),
+            Formula::Sub { base, sub } => {
+                llaves(base, o);
+                o.push('_');
+                llaves(sub, o);
+            }
+            Formula::Sup { base, sup } => {
+                llaves(base, o);
+                o.push('^');
+                llaves(sup, o);
+            }
+            Formula::SubSup { base, sub, sup } => {
+                llaves(base, o);
+                o.push('_');
+                llaves(sub, o);
+                o.push('^');
+                llaves(sup, o);
+            }
+            Formula::Fraccion { num, den } => {
+                o.push_str("\\frac");
+                llaves(num, o);
+                llaves(den, o);
+            }
+            Formula::Raiz { radicando, indice } => {
+                o.push_str("\\sqrt");
+                if let Some(i) = indice {
+                    o.push('[');
+                    i.tex(o);
+                    o.push(']');
+                }
+                llaves(radicando, o);
+            }
+            Formula::Delimitado { abre, cierra, contenido } => {
+                o.push_str("\\left");
+                o.push_str(tex_delimitador(abre));
+                o.push(' ');
+                contenido.tex(o);
+                o.push_str("\\right");
+                o.push_str(tex_delimitador(cierra));
+                o.push(' ');
+            }
+            Formula::Operador { op, bajo, sobre, cuerpo } => {
+                let mut s = String::new();
+                tex_texto(op, false, &mut s);
+                o.push_str(s.trim_end());
+                if let Some(b) = bajo {
+                    o.push('_');
+                    llaves(b, o);
+                }
+                if let Some(x) = sobre {
+                    o.push('^');
+                    llaves(x, o);
+                }
+                o.push(' ');
+                cuerpo.tex(o);
+            }
+            Formula::Matriz { filas } => {
+                o.push_str("\\begin{matrix}");
+                for (i, f) in filas.iter().enumerate() {
+                    if i > 0 {
+                        o.push_str(" \\\\ ");
+                    }
+                    for (j, c) in f.iter().enumerate() {
+                        if j > 0 {
+                            o.push_str(" & ");
+                        }
+                        c.tex(o);
+                    }
+                }
+                o.push_str("\\end{matrix}");
+            }
+        }
+    }
+}
+
+fn tex_delimitador(d: &str) -> &str {
+    match d {
+        "" => ".",
+        "{" => "\\{",
+        "}" => "\\}",
+        "‖" => "\\|",
+        "⟨" => "\\langle",
+        "⟩" => "\\rangle",
+        "⌊" => "\\lfloor",
+        "⌋" => "\\rfloor",
+        "⌈" => "\\lceil",
+        "⌉" => "\\rceil",
+        otro => otro,
+    }
+}
+
+/// Un carácter en LaTeX: su orden si la tiene (`\alpha`, `\sum`, `\le`).
+pub fn tex_simbolo(c: char) -> Option<&'static str> {
+    Some(match c {
+        'α' => "\\alpha", 'β' => "\\beta", 'γ' => "\\gamma", 'δ' => "\\delta", 'ε' => "\\epsilon", 'ϵ' => "\\epsilon", 'ζ' => "\\zeta",
+        'η' => "\\eta", 'θ' => "\\theta", 'ι' => "\\iota", 'κ' => "\\kappa", 'λ' => "\\lambda", 'μ' => "\\mu", 'ν' => "\\nu",
+        'ξ' => "\\xi", 'π' => "\\pi", 'ρ' => "\\rho", 'σ' => "\\sigma", 'τ' => "\\tau", 'υ' => "\\upsilon", 'φ' => "\\phi",
+        'ϕ' => "\\phi", 'χ' => "\\chi", 'ψ' => "\\psi", 'ω' => "\\omega", 'Γ' => "\\Gamma", 'Δ' => "\\Delta", 'Θ' => "\\Theta",
+        'Λ' => "\\Lambda", 'Ξ' => "\\Xi", 'Π' => "\\Pi", 'Σ' => "\\Sigma", 'Φ' => "\\Phi", 'Ψ' => "\\Psi", 'Ω' => "\\Omega",
+        '∑' => "\\sum", '∏' => "\\prod", '∫' => "\\int", '∮' => "\\oint", '⋃' => "\\bigcup", '⋂' => "\\bigcap",
+        '≤' => "\\le", '≥' => "\\ge", '≠' => "\\neq", '≈' => "\\approx", '≡' => "\\equiv", '∼' => "\\sim", '∝' => "\\propto",
+        '±' => "\\pm", '∓' => "\\mp", '×' => "\\times", '·' => "\\cdot", '⋅' => "\\cdot", '÷' => "\\div", '∗' => "\\ast",
+        '∈' => "\\in", '∉' => "\\notin", '⊂' => "\\subset", '⊆' => "\\subseteq", '∪' => "\\cup", '∩' => "\\cap",
+        '∀' => "\\forall", '∃' => "\\exists", '∂' => "\\partial", '∇' => "\\nabla", '∞' => "\\infty", '∅' => "\\emptyset",
+        '→' => "\\to", '←' => "\\leftarrow", '⇒' => "\\Rightarrow", '⇔' => "\\Leftrightarrow", '↦' => "\\mapsto",
+        '…' => "\\ldots", '⋯' => "\\cdots", '√' => "\\surd", '−' => "-", '⊤' => "\\top", '′' => "'", '∘' => "\\circ",
+        'ℝ' => "\\mathbb{R}", 'ℕ' => "\\mathbb{N}", 'ℤ' => "\\mathbb{Z}", 'ℚ' => "\\mathbb{Q}", 'ℂ' => "\\mathbb{C}",
+        '{' => "\\{", '}' => "\\}", '%' => "\\%", '#' => "\\#", '&' => "\\&", '$' => "\\$", '_' => "\\_",
+        _ => return None,
+    })
+}
+
+fn tex_texto(s: &str, italica: bool, o: &mut String) {
+    // Las palabras rectas de más de una letra (softmax, Attention) van en \mathrm.
+    let mut palabra = String::new();
+    let cerrar = |p: &mut String, o: &mut String| {
+        if p.is_empty() {
+            return;
+        }
+        if !italica && p.chars().count() > 1 {
+            o.push_str("\\mathrm{");
+            o.push_str(p);
+            o.push('}');
+        } else {
+            o.push_str(p);
+        }
+        p.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_alphabetic() {
+            palabra.push(c);
+            continue;
+        }
+        cerrar(&mut palabra, o);
+        // Negritas matemáticas (𝐀–𝐳): \mathbf.
+        if ('\u{1D400}'..='\u{1D433}').contains(&c) {
+            let n = c as u32 - 0x1D400;
+            let l = if n < 26 { (b'A' + n as u8) as char } else { (b'a' + (n - 26) as u8) as char };
+            o.push_str("\\mathbf{");
+            o.push(l);
+            o.push('}');
+            continue;
+        }
+        match tex_simbolo(c) {
+            Some(t) => {
+                o.push_str(t);
+                if t.ends_with(|x: char| x.is_ascii_alphabetic()) {
+                    o.push(' ');
+                }
+            }
+            None if c == ' ' => o.push_str("\\ "),
+            None => o.push(c),
+        }
+    }
+    cerrar(&mut palabra, o);
 }
 
 /// Colores en texto.

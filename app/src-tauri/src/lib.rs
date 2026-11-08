@@ -17,7 +17,7 @@
 use std::io::Write;
 
 use serde::Deserialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, Runtime};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_fs::{FsExt, OpenOptions};
@@ -178,7 +178,7 @@ async fn convertir(request: Request<'_>) -> Result<Response, String> {
 /// Pide dónde guardar (diálogo nativo; en Android/iOS, el selector del sistema) y escribe ahí.
 /// Cuerpo: los bytes; cabecera `x-ucx-nombre` (nombre sugerido). `None` si se canceló.
 #[tauri::command]
-async fn guardar(app: AppHandle, request: Request<'_>) -> Result<Option<String>, String> {
+async fn guardar<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Result<Option<String>, String> {
     let bytes = cuerpo(&request)?;
     let nombre = cabecera(&request, "x-ucx-nombre").unwrap_or_else(|| "resultado".into());
     en_segundo_plano(move || {
@@ -202,12 +202,14 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Registra las órdenes de la interfaz (también lo usan las pruebas con el runtime simulado).
+pub fn con_ordenes<R: Runtime>(b: tauri::Builder<R>) -> tauri::Builder<R> {
+    b.invoke_handler(tauri::generate_handler![detectar, destinos, convertir, guardar, version])
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![detectar, destinos, convertir, guardar, version])
+    con_ordenes(tauri::Builder::default().plugin(tauri_plugin_fs::init()).plugin(tauri_plugin_dialog::init()))
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar Universal Converter PROMAX");
 }
@@ -241,5 +243,90 @@ mod pruebas {
     fn destinos_de_pdf() {
         assert!(destinos("pdf".into()).unwrap().contains(&"docx".to_string()));
         assert!(destinos("nada".into()).is_err());
+    }
+}
+
+/// Las órdenes de verdad a través del IPC de Tauri (runtime simulado, sin ventana): los mismos
+/// cuerpos crudos y cabeceras `x-ucx-*` que manda `app/ui/app.js`.
+#[cfg(test)]
+mod pruebas_ipc {
+    use tauri::http::{HeaderMap, HeaderName, HeaderValue};
+    use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponseBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::{App, WebviewWindow, WebviewWindowBuilder};
+
+    const INFORME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pruebas/archivos/informe.docx");
+
+    fn app() -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
+        let app = super::con_ordenes(mock_builder()).build(mock_context(noop_assets())).expect("app simulada");
+        let w = WebviewWindowBuilder::new(&app, "main", Default::default()).build().expect("ventana simulada");
+        (app, w)
+    }
+
+    fn invocar(w: &WebviewWindow<MockRuntime>, orden: &str, cuerpo: InvokeBody, cabeceras: &[(&'static str, &str)]) -> Result<InvokeResponseBody, serde_json::Value> {
+        let mut h = HeaderMap::new();
+        for (k, v) in cabeceras {
+            h.insert(HeaderName::from_static(k), HeaderValue::from_str(v).unwrap());
+        }
+        get_ipc_response(
+            w,
+            InvokeRequest {
+                cmd: orden.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: cuerpo,
+                headers: h,
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+    }
+
+    fn crudo(r: InvokeResponseBody) -> Vec<u8> {
+        match r {
+            InvokeResponseBody::Raw(b) => b,
+            InvokeResponseBody::Json(j) => panic!("se esperaban bytes crudos, llegó JSON: {j}"),
+        }
+    }
+
+    #[test]
+    fn version_y_destinos() {
+        let (_app, w) = app();
+        let v: String = invocar(&w, "version", InvokeBody::default(), &[]).unwrap().deserialize().unwrap();
+        assert_eq!(v, env!("CARGO_PKG_VERSION"));
+        let d: Vec<String> = invocar(&w, "destinos", InvokeBody::Json(serde_json::json!({"ext": "docx"})), &[]).unwrap().deserialize().unwrap();
+        assert!(d.iter().any(|x| x == "pdf"), "{d:?}");
+        assert!(invocar(&w, "destinos", InvokeBody::Json(serde_json::json!({"ext": "nada"})), &[]).is_err());
+    }
+
+    #[test]
+    fn detectar_y_convertir_docx_a_pdf() {
+        let (_app, w) = app();
+        let docx = std::fs::read(INFORME).unwrap();
+        // Nombre con «ñ» y espacio, codificado como `encodeURIComponent`.
+        let nombre = "informe%20a%C3%B1o.docx";
+        let ext: Option<String> = invocar(&w, "detectar", InvokeBody::Raw(docx.clone()), &[("x-ucx-nombre", nombre)]).unwrap().deserialize().unwrap();
+        assert_eq!(ext.as_deref(), Some("docx"));
+
+        let pdf = crudo(invocar(&w, "convertir", InvokeBody::Raw(docx.clone()), &[("x-ucx-nombre", nombre), ("x-ucx-destino", "pdf")]).unwrap());
+        assert!(pdf.starts_with(b"%PDF-"), "no es un PDF");
+        assert!(pdf.len() > 1000);
+
+        // Opciones en la cabecera (JSON codificado): solo la página 1, a PNG.
+        let op = "%7B%22paginas%22%3A%221%22%2C%22ppp%22%3A72%7D";
+        let png = crudo(invocar(&w, "convertir", InvokeBody::Raw(docx.clone()), &[("x-ucx-nombre", nombre), ("x-ucx-destino", "png"), ("x-ucx-opciones", op)]).unwrap());
+        assert!(png.starts_with(b"\x89PNG"), "no es un PNG");
+    }
+
+    #[test]
+    fn errores_claros() {
+        let (_app, w) = app();
+        let e = invocar(&w, "convertir", InvokeBody::Raw(b"%PDF-".to_vec()), &[]).unwrap_err();
+        assert!(e.to_string().contains("falta el formato de destino"), "{e}");
+        let e = invocar(&w, "convertir", InvokeBody::Raw(vec![1, 2, 3]), &[("x-ucx-destino", "pdf"), ("x-ucx-opciones", "%7B%22paginas%22%3A%220%22%7D")]).unwrap_err();
+        assert!(e.to_string().contains("página no válida"), "{e}");
+        let e = invocar(&w, "convertir", InvokeBody::default(), &[("x-ucx-destino", "pdf")]).unwrap_err();
+        assert!(!e.to_string().is_empty());
     }
 }
