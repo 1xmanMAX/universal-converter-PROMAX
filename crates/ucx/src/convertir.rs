@@ -46,6 +46,7 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
         Ods => vec![Pdf, Html, Csv, Xlsx, Png, Svg, Docx, Markdown, Texto],
         Odp | Ppt => vec![Pdf, Html, Png, Svg, Pptx, Docx, Markdown, Texto],
         Html => vec![Docx, Pdf, Png],
+        Png | Jpeg | Tiff | Bmp | Gif | Webp => vec![Pdf, Docx, Texto, Markdown, Html, Xlsx, Pptx],
         Markdown => vec![Html, Docx, Pdf, Png],
         Epub => vec![Html],
         Csv => vec![Html, Xlsx],
@@ -71,6 +72,7 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
         Formato::Pptx => crate::office::maquetar(bytes, pixpin_office::Tipo::PowerPoint, lib)?,
         Formato::Xlsx | Formato::Xls => crate::hojas_calculo::maquetar(bytes, lib)?,
         Formato::Mpp | Formato::Mpx | Formato::Mspdi | Formato::Xer => ucx_proyecto::a_hojas(&leer_cronograma(bytes, None)?),
+        Formato::Png | Formato::Jpeg | Formato::Tiff | Formato::Bmp | Formato::Gif | Formato::Webp => ucx_ocr::imagen_a_hojas(bytes).map_err(Error::Lectura)?,
         Formato::Dwg | Formato::Dxf => ucx_cad::a_hojas(&ucx_cad::leer(bytes, None).map_err(Error::Lectura)?, &ucx_cad::OpcionesPlano::default()),
         Formato::Bc3 => ucx_proyecto::bc3::obra_a_hojas(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?),
         Formato::Pdf => {
@@ -107,9 +109,34 @@ fn a_ooxml(bytes: &[u8], origen: Formato, destino: Formato) -> Option<Result<(Ve
     Some(r.map_err(Error::Lectura))
 }
 
+/// Reconoce el texto de las páginas escaneadas (OCR). Para un PDF el texto va invisible sobre la
+/// imagen (PDF buscable); para lo editable va visible y sin la imagen escaneada. Sin los modelos
+/// de OCR, un PDF se convierte igual (sin texto reconocido) y una imagen a texto da un error claro.
+fn con_ocr(h: &mut Hojas, origen: Formato, destino: Formato) -> Result<(), Error> {
+    let capa = if destino == Formato::Pdf { ucx_ocr::Capa::Invisible } else { ucx_ocr::Capa::Visible };
+    let op = ucx_ocr::OpcionesOcr { capa, ..Default::default() };
+    if ucx_ocr::hojas_escaneadas(h, &op).is_empty() {
+        return Ok(());
+    }
+    let es_imagen = matches!(origen, Formato::Png | Formato::Jpeg | Formato::Tiff | Formato::Bmp | Formato::Gif | Formato::Webp);
+    if !ucx_ocr::hay_modelos() && !(es_imagen && destino != Formato::Pdf) {
+        return Ok(());
+    }
+    ucx_ocr::ocr_hojas_con(h, &op).map(|_| ()).map_err(Error::Falta)
+}
+
+/// Las hojas, con OCR si hay páginas escaneadas.
+fn hojas_ocr(bytes: &[u8], f: Formato, destino: Formato, op: &Opciones, lib: &Libreria) -> Result<Hojas, Error> {
+    let mut h = hojas_de(bytes, f, op, lib)?;
+    if matches!(f, Formato::Pdf | Formato::Png | Formato::Jpeg | Formato::Tiff | Formato::Bmp | Formato::Gif | Formato::Webp) {
+        con_ocr(&mut h, f, destino)?;
+    }
+    Ok(h)
+}
+
 /// El documento editable (análisis de maquetación de las hojas).
 pub fn documento_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Result<ucx_modelo::Documento, Error> {
-    Ok(ucx_pdf::analizar(&hojas_de(bytes, f, op, lib)?))
+    Ok(ucx_pdf::analizar(&hojas_ocr(bytes, f, Formato::Docx, op, lib)?))
 }
 
 fn leer_cronograma(bytes: &[u8], nombre: Option<&str>) -> Result<ucx_proyecto::Proyecto, Error> {
@@ -236,7 +263,7 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         (Dwg, Dxf) => ucx_cad::a_dxf(&ucx_cad::leer(bytes, nombre).map_err(Error::Lectura)?).map(String::into_bytes).map_err(Error::Escritura),
         (o, d) if o == d && o != Pdf => Ok(bytes.to_vec()),
         (_, Pdf) => {
-            let h = hojas_de(bytes, origen, op, lib)?;
+            let h = hojas_ocr(bytes, origen, Pdf, op, lib)?;
             ucx_pdf::hojas_a_pdf(&h, lib).map_err(Error::Escritura)
         }
         (_, Png) => {
@@ -253,9 +280,9 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
             ucx_ooxml::documento_a_docx(&d, &ucx_ooxml::OpcionesDocx { exacto: op.modo_docx == ModoDocx::Exacto }, lib).map_err(Error::Escritura)
         }
         (_, Xlsx) => ucx_ooxml::documento_a_xlsx(&documento_de(bytes, origen, op, lib)?).map_err(Error::Escritura),
-        (_, Pptx) => ucx_ooxml::hojas_a_pptx(&hojas_de(bytes, origen, op, lib)?, lib).map_err(Error::Escritura),
+        (_, Pptx) => ucx_ooxml::hojas_a_pptx(&hojas_ocr(bytes, origen, Pptx, op, lib)?, lib).map_err(Error::Escritura),
         (_, Html) => {
-            let h = hojas_de(bytes, origen, op, lib)?;
+            let h = hojas_ocr(bytes, origen, Html, op, lib)?;
             let t = titulo(nombre, Some(&h.meta));
             if op.html_exacto { Ok(ucx_html::hojas_a_html(&h, lib, &t).into_bytes()) } else { Ok(ucx_html::documento_a_html(&ucx_pdf::analizar(&h), &t).into_bytes()) }
         }

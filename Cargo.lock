@@ -1443,6 +1443,7 @@ dependencies = [
  "ucx-html",
  "ucx-legado",
  "ucx-modelo",
+ "ucx-ocr",
  "ucx-ooxml",
  "ucx-pdf",
  "ucx-proyecto",

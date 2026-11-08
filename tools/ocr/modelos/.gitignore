@@ -1,0 +1,3 @@
+# Los modelos de OCR no van en git: se bajan con obtener.sh / obtener.ps1.
+*
+!.gitignore

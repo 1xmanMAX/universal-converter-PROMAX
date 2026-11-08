@@ -1,0 +1,251 @@
+//! **Tildes, eñes y signos de apertura** para el texto en castellano.
+//!
+//! El modelo de reconocimiento de `ocrs` solo conoce el alfabeto latino básico (ASCII). Lo que no
+//! conoce lo lee, casi siempre, como «?» (así se entrenó: todo carácter fuera del alfabeto se
+//! enseñó como «?»), y a veces como la letra sin tilde: «canci?n», «a?o», «compa??a», «iQu?» (¡Qué),
+//! «cancion». Aquí se arregla con un diccionario de ~16 000 palabras con tilde o eñe
+//! (`palabras_es.txt`, de wordfreq, CC-BY-SA 4.0, generado por `tools/ocr/generar_diccionario.py`):
+//!
+//! * «canci?n» → «canción»: la clave con «?» donde iba la letra que falta.
+//! * «llegar?» → «llegará» solo si sigue una minúscula: si no, el «?» es el de la pregunta.
+//! * «cancion» → «canción»: solo si la forma con tilde es diez veces más frecuente (no toca «esta»,
+//!   «mas», «que», «solo», «publico» sí → «público»).
+//! * Los signos de apertura: «iQué», «;Qué» o «?Cuándo» al empezar frase; y si faltan, se ponen al
+//!   principio de la frase que acaba en «?» o «!».
+//!
+//! Para el inglés, [`limpiar`] solo cambia el «?» entre letras por un apóstrofo («don?t»: el
+//! apóstrofo tipográfico ’ tampoco está en el alfabeto).
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Palabras vacías muy frecuentes de cada idioma: el que más tenga gana.
+const ES: &[&str] = &[
+    "de", "la", "que", "el", "en", "los", "se", "del", "las", "por", "un", "para", "con", "una", "su", "al", "lo", "como", "mas", "pero", "sus", "le",
+    "ya", "o", "este", "porque", "esta", "entre", "cuando", "muy", "sin", "sobre", "hasta", "hay", "donde", "desde", "todo", "nos", "durante",
+    "todos", "les", "ni", "contra", "otros", "ese", "eso", "ante", "ellos", "esto", "antes", "algunos", "unos", "otro", "es", "son", "y",
+];
+const EN: &[&str] = &[
+    "the", "of", "and", "to", "in", "is", "that", "for", "it", "as", "was", "with", "be", "by", "on", "not", "he", "this", "are", "or", "his",
+    "from", "at", "which", "but", "have", "an", "they", "you", "were", "will", "we", "our", "their", "has", "been", "would", "there", "its",
+];
+
+/// `true` si el texto parece castellano (más palabras vacías del castellano que del inglés).
+pub fn parece_espanol(texto: &str) -> bool {
+    let (mut es, mut en) = (0, 0);
+    for p in texto.split(|c: char| !c.is_alphabetic()).filter(|p| !p.is_empty()) {
+        let p = p.to_lowercase();
+        es += usize::from(ES.contains(&p.as_str()));
+        en += usize::from(EN.contains(&p.as_str()));
+    }
+    es >= 3 && es * 2 > en * 3
+}
+
+/// Clave → (palabra, el «?» final puede ser el de la pregunta).
+fn diccionario() -> &'static HashMap<&'static str, (&'static str, bool)> {
+    static D: OnceLock<HashMap<&'static str, (&'static str, bool)>> = OnceLock::new();
+    D.get_or_init(|| {
+        include_str!("palabras_es.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut c = l.split('\t');
+                Some((c.next()?, (c.next()?, c.next()? == "1")))
+            })
+            .collect()
+    })
+}
+
+/// Pone una palabra con la mayúscula como `molde` («CANCI?N» → «CANCIÓN», «Canci?n» → «Canción»).
+fn como(molde: &str, p: &str) -> String {
+    let letras: Vec<char> = molde.chars().filter(|c| c.is_alphabetic()).collect();
+    if letras.len() > 1 && letras.iter().all(|c| c.is_uppercase()) {
+        p.to_uppercase()
+    } else if letras.first().is_some_and(|c| c.is_uppercase()) {
+        let mut c = p.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    } else {
+        p.to_string()
+    }
+}
+
+/// Una palabra (letras y «?») corregida; `sigue` es el siguiente carácter que no es espacio.
+fn palabra(t: &str, sigue: Option<char>) -> String {
+    let d = diccionario();
+    let clave = t.to_lowercase();
+    if let Some(&(p, ambigua)) = d.get(clave.as_str()) {
+        // Tras «terminar?» una minúscula o «. , ; :» dicen que el «?» era una letra.
+        if !ambigua || sigue.is_some_and(|c| c.is_lowercase() || c.is_numeric() || matches!(c, '.' | ',' | ';' | ':')) {
+            return como(t, p);
+        }
+    }
+    // El «?» final que no es letra es el signo de la pregunta.
+    // (Si queda otro «?» al final, ese ya es letra: «qu??» → «qué?».)
+    if let Some(raiz) = t.strip_suffix('?')
+        && raiz.chars().any(char::is_alphabetic)
+    {
+        return format!("{}?", palabra(raiz, Some('a')));
+    }
+    if !t.contains('?') {
+        return t.to_string();
+    }
+    // Una palabra que no está: cada «?» por la letra más probable según dónde está.
+    let cs: Vec<char> = clave.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in cs.iter().enumerate() {
+        if c != '?' {
+            out.push(c);
+            continue;
+        }
+        let ant = i.checked_sub(1).map(|j| cs[j]);
+        let sig = cs.get(i + 1).copied();
+        let vocal = |c: Option<char>| c.is_some_and(|c| "aeiou".contains(c));
+        out.push(match (ant, sig) {
+            (_, Some('n')) if i + 2 == cs.len() => 'ó',
+            (Some(_), Some(_)) if vocal(ant) && vocal(sig) => 'ñ',
+            (_, Some(s)) if vocal(Some(s)) => 'í',
+            _ => 'é',
+        });
+    }
+    como(t, &out)
+}
+
+/// Devuelve tildes, eñes y «¿ ¡» a un texto en castellano leído por el OCR. Los saltos de renglón
+/// se conservan (se puede pasar una página entera y volver a partirla por renglones).
+pub fn restaurar(texto: &str) -> String {
+    let cs: Vec<char> = texto.chars().collect();
+    let mut out = String::with_capacity(texto.len() + 16);
+    let mut i = 0;
+    let sigue_desde = |j: usize| cs[j..].iter().copied().find(|c| !c.is_whitespace());
+    // ¿Qué cierra la frase que empieza en `j`: una pregunta o una exclamación?
+    let cierre = |j: usize| -> char {
+        for k in j..cs.len() {
+            // Un «?» pegado a una letra y seguido de minúscula es una tilde («Qu? sorpresa»).
+            let letra = cs[k] == '?' && k > 0 && cs[k - 1].is_alphabetic() && sigue_desde(k + 1).is_some_and(char::is_lowercase);
+            if matches!(cs[k], '?' | '!') && !letra && !cs.get(k + 1).is_some_and(|c| c.is_alphabetic() || *c == '?') {
+                return if cs[k] == '!' { '¡' } else { '¿' };
+            }
+            if cs[k] == '.' {
+                break;
+            }
+        }
+        '¿'
+    };
+    while i < cs.len() {
+        let c = cs[i];
+        let inicio_frase = i == 0 || cs[..i].iter().rev().find(|c| !c.is_whitespace()).is_none_or(|c| matches!(c, '.' | '!' | '?' | ':' | ';'));
+        let tras_espacio = i == 0 || cs[i - 1].is_whitespace();
+        // La «y» suelta que el modelo lee «V», «v» o «?» entre dos palabras en minúscula.
+        if tras_espacio
+            && matches!(c, 'V' | 'v' | '?')
+            && cs.get(i + 1) == Some(&' ')
+            && i >= 2
+            && cs[i - 2].is_lowercase()
+            && cs.get(i + 2).is_some_and(|c| c.is_lowercase())
+        {
+            out.push('y');
+            i += 1;
+            continue;
+        }
+        // Signos de apertura mal leídos: «iQué», «;Qué», «?Cuándo» (pegados a una mayúscula).
+        if tras_espacio && matches!(c, 'i' | ';' | '?' | 'j') && cs.get(i + 1).is_some_and(|c| c.is_uppercase()) && (c != 'i' && c != 'j' || inicio_frase || cs[..i].iter().rev().find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, ',' | '.' | '!' | '?'))) {
+            out.push(if c == '?' { '¿' } else { cierre(i + 1) });
+            i += 1;
+            continue;
+        }
+        // «?» dentro de palabra, o al empezarla seguido de minúscula («?ltima», «?rea»), es letra.
+        if c.is_alphabetic() || (c == '?' && cs.get(i + 1).is_some_and(|c| c.is_lowercase() || (c.is_alphabetic() && i > 0 && cs[i - 1].is_alphabetic()))) {
+            let ini = i;
+            while i < cs.len() && (cs[i].is_alphabetic() || cs[i] == '?') {
+                i += 1;
+            }
+            let mut t: String = cs[ini..i].iter().collect();
+            // «Ia», «Ilegar»: la «l» leída como «I» (en castellano no hay palabras así).
+            if t.len() >= 2 && t.starts_with('I') && t[1..].chars().all(|c| c.is_lowercase() || c == '?') && (!inicio_frase || t.starts_with("Il")) {
+                t.replace_range(0..1, "l");
+            }
+            if t == "EI" {
+                t = "El".into();
+            }
+            out.push_str(&palabra(&t, if i < cs.len() { sigue_desde(i) } else { None }));
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    abrir_signos(&out)
+}
+
+/// Para el texto que no es castellano: el «?» entre letras es un apóstrofo («don?t»).
+pub fn limpiar(texto: &str) -> String {
+    let cs: Vec<char> = texto.chars().collect();
+    cs.iter()
+        .enumerate()
+        .map(|(i, &c)| if c == '?' && i > 0 && cs[i - 1].is_alphabetic() && cs.get(i + 1).is_some_and(|c| c.is_alphabetic()) { '\'' } else { c })
+        .collect()
+}
+
+/// Pone «¿»/«¡» al principio de la frase que acaba en «?»/«!» si no los tiene.
+fn abrir_signos(t: &str) -> String {
+    let cs: Vec<char> = t.chars().collect();
+    let mut inserciones: Vec<(usize, char)> = Vec::new();
+    // Fin de frase: «. ! ? : ;» seguidos de espacio (no «1.250»).
+    let fin = |k: usize| matches!(cs[k], '.' | '!' | '?' | ':' | ';') && cs.get(k + 1).is_none_or(|c| c.is_whitespace()) || matches!(cs[k], '¿' | '¡');
+    for (i, &c) in cs.iter().enumerate() {
+        let abre = match c {
+            '?' => '¿',
+            '!' => '¡',
+            _ => continue,
+        };
+        // Solo un signo limpio: tras letra, cifra o comillas y antes de espacio o del final.
+        let antes = i > 0 && (cs[i - 1].is_alphanumeric() || matches!(cs[i - 1], '"' | '\'' | ')' | '»'));
+        if !antes || !cs.get(i + 1).is_none_or(|c| c.is_whitespace() || matches!(c, '"' | ')' | '»')) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && !fin(j - 1) {
+            j -= 1;
+        }
+        if j > 0 && cs[j - 1] == abre {
+            continue;
+        }
+        while j < i && cs[j].is_whitespace() {
+            j += 1;
+        }
+        if j < i && cs[j] != abre {
+            inserciones.push((j, abre));
+        }
+    }
+    if inserciones.is_empty() {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len() + inserciones.len() * 2);
+    let mut k = 0;
+    for (i, &c) in cs.iter().enumerate() {
+        while k < inserciones.len() && inserciones[k].0 == i {
+            out.push(inserciones[k].1);
+            k += 1;
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn devuelve_tildes_y_signos() {
+        assert_eq!(restaurar("La canci?n m?s dif?cil. ?Cu?ndo llegar?\nel cami?n?"), "La canción más difícil. ¿Cuándo llegará\nel camión?");
+        assert_eq!(restaurar("INFORMACI?N del Ni?o y la compa??a"), "INFORMACIÓN del Niño y la compañía");
+        assert_eq!(restaurar("Hola. iQu? sorpresa! Bien"), "Hola. ¡Qué sorpresa! Bien");
+        assert_eq!(restaurar("Lo dijo: ;Qu? hora es?"), "Lo dijo: ¿Qué hora es?");
+        assert_eq!(restaurar("la cancion de esta noche"), "la canción de esta noche");
+        assert_eq!(restaurar("Que sorpresa!"), "¡Que sorpresa!");
+        assert!(parece_espanol("La construcción del puente comenzó en enero y terminará el próximo año"));
+        assert!(!parece_espanol("The bridge construction started in January and will finish next year"));
+        assert_eq!(restaurar("Se revisó Ia dirección V el teléfono. Ilegar?"), "Se revisó la dirección y el teléfono. ¿llegar?");
+        assert_eq!(limpiar("I don?t know?"), "I don't know?");
+    }
+}

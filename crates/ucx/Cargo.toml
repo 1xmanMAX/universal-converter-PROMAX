@@ -18,3 +18,4 @@ ucx-proyecto.workspace = true
 ucx-html.workspace = true
 ucx-cad.workspace = true
 ucx-legado.workspace = true
+ucx-ocr.workspace = true

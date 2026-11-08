@@ -11,6 +11,7 @@ members = [
     "crates/ucx-html",
     "crates/ucx-proyecto",
     "crates/ucx-cad",
+    "crates/ucx-ocr",
     "crates/ucx",
     "crates/ucx-cli",
     "crates/ucx-ffi",
@@ -37,6 +38,7 @@ ucx-ooxml = { path = "crates/ucx-ooxml" }
 ucx-html = { path = "crates/ucx-html" }
 ucx-proyecto = { path = "crates/ucx-proyecto" }
 ucx-cad = { path = "crates/ucx-cad" }
+ucx-ocr = { path = "crates/ucx-ocr" }
 ucx = { path = "crates/ucx" }
 ucx-legado = { path = "crates/ucx-legado" }
 ttf-parser = "0.25"

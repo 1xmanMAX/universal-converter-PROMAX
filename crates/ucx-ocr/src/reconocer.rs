@@ -1,0 +1,484 @@
+//! **Imagen → renglones reconocidos**, con `ocrs`.
+//!
+//! El camino es el de `ocrs` (detección de palabras → renglones → reconocimiento), con tres cosas
+//! más: la probabilidad de la detección se guarda por palabra (para dar una confianza), la página
+//! se endereza si está torcida (se mide la pendiente de los renglones y, si pasa de medio grado, se
+//! gira la imagen y se vuelve a detectar), y de cada renglón se mide en la tinta su línea base y
+//! la altura de las mayúsculas, que es lo que hace falta para poner el texto encima en su sitio.
+
+use image::GrayImage;
+use ocrs::{ImageSource, OcrEngine, TextItem};
+use rten_imageproc::{BoundingRect, RetrievalMode, RotatedRect, find_contours, min_area_rect, simplify_polygon};
+use rten_tensor::prelude::*;
+use rten_tensor::NdTensor;
+
+use crate::modelos::motor;
+
+/// Una caja en píxeles de la imagen (origen arriba a la izquierda).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CajaPx {
+    pub x: f32,
+    pub y: f32,
+    pub ancho: f32,
+    pub alto: f32,
+}
+
+impl CajaPx {
+    pub fn derecha(&self) -> f32 {
+        self.x + self.ancho
+    }
+    pub fn abajo(&self) -> f32 {
+        self.y + self.alto
+    }
+}
+
+/// Una palabra reconocida.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PalabraOcr {
+    pub texto: String,
+    pub caja: CajaPx,
+    /// 0..1: probabilidad media de la detección en la palabra por lo verosímil de lo leído
+    /// (`ocrs` no da la probabilidad del reconocimiento; ver [`LineaOcr::confianza`]).
+    pub confianza: f32,
+}
+
+/// Un renglón reconocido.
+///
+/// Si la página estaba torcida (`angulo` ≠ 0), las cajas son las del renglón **enderezado**
+/// (ancho y alto reales) puestas con su centro donde está el renglón en la imagen original.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineaOcr {
+    pub texto: String,
+    pub caja: CajaPx,
+    /// La línea base medida en la tinta (y en píxeles, en el marco de `caja`).
+    pub base: f32,
+    /// De la línea base a lo alto de la tinta (mayúsculas, astas y tildes), en píxeles.
+    pub altura_tinta: f32,
+    pub palabras: Vec<PalabraOcr>,
+    /// Media de las confianzas de las palabras, pesada por su número de letras. Es una
+    /// estimación: la detección casi nunca falla en texto impreso, lo que puede fallar es la
+    /// lectura, y esa parte solo se juzga por lo verosímil de los caracteres.
+    pub confianza: f32,
+    /// Giro de la página en grados (positivo = los renglones bajan hacia la derecha).
+    pub angulo: f32,
+}
+
+/// Reconoce el texto de una imagen (PNG, JPEG, TIFF, BMP, GIF o WebP).
+pub fn reconocer_imagen(bytes: &[u8]) -> Result<Vec<LineaOcr>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Imagen no válida para OCR: {e}"))?;
+    reconocer_gris(&img.into_luma8())
+}
+
+/// Reconoce el texto de una imagen en grises ya decodificada (con tildes devueltas si es
+/// castellano).
+pub fn reconocer_gris(img: &GrayImage) -> Result<Vec<LineaOcr>, String> {
+    reconocer_gris_con(img, true)
+}
+
+/// Altura de palabra detectada (px, la caja del detector antes de ampliarla) con la que mejor lee
+/// el modelo: entrenado con texto de pantalla y fotos, con letras grandes pierde letras finales
+/// («wil», «Tota»): a 300 ppp un cuerpo 11 da cajas de ~31 px y lee mucho mejor reducido a la
+/// mitad (medido: CER 3,5 % → 0,3 % en inglés).
+const ALTURA_IDEAL: f32 = 18.0;
+
+/// Los renglones con menos confianza que esto son ruido (motas, bordes del escaneo).
+const CONFIANZA_RUIDO: f32 = 0.35;
+
+/// Como [`reconocer_gris`]; `idioma` = `false` deja el texto tal cual sale del modelo (con «?»
+/// donde había una letra que el modelo no conoce).
+pub fn reconocer_gris_con(img: &GrayImage, idioma: bool) -> Result<Vec<LineaOcr>, String> {
+    let m = motor()?;
+    let (w, h) = img.dimensions();
+    if w < 8 || h < 8 {
+        return Ok(Vec::new());
+    }
+    // 1. La escala: se lleva la altura mediana de las palabras a la ideal. Una imagen grande se
+    //    mide ya reducida a la mitad (detectar cuesta en proporción a los píxeles) y, si esa
+    //    escala vale, se sigue con ella.
+    let redimensionar = |f: f32| {
+        let (nw, nh) = (((w as f32 * f).round() as u32).max(8), ((h as f32 * f).round() as u32).max(8));
+        let filtro = if f < 1.0 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::CatmullRom };
+        image::imageops::resize(img, nw, nh, filtro)
+    };
+    let f_sonda = if w.max(h) > 2000 { 0.5 } else { 1.0 };
+    let mut actual: std::borrow::Cow<GrayImage> = if f_sonda < 1.0 { std::borrow::Cow::Owned(redimensionar(f_sonda)) } else { std::borrow::Cow::Borrowed(img) };
+    let (mut palabras, mut renglones) = detectar(m, &actual)?;
+    let mut alturas: Vec<f32> = palabras.iter().filter(|p| p.prob > 0.4).map(|p| p.rect.width().min(p.rect.height()) / f_sonda).collect();
+    alturas.sort_by(f32::total_cmp);
+    let mediana = alturas.get(alturas.len() / 2).copied().unwrap_or(ALTURA_IDEAL);
+    depurar(|| format!("{} palabras, altura mediana {mediana:.1} px", alturas.len()));
+    let mut escala = if alturas.len() >= 3 && mediana > ALTURA_IDEAL * 1.3 {
+        ALTURA_IDEAL / mediana
+    } else if alturas.len() >= 3 && mediana < ALTURA_IDEAL * 0.6 {
+        (ALTURA_IDEAL * 0.8 / mediana).min(2.5)
+    } else {
+        1.0
+    };
+    if alturas.len() < 3 {
+        escala = f_sonda;
+    }
+    if (escala / f_sonda - 1.0).abs() <= 0.2 {
+        escala = f_sonda;
+    } else {
+        actual = if escala == 1.0 { std::borrow::Cow::Borrowed(img) } else { std::borrow::Cow::Owned(redimensionar(escala)) };
+        (palabras, renglones) = detectar(m, &actual)?;
+    }
+    let img: &GrayImage = &actual;
+    // 2. El giro.
+    let angulo = inclinacion(&renglones);
+    let mut lineas = if angulo.abs() > 0.5 && angulo.abs() < 15.0 {
+        let derecha = girar(img, angulo);
+        let (p2, r2) = detectar(m, &derecha)?;
+        leer(m, &derecha, &p2, &r2, angulo, (img.width() as f32 / 2.0, img.height() as f32 / 2.0))?
+    } else {
+        leer(m, img, &palabras, &renglones, 0.0, (0.0, 0.0))?
+    };
+    lineas.retain(|l| l.confianza >= CONFIANZA_RUIDO);
+    unir_renglones(&mut lineas);
+    // 3. De vuelta a los píxeles de la imagen original.
+    if escala != 1.0 {
+        let f = 1.0 / escala;
+        let k = |c: CajaPx| CajaPx { x: c.x * f, y: c.y * f, ancho: c.ancho * f, alto: c.alto * f };
+        for l in &mut lineas {
+            l.caja = k(l.caja);
+            l.base *= f;
+            l.altura_tinta *= f;
+            for p in &mut l.palabras {
+                p.caja = k(p.caja);
+            }
+        }
+    }
+    // 4. Las letras que el modelo no tiene (tildes, eñes, ¿¡, apóstrofos), con toda la página.
+    if idioma && !lineas.is_empty() {
+        let todo = lineas.iter().map(|l| l.texto.as_str()).collect::<Vec<_>>().join("\n");
+        let arreglado = if crate::espanol::parece_espanol(&todo) { crate::espanol::restaurar(&todo) } else { crate::espanol::limpiar(&todo) };
+        let nuevos: Vec<&str> = arreglado.split('\n').collect();
+        if nuevos.len() == lineas.len() {
+            for (l, t) in lineas.iter_mut().zip(nuevos) {
+                let ps: Vec<&str> = t.split_whitespace().collect();
+                if ps.len() == l.palabras.len() {
+                    for (p, n) in l.palabras.iter_mut().zip(&ps) {
+                        p.texto = n.to_string();
+                    }
+                }
+                l.texto = t.to_string();
+            }
+        }
+    }
+    Ok(lineas)
+}
+
+/// Con `UCX_OCR_DEPURAR` puesta, escribe por stderr los pasos y sus tiempos.
+fn depurar(f: impl FnOnce() -> String) {
+    static SI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SI.get_or_init(|| std::env::var_os("UCX_OCR_DEPURAR").is_some()) {
+        eprintln!("ocr: {}", f());
+    }
+}
+
+/// Una palabra detectada y la probabilidad media de sus píxeles de texto.
+struct Detectada {
+    rect: RotatedRect,
+    prob: f32,
+}
+
+type Renglones = Vec<Vec<RotatedRect>>;
+
+fn entrada(m: &OcrEngine, img: &GrayImage) -> Result<ocrs::OcrInput, String> {
+    let src = ImageSource::from_bytes(img.as_raw(), img.dimensions()).map_err(|e| format!("OCR: {e}"))?;
+    m.prepare_input(src).map_err(|e| format!("OCR: {e}"))
+}
+
+/// Lo mismo que `OcrEngine::detect_words` (mismo umbral, ampliación y área mínima), guardando la
+/// probabilidad de cada palabra; y los renglones.
+fn detectar(m: &OcrEngine, img: &GrayImage) -> Result<(Vec<Detectada>, Renglones), String> {
+    let t = std::time::Instant::now();
+    let ent = entrada(m, img)?;
+    let mapa: NdTensor<f32, 2> = m.detect_text_pixels(&ent).map_err(|e| format!("OCR (detección): {e}"))?;
+    depurar(|| format!("detección {}x{}: {:?}", img.width(), img.height(), t.elapsed()));
+    let umbral = m.detection_threshold();
+    let mascara = mapa.map(|p| *p > umbral);
+    let [alto, ancho] = mapa.shape();
+    let mut palabras = Vec::new();
+    for poli in find_contours(mascara.view(), RetrievalMode::External).iter() {
+        let puntos: Vec<_> = poli.iter().map(|p| p.to_f32()).collect();
+        if puntos.len() < 3 {
+            continue;
+        }
+        let Some(mut r) = min_area_rect(&simplify_polygon(&puntos, 2.0)) else { continue };
+        // Probabilidad media de los píxeles de texto dentro de la caja.
+        let b = r.bounding_rect();
+        let (x0, y0) = (b.left().max(0.0) as usize, b.top().max(0.0) as usize);
+        let (x1, y1) = ((b.right().ceil() as usize).min(ancho), (b.bottom().ceil() as usize).min(alto));
+        let (mut s, mut n) = (0.0f32, 0u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = mapa[[y, x]];
+                if p > umbral {
+                    s += p;
+                    n += 1;
+                }
+            }
+        }
+        r.resize(r.width() + 6.0, r.height() + 6.0);
+        if r.area() >= 100.0 {
+            palabras.push(Detectada { rect: r, prob: if n > 0 { s / n as f32 } else { 0.0 } });
+        }
+    }
+    let rects: Vec<RotatedRect> = palabras.iter().map(|p| p.rect).collect();
+    let renglones = m.find_text_lines(&ent, &rects);
+    Ok((palabras, renglones))
+}
+
+/// La pendiente mediana de los renglones (por los centros de sus palabras), en grados.
+fn inclinacion(renglones: &Renglones) -> f32 {
+    let mut angulos: Vec<(f32, f32)> = Vec::new();
+    for r in renglones.iter().filter(|r| r.len() >= 3) {
+        let c: Vec<(f32, f32)> = r.iter().map(|w| (w.center().x, w.center().y)).collect();
+        let n = c.len() as f32;
+        let mx = c.iter().map(|p| p.0).sum::<f32>() / n;
+        let my = c.iter().map(|p| p.1).sum::<f32>() / n;
+        let sxx: f32 = c.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        let sxy: f32 = c.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        if sxx > 1.0 {
+            angulos.push(((sxy / sxx).atan().to_degrees(), sxx.sqrt()));
+        }
+    }
+    if angulos.len() < 2 {
+        return 0.0;
+    }
+    angulos.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Mediana pesada por la longitud del renglón.
+    let total: f32 = angulos.iter().map(|a| a.1).sum();
+    let mut acum = 0.0;
+    for a in &angulos {
+        acum += a.1;
+        if acum >= total / 2.0 {
+            return a.0;
+        }
+    }
+    0.0
+}
+
+/// La imagen girada `-grados` alrededor de su centro (bilineal, fondo blanco): endereza unos
+/// renglones que bajaban `grados` hacia la derecha.
+pub fn girar(img: &GrayImage, grados: f32) -> GrayImage {
+    let (w, h) = img.dimensions();
+    let (s, c) = grados.to_radians().sin_cos();
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let src = img.as_raw();
+    let mut out = vec![255u8; src.len()];
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        let fila = &mut out[(y * w) as usize..((y + 1) * w) as usize];
+        for (x, o) in fila.iter_mut().enumerate() {
+            let dx = x as f32 - cx;
+            let sx = c * dx - s * dy + cx;
+            let sy = s * dx + c * dy + cy;
+            if sx < 0.0 || sy < 0.0 || sx >= (w - 1) as f32 || sy >= (h - 1) as f32 {
+                continue;
+            }
+            let (x0, y0) = (sx as u32, sy as u32);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let p = |xx: u32, yy: u32| src[(yy * w + xx) as usize] as f32;
+            let a = p(x0, y0) * (1.0 - fx) + p(x0 + 1, y0) * fx;
+            let b = p(x0, y0 + 1) * (1.0 - fx) + p(x0 + 1, y0 + 1) * fx;
+            *o = (a * (1.0 - fy) + b * fy).round() as u8;
+        }
+    }
+    GrayImage::from_raw(w, h, out).expect("mismo tamaño")
+}
+
+/// Reconoce los renglones y mide su tinta. Si `angulo` ≠ 0, `img` es la imagen ya enderezada y
+/// las cajas se devuelven con su centro llevado a la imagen original (girando alrededor de `centro`).
+fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Renglones, angulo: f32, centro: (f32, f32)) -> Result<Vec<LineaOcr>, String> {
+    let ent = entrada(m, img)?;
+    let t = std::time::Instant::now();
+    let textos = m.recognize_text(&ent, renglones).map_err(|e| format!("OCR (reconocimiento): {e}"))?;
+    depurar(|| format!("reconocimiento de {} renglones: {:?}", renglones.len(), t.elapsed()));
+    let (s, c) = angulo.to_radians().sin_cos();
+    // Lleva una caja del marco enderezado al original (solo se mueve su centro).
+    let al_original = |k: CajaPx| -> (f32, f32) {
+        if angulo == 0.0 {
+            return (0.0, 0.0);
+        }
+        let (mx, my) = (k.x + k.ancho / 2.0 - centro.0, k.y + k.alto / 2.0 - centro.1);
+        (c * mx - s * my + centro.0 - (k.x + k.ancho / 2.0), s * mx + c * my + centro.1 - (k.y + k.alto / 2.0))
+    };
+    let mut out = Vec::new();
+    for (rects, linea) in renglones.iter().zip(textos) {
+        let Some(linea) = linea else { continue };
+        let texto = linea.to_string();
+        let texto = texto.trim();
+        if texto.chars().count() < 2 && !texto.chars().any(|ch| ch.is_alphanumeric()) {
+            continue;
+        }
+        // La caja: la de las palabras detectadas (más fiable en vertical que la de los caracteres).
+        let mut k = union(rects.iter().map(|r| r.bounding_rect()));
+        let kc = linea.bounding_rect();
+        k.x = k.x.max(kc.left() as f32 - 2.0).min(k.x + k.ancho);
+        k.ancho = (kc.right() as f32 + 2.0).min(k.derecha()) - k.x;
+        let (base, tinta) = medir_tinta(img, k);
+        let mut pal = Vec::new();
+        for wd in linea.words() {
+            let r = wd.bounding_rect();
+            let kw = CajaPx { x: r.left() as f32, y: k.y, ancho: (r.right() - r.left()) as f32, alto: k.alto };
+            let prob = probabilidad(palabras, kw);
+            let t = wd.to_string();
+            let conf = (prob * verosimilitud(&t)).clamp(0.0, 1.0);
+            pal.push(PalabraOcr { texto: t, caja: kw, confianza: conf });
+        }
+        let letras: usize = pal.iter().map(|p| p.texto.chars().count()).sum::<usize>().max(1);
+        let confianza = pal.iter().map(|p| p.confianza * p.texto.chars().count() as f32).sum::<f32>() / letras as f32;
+        let (dx, dy) = al_original(k);
+        let mover = |b: CajaPx| CajaPx { x: b.x + dx, y: b.y + dy, ..b };
+        out.push(LineaOcr {
+            texto: texto.to_string(),
+            caja: mover(k),
+            base: base + dy,
+            altura_tinta: tinta,
+            palabras: pal.into_iter().map(|p| PalabraOcr { caja: mover(p.caja), ..p }).collect(),
+            confianza,
+            angulo,
+        });
+    }
+    Ok(out)
+}
+
+/// Junta los trozos de un mismo renglón que `ocrs` dio por separado (pasa con ruido o con la
+/// página algo torcida: «El niño señaló» + «señaló que la canción…», o una palabra que no se
+/// detectó en medio): misma altura, y se solapan o los separa menos de 1,6 veces su alto. Las
+/// palabras repetidas (solapadas más de la mitad) se quedan una vez, la de más confianza.
+fn unir_renglones(lineas: &mut Vec<LineaOcr>) {
+    let mut i = 0;
+    while i < lineas.len() {
+        let mut j = i + 1;
+        let mut unido = false;
+        while j < lineas.len() {
+            let (a, b) = (&lineas[i].caja, &lineas[j].caja);
+            let alto = a.alto.min(b.alto);
+            let solape_v = a.abajo().min(b.abajo()) - a.y.max(b.y);
+            let hueco = a.x.max(b.x) - a.derecha().min(b.derecha());
+            if solape_v >= alto * 0.6 && hueco < alto * 1.6 && (lineas[i].base - lineas[j].base).abs() < alto * 0.4 {
+                let b = lineas.remove(j);
+                let a = &mut lineas[i];
+                for p in b.palabras {
+                    let repetida = a.palabras.iter_mut().find(|q| {
+                        let s = q.caja.derecha().min(p.caja.derecha()) - q.caja.x.max(p.caja.x);
+                        s > 0.5 * q.caja.ancho.min(p.caja.ancho)
+                    });
+                    match repetida {
+                        Some(q) if q.confianza >= p.confianza => {}
+                        Some(q) => *q = p,
+                        None => a.palabras.push(p),
+                    }
+                }
+                a.palabras.sort_by(|p, q| p.caja.x.total_cmp(&q.caja.x));
+                a.texto = a.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+                let x1 = a.caja.derecha().max(b.caja.derecha());
+                let y1 = a.caja.abajo().max(b.caja.abajo());
+                a.caja.x = a.caja.x.min(b.caja.x);
+                a.caja.y = a.caja.y.min(b.caja.y);
+                a.caja.ancho = x1 - a.caja.x;
+                a.caja.alto = y1 - a.caja.y;
+                let n = a.palabras.iter().map(|p| p.texto.chars().count()).sum::<usize>().max(1) as f32;
+                a.confianza = a.palabras.iter().map(|p| p.confianza * p.texto.chars().count() as f32).sum::<f32>() / n;
+                unido = true;
+            } else {
+                j += 1;
+            }
+        }
+        if !unido {
+            i += 1;
+        }
+    }
+}
+
+fn union(rs: impl Iterator<Item = rten_imageproc::Rect<f32>>) -> CajaPx {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for r in rs {
+        x0 = x0.min(r.left());
+        y0 = y0.min(r.top());
+        x1 = x1.max(r.right());
+        y1 = y1.max(r.bottom());
+    }
+    if x0 > x1 {
+        return CajaPx::default();
+    }
+    CajaPx { x: x0.max(0.0), y: y0.max(0.0), ancho: x1 - x0.max(0.0), alto: y1 - y0.max(0.0) }
+}
+
+/// La probabilidad media de las palabras detectadas que se solapan con la caja.
+fn probabilidad(palabras: &[Detectada], k: CajaPx) -> f32 {
+    let (mut s, mut n) = (0.0, 0.0);
+    for p in palabras {
+        let b = p.rect.bounding_rect();
+        let ix = (b.right().min(k.derecha()) - b.left().max(k.x)).max(0.0);
+        let iy = (b.bottom().min(k.abajo()) - b.top().max(k.y)).max(0.0);
+        let a = ix * iy;
+        if a > 0.0 {
+            s += p.prob * a;
+            n += a;
+        }
+    }
+    if n > 0.0 { s / n } else { 0.5 }
+}
+
+/// 0..1: lo verosímil que es una palabra impresa (letras, cifras y la puntuación corriente valen;
+/// símbolos raros, mezclas de mayúsculas y minúsculas y palabras sin vocales restan).
+fn verosimilitud(t: &str) -> f32 {
+    let n = t.chars().count().max(1) as f32;
+    let raros = t.chars().filter(|c| matches!(c, '^' | '_' | '`' | '{' | '}' | '|' | '~' | '\\' | '<' | '>' | '[' | ']' | '#' | '*' | '=' | '+')).count() as f32;
+    let letras: Vec<char> = t.chars().filter(|c| c.is_alphabetic()).collect();
+    let mut v = 1.0 - (raros / n).min(1.0) * 0.8;
+    if letras.len() >= 4 {
+        let vocales = letras.iter().filter(|c| "aeiouyáéíóúAEIOUYÁÉÍÓÚ".contains(**c)).count();
+        if vocales == 0 {
+            v *= 0.6;
+        }
+        let cambios = letras.windows(2).filter(|p| p[0].is_lowercase() && p[1].is_uppercase()).count();
+        if cambios > 0 {
+            v *= 0.75;
+        }
+    }
+    v
+}
+
+/// La línea base (y de la última fila densa de tinta) y la altura de la tinta sobre ella, de un
+/// renglón; a partir del perfil horizontal de píxeles oscuros de su caja.
+fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
+    let (w, h) = img.dimensions();
+    let x0 = k.x.max(0.0) as u32;
+    let x1 = (k.derecha().ceil() as u32).min(w);
+    let y0 = k.y.max(0.0) as u32;
+    let y1 = (k.abajo().ceil() as u32).min(h);
+    let por_defecto = (k.y + k.alto * 0.78, k.alto * 0.62);
+    if x1 <= x0 + 2 || y1 <= y0 + 4 {
+        return por_defecto;
+    }
+    // Umbral: a medio camino entre el papel y la tinta de la caja.
+    let (mut min, mut max) = (255u8, 0u8);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x, y).0[0];
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    if max < min + 40 {
+        return por_defecto;
+    }
+    let umbral = (min as u16 + max as u16) / 2;
+    let perfil: Vec<u32> = (y0..y1).map(|y| (x0..x1).filter(|&x| (img.get_pixel(x, y).0[0] as u16) < umbral).count() as u32).collect();
+    let pico = *perfil.iter().max().unwrap_or(&0);
+    if pico == 0 {
+        return por_defecto;
+    }
+    let denso = (pico as f32 * 0.35) as u32;
+    let leve = (pico as f32 * 0.04).max(1.0) as u32;
+    let Some(ult) = perfil.iter().rposition(|&n| n >= denso) else { return por_defecto };
+    let Some(pri) = perfil.iter().position(|&n| n >= leve) else { return por_defecto };
+    let base = (y0 as usize + ult + 1) as f32;
+    let alto = base - (y0 as usize + pri) as f32;
+    if alto < 3.0 { por_defecto } else { (base, alto) }
+}
