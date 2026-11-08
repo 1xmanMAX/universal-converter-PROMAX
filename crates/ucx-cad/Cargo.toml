@@ -1,0 +1,19 @@
+[package]
+name = "ucx-cad"
+description = "Planos de AutoCAD (DWG y DXF) a hojas vectoriales (PDF, SVG), a un visor web de un solo archivo y a DXF"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ucx-modelo.workspace = true
+ucx-fuentes.workspace = true
+# Lectura de DWG y DXF (ASCII y binario) en Rust puro: el mismo código que el `opencadcodec` que usa
+# PixPin (mismo autor y misma API), publicado en crates.io (MPL-2.0).
+acadrust = "0.6.8"
+base64.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+ucx-pdf.workspace = true
+ucx-html.workspace = true

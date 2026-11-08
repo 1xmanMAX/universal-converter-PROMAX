@@ -62,7 +62,7 @@ fn main() {
     }
     if args[0] == "formatos" {
         use Formato::*;
-        for f in [Pdf, Docx, Pptx, Xlsx, Xls, Mpp, Mpx, Mspdi, Xer, Bc3, Markdown, Html, Epub, Csv, Texto, Json, Pixpin, Excalidraw] {
+        for f in [Pdf, Docx, Pptx, Xlsx, Xls, Mpp, Mpx, Mspdi, Xer, Bc3, Markdown, Html, Epub, Csv, Texto, Json, Pixpin, Excalidraw, Dwg, Dxf, Doc, Ppt, Odt, Ods, Odp, Rtf] {
             let d: Vec<&str> = ucx::destinos_de(f).iter().map(|x| x.extension()).collect();
             if !d.is_empty() {
                 println!("{:>10} → {}", f.extension(), d.join(", "));

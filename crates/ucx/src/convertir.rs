@@ -42,13 +42,19 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
         Docx => vec![Pdf, Html, Png, Svg, Pptx, Xlsx, Markdown, Texto],
         Pptx => vec![Pdf, Html, Png, Svg, Docx, Markdown, Texto],
         Xlsx | Xls => vec![Pdf, Html, Csv, Xlsx, Png, Svg, Docx, Markdown, Texto],
-        Markdown => vec![Html],
+        Doc | Rtf | Odt => vec![Pdf, Html, Png, Svg, Docx, Pptx, Xlsx, Markdown, Texto],
+        Ods => vec![Pdf, Html, Csv, Xlsx, Png, Svg, Docx, Markdown, Texto],
+        Odp | Ppt => vec![Pdf, Html, Png, Svg, Pptx, Docx, Markdown, Texto],
+        Html => vec![Docx, Pdf, Png],
+        Markdown => vec![Html, Docx, Pdf, Png],
         Epub => vec![Html],
         Csv => vec![Html, Xlsx],
         Texto => vec![Html],
         Json => vec![Html],
         Pixpin => vec![Html],
         Excalidraw => vec![Svg, Html],
+        Dwg => vec![Pdf, Html, Svg, Png, Dxf],
+        Dxf => vec![Pdf, Html, Svg, Png],
         Mpp | Mpx | Mspdi | Xer | Bc3 => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
         _ => vec![],
     }
@@ -56,11 +62,16 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
 
 /// Las hojas maquetadas de cualquier formato que las tenga.
 pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Result<Hojas, Error> {
+    if let Some(r) = a_ooxml(bytes, f, Formato::Pdf) {
+        let (b, g) = r?;
+        return hojas_de(&b, g, op, lib);
+    }
     let mut h = match f {
         Formato::Docx => crate::office::maquetar(bytes, pixpin_office::Tipo::Word, lib)?,
         Formato::Pptx => crate::office::maquetar(bytes, pixpin_office::Tipo::PowerPoint, lib)?,
         Formato::Xlsx | Formato::Xls => crate::hojas_calculo::maquetar(bytes, lib)?,
         Formato::Mpp | Formato::Mpx | Formato::Mspdi | Formato::Xer => ucx_proyecto::a_hojas(&leer_cronograma(bytes, None)?),
+        Formato::Dwg | Formato::Dxf => ucx_cad::a_hojas(&ucx_cad::leer(bytes, None).map_err(Error::Lectura)?, &ucx_cad::OpcionesPlano::default()),
         Formato::Bc3 => ucx_proyecto::bc3::obra_a_hojas(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?),
         Formato::Pdf => {
             let lo = ucx_pdf::OpcionesLectura {
@@ -76,6 +87,24 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
         h.paginas = op.paginas.iter().filter_map(|&n| h.paginas.get(n.wrapping_sub(1)).cloned()).collect();
     }
     Ok(h)
+}
+
+/// Los formatos «de los demás» (Word/PowerPoint 97, ODF, RTF, HTML, Markdown) pasan primero a
+/// OOXML fiel (ucx-legado) y siguen por el camino de Office, que es el de más fidelidad.
+fn a_ooxml(bytes: &[u8], origen: Formato, destino: Formato) -> Option<Result<(Vec<u8>, Formato), Error>> {
+    use Formato::*;
+    let r = match (origen, destino) {
+        (Odt, _) => ucx_legado::odt_a_docx(bytes).map(|b| (b, Docx)),
+        (Rtf, _) => ucx_legado::rtf_a_docx(bytes).map(|b| (b, Docx)),
+        (Doc, _) => ucx_legado::doc_a_docx(bytes).map(|b| (b, Docx)),
+        (Ods, _) => ucx_legado::ods_a_xlsx(bytes).map(|b| (b, Xlsx)),
+        (Odp, _) => ucx_legado::odp_a_pptx(bytes).map(|b| (b, Pptx)),
+        (Ppt, _) => ucx_legado::ppt_a_pptx(bytes).map(|b| (b, Pptx)),
+        (Html, Docx | Pdf | Png | Svg) => ucx_legado::html_a_docx(bytes).map(|b| (b, Docx)),
+        (Markdown, Docx | Pdf | Png | Svg) => ucx_legado::markdown_a_docx(&String::from_utf8_lossy(bytes)).map(|b| (b, Docx)),
+        _ => return None,
+    };
+    Some(r.map_err(Error::Lectura))
 }
 
 /// El documento editable (análisis de maquetación de las hojas).
@@ -168,6 +197,10 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
     let lib = Libreria::global();
     let origen = Formato::detectar(bytes, nombre).ok_or(Error::Desconocido)?;
     use Formato::*;
+    if let Some(r) = a_ooxml(bytes, origen, destino) {
+        let (b, f) = r?;
+        return if f == destino { Ok(b) } else { convertir(&b, None, destino, op) };
+    }
     let sin_camino = || Error::SinCamino(origen, destino);
     match (origen, destino) {
         // Caminos directos, sin pasar por las hojas.
@@ -199,6 +232,8 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
             let svg = ucx_html::excalidraw_a_svg(bytes).map_err(Error::Lectura)?;
             Ok(format!("<!doctype html><html lang=\"es\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{}</title><body style=\"margin:0;background:#fff\">{svg}</body></html>", ucx_html::escapar(&titulo(nombre, None))).into_bytes())
         }
+        (Dwg | Dxf, Html) => Ok(ucx_cad::a_html(&ucx_cad::leer(bytes, nombre).map_err(Error::Lectura)?).into_bytes()),
+        (Dwg, Dxf) => ucx_cad::a_dxf(&ucx_cad::leer(bytes, nombre).map_err(Error::Lectura)?).map(String::into_bytes).map_err(Error::Escritura),
         (o, d) if o == d && o != Pdf => Ok(bytes.to_vec()),
         (_, Pdf) => {
             let h = hojas_de(bytes, origen, op, lib)?;

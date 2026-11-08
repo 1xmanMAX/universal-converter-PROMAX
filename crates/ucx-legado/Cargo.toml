@@ -1,0 +1,24 @@
+[package]
+name = "ucx-legado"
+description = "Formatos «de los demás» (ODF, RTF, Word/PowerPoint 97, HTML, Markdown) a OOXML fiel, para que el motor de DOCX/PPTX/XLSX los maquete"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zip.workspace = true
+ucx-ooxml = { workspace = true, optional = true }
+pixpin-hojas.workspace = true
+pixpin-office = { workspace = true, optional = true }
+roxmltree = "0.21"
+encoding_rs = "0.8"
+base64.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[features]
+default = ["xlsx"]
+# ODS → XLSX escribe el libro con `ucx_ooxml::libro_a_xlsx`.
+xlsx = ["dep:ucx-ooxml", "dep:pixpin-office"]
+
+[dev-dependencies]
+flate2.workspace = true
