@@ -770,12 +770,15 @@ impl Escritor<'_> {
             return 0.0;
         }
         if t.formula.is_some() {
-            // Una fórmula: lo que medía en el original con algo de holgura (lo que mide en
-            // Word con Cambria Math), repartido entre sus caracteres; los espacios, como texto.
+            // Una fórmula: lo que medía en el original con holgura, repartido entre sus
+            // caracteres; los espacios, como texto.
             let nucleo = texto.trim();
             let total = t.texto.trim().chars().count().max(1);
             let espacios = texto.chars().count() - nucleo.chars().count();
-            let ancho = (t.ancho * 1.06).max(t.formula.as_deref().map_or(0.0, |f| crate::omml::ancho_en_linea(f, t.letra.tam.max(11.0))));
+            // (LibreOffice pinta las fórmulas a 12 pt y con más aire: con esta medida el renglón
+            // cabe en Word y en LibreOffice; en Word el texto de al lado puede ir algo apretado.)
+            let k = (13.0 / t.letra.tam.max(1.0)).clamp(1.1, 1.4);
+            let ancho = (t.ancho * k).max(t.formula.as_deref().map_or(0.0, |f| crate::omml::ancho_en_linea(f, t.letra.tam.max(12.0))));
             return ancho * nucleo.chars().count() as f32 / total as f32 + self.lib.ancho(&" ".repeat(espacios), &letra_office(t));
         }
         self.lib.ancho(texto, &letra_office(t)) + extra * texto.chars().count() as f32

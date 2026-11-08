@@ -146,7 +146,8 @@ pub fn ancho_en_linea(f: &Formula, tam: f32) -> f32 {
     let indice = 0.7 * tam;
     match f {
         Formula::Fila(v) => v.iter().map(|x| ancho_en_linea(x, tam)).sum(),
-        Formula::Texto { s, .. } => s.chars().count() as f32 * 0.5 * tam,
+        // (Los signos de relación llevan aire a los lados.)
+        Formula::Texto { s, .. } => s.chars().map(|c| if "=<>≤≥≈≠∈→←|∣+−±×·".contains(c) { 1.0 } else if "()[]{}".contains(c) { 0.6 } else { 0.55 }).sum::<f32>() * tam,
         Formula::Sub { base, sub } => ancho_en_linea(base, tam) + ancho_en_linea(sub, indice),
         Formula::Sup { base, sup } => ancho_en_linea(base, tam) + ancho_en_linea(sup, indice),
         Formula::SubSup { base, sub, sup } => ancho_en_linea(base, tam) + ancho_en_linea(sub, indice).max(ancho_en_linea(sup, indice)),

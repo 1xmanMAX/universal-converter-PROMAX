@@ -166,6 +166,10 @@ fn atomos_de(t: &Tramo, base: f32) -> Vec<Atomo> {
             }
         }
         let mut s: String = cs[i..j].iter().collect();
+        // La barra de la probabilidad condicionada (`P(y|x)`, `\mid`): entre dos letras.
+        if s == "|" && i > 0 && cs[i - 1].is_alphanumeric() && cs.get(i + 1).is_some_and(|c| c.is_alphanumeric()) {
+            s = "∣".into();
+        }
         if simbolo && k == 0 {
             s = s.chars().map(|c| pizarra(c).unwrap_or(c)).collect();
         }
@@ -210,12 +214,52 @@ fn componer(mut atomos: Vec<Atomo>, rayas: &[(usize, Raya)], usadas: &mut Vec<us
         let otros: Vec<Atomo> = atomos.iter().filter(|a| !a.es_operador_grande() && !bajo_el_signo(a)).cloned().collect();
         let base = if otros.is_empty() { op.base } else { base_principal(&otros) };
         let eje = base - 0.25 * op.tam;
-        let limite = |a: &Atomo| bajo_el_signo(a) && a.tam < 0.9 * op.tam && (a.abajo < eje - 0.3 * op.tam || a.arriba > eje + 0.3 * op.tam);
-        if !atomos.iter().any(limite) {
+        // Los límites: lo pequeño encima o debajo del eje que empieza bajo el signo, y lo que va
+        // pegado a ello («(x,y) ∈ Z» es más ancho que el ∑).
+        let vertical = |a: &Atomo| {
+            !a.es_operador_grande()
+                && a.tam < 0.9 * op.tam
+                && a.x0 >= op.x0 - 3.0 * op.tam
+                && a.x1 <= op.x1 + 3.0 * op.tam
+                && (a.abajo < eje - 0.3 * op.tam || a.arriba > eje + 0.3 * op.tam)
+        };
+        let mut elegidos = vec![false; atomos.len()];
+        for encima in [true, false] {
+            // (Lo que cae bajo otro operador grande es suyo.)
+            let de_otro = |a: &Atomo| atomos.iter().enumerate().any(|(j, o)| j != i && o.es_operador_grande() && a.cx() > o.x0 && a.cx() < o.x1);
+            let cand: Vec<usize> = (0..atomos.len()).filter(|&k| k != i && vertical(&atomos[k]) && (atomos[k].base < eje) == encima && !de_otro(&atomos[k])).collect();
+            for &k in &cand {
+                if bajo_el_signo(&atomos[k]) {
+                    elegidos[k] = true;
+                }
+            }
+            loop {
+                let mut mas = false;
+                for &k in &cand {
+                    if !elegidos[k]
+                        && cand.iter().any(|&m| elegidos[m] && (atomos[k].x0 - atomos[m].x1).max(atomos[m].x0 - atomos[k].x1) < 0.4 * op.tam)
+                    {
+                        elegidos[k] = true;
+                        mas = true;
+                    }
+                }
+                if !mas {
+                    break;
+                }
+            }
+        }
+        if !elegidos.iter().any(|x| *x) {
             i += 1;
             continue;
         }
-        let (lims, resto): (Vec<Atomo>, Vec<Atomo>) = atomos.into_iter().enumerate().filter(|(k, _)| *k != i).map(|x| x.1).partition(limite);
+        let mut lims = Vec::new();
+        let mut resto = Vec::new();
+        for (k, a) in atomos.into_iter().enumerate() {
+            if k == i {
+                continue;
+            }
+            if elegidos[k] { lims.push(a) } else { resto.push(a) }
+        }
         let (sobre, bajo): (Vec<Atomo>, Vec<Atomo>) = lims.into_iter().partition(|a| a.base < eje);
         let x0 = sobre.iter().chain(&bajo).map(|a| a.x0).fold(op.x0, f32::min);
         let x1 = sobre.iter().chain(&bajo).map(|a| a.x1).fold(op.x1, f32::max);
@@ -389,6 +433,13 @@ fn fila(mut atomos: Vec<Atomo>) -> Formula {
             (None, None) => *base_f,
         });
     }
+    // Una sola barra en la fila es la de la probabilidad condicionada (`P(x|z)`, `\mid`); dos
+    // son un valor absoluto.
+    let mut items = items;
+    let barras: Vec<usize> = items.iter().enumerate().filter(|(_, f)| matches!(f, Formula::Texto { s, .. } if s == "|")).map(|x| x.0).collect();
+    if barras.len() == 1 && barras[0] > 0 && barras[0] + 1 < items.len() {
+        items[barras[0]] = Formula::texto_recto("∣");
+    }
     let items = delimitadores(items);
     let items = cuerpos_de_operadores(items);
     let items = juntar_textos(items);
@@ -466,7 +517,7 @@ fn cuerpos_de_operadores(items: Vec<Formula>) -> Vec<Formula> {
             // (Dentro de un paréntesis abierto tras el signo no se corta.)
             let mut nivel = 0i32;
             while let Some(sig) = it.peek() {
-                let corta = nivel <= 0 && (matches!(sig, Formula::Texto { s, .. } if s.chars().next().is_some_and(relacion)) || matches!(sig, Formula::Operador { .. }));
+                let corta = nivel <= 0 && matches!(sig, Formula::Texto { s, .. } if s.chars().next().is_some_and(relacion));
                 if corta {
                     break;
                 }
@@ -478,7 +529,8 @@ fn cuerpos_de_operadores(items: Vec<Formula>) -> Vec<Formula> {
             let cuerpo = if v.is_empty() {
                 cuerpo
             } else {
-                let v = juntar_textos(v);
+                // (Un ∑ dentro de otro: ∑_x ∑_t …)
+                let v = juntar_textos(cuerpos_de_operadores(v));
                 Box::new(if v.len() == 1 { v.into_iter().next().unwrap() } else { Formula::Fila(v) })
             };
             out.push(Formula::Operador { op, bajo, sobre, cuerpo });
@@ -813,7 +865,8 @@ fn aparte(col: &mut Vec<Bloque>, c: (f32, f32), cuerpo: f32, rayas: &[(usize, Ra
         for r in &p.renglones {
             let tam = tam_r(r);
             let texto = r.texto();
-            if texto.chars().count() > 110 || r.tramos.iter().any(|t| t.letra.negrita) {
+            // (En negrita, palabras: un título; una letra en negrita es un vector.)
+            if texto.chars().count() > 110 || r.tramos.iter().any(|t| t.letra.negrita && t.texto.chars().filter(|c| c.is_alphabetic()).count() > 1) {
                 return 0;
             }
             // Una fórmula aparte va en la letra del cuerpo (o mayor), sus índices aparte.
@@ -830,7 +883,9 @@ fn aparte(col: &mut Vec<Bloque>, c: (f32, f32), cuerpo: f32, rayas: &[(usize, Ra
             if !sangrado || !corto || pal > 4 || m == 0 && !barra && !numero && texto.chars().any(char::is_alphabetic) {
                 return 0;
             }
-            if tam_fuerte && (numero || barra || texto.contains('=') && m >= 2 || m >= 4 && pal <= 2) {
+            // (Dos rótulos sueltos junto a unas rayas son una figura, no una fórmula.)
+            let poco = texto.chars().filter(|c| !c.is_whitespace()).count() < 3;
+            if tam_fuerte && !poco && (numero || barra || texto.contains('=') && m >= 2 || m >= 4 && pal <= 2) {
                 fuerte = true;
             }
         }
@@ -957,6 +1012,15 @@ fn ecuaciones_de(ps: &[&Parrafo], c: (f32, f32), rayas: &[(usize, Raya)], usadas
     for a in compuestos {
         let k = (0..lineas.len()).min_by(|&i, &j| (lineas[i] - a.base).abs().total_cmp(&(lineas[j] - a.base).abs())).unwrap_or(0);
         por_linea[k].push(a);
+    }
+    // Un renglón sin letras ni números (unos paréntesis grandes sueltos) va con el más cercano.
+    let con_algo = |v: &Vec<Atomo>| v.iter().any(|a| !matches!(&a.f, Formula::Texto { s, .. } if !s.chars().any(char::is_alphanumeric)));
+    while lineas.len() > 1 {
+        let Some(k) = (0..lineas.len()).find(|&k| !con_algo(&por_linea[k])) else { break };
+        let v = por_linea.remove(k);
+        let b = lineas.remove(k);
+        let j = (0..lineas.len()).min_by(|&x, &y| (lineas[x] - b).abs().total_cmp(&(lineas[y] - b).abs())).unwrap_or(0);
+        por_linea[j].extend(v);
     }
     usadas.extend(mias);
     let centro_col = (c.0 + c.1) / 2.0;

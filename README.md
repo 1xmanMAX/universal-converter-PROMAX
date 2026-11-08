@@ -77,6 +77,13 @@ Lo que lo hace bueno, aprendido de los mejores proyectos libres ([docs/investiga
   saltos del original. Cada hoja estima su alto y, si no cabe, comprime los espacios o pasa esa
   hoja sola a modo exacto. Las hojas que son formularios (cajas, etiquetas cortas) van en modo
   exacto, con un marco por pieza.
+* **Fórmulas como ecuaciones de Word** (OMML): fracciones, raíces, índices, sumatorios e integrales
+  con sus límites, paréntesis que crecen, letras de pizarra (ℝ) y negritas matemáticas; las
+  fórmulas destacadas llevan su número a la derecha. En HTML salen como MathML y en Markdown como
+  LaTeX (`$…$`).
+* **Figuras y tablas sin rejilla**: los trazos, imágenes y rótulos de una gráfica se agrupan en un
+  dibujo anclado en su sitio (y su cuadrícula ya no se toma por tabla); las tablas con solo rayas
+  horizontales (*booktabs*), solo verticales o filas sombreadas salen como tablas de Word y Excel.
 
 Verificado con documentos generados y PDF reales; cada resultado se vuelve a pasar a PDF con
 LibreOffice y se compara renglón a renglón (`pruebas/generar/comparar.py`):
@@ -90,6 +97,9 @@ LibreOffice y se compara renglón a renglón (`pruebas/generar/comparar.py`):
 | Publicación del IRS con tablas y fotos | 8 → 8 |
 | Instrucciones del 1040 | 6 → 6 |
 | Folleto en español a tres columnas | 2 → 2 |
+| BERT (arXiv, dos columnas, tablas *booktabs*) | 16 → 16 |
+| LLaMA (arXiv, tablas y gráficas) | 27 → 27 |
+| LoRA (arXiv) | 26 → 27 |
 
 **Calidad y robustez** ([docs/calidad.md](docs/calidad.md)): 1 088 conversiones sobre 131 archivos
 reales (93 % correctas; casi todos los errores son archivos rotos o cifrados que tampoco abre
@@ -125,6 +135,11 @@ completo de los formatos de PixPin y dónde está cada uno: [docs/formatos-de-pi
 | Windows, macOS, Linux, Android, iOS | App con arrastrar y soltar, lotes, vista previa | [app/README.md](app/README.md) (Tauri 2) |
 | Android (Kotlin), iOS (Swift), C/C++, .NET | Biblioteca | [bindings/README.md](bindings/README.md) (`crates/ucx-ffi`) |
 | Rust | Crate `ucx` | `ucx::convertir(&bytes, Some("a.pdf"), ucx::Formato::Docx, &Default::default())` |
+
+Compilado y probado (detalles y medidas en [docs/plataformas.md](docs/plataformas.md)): app de
+Linux (`.deb`, manejada de verdad con Xvfb), `ucx.exe` y `ucx_ffi.dll` de Windows (con wine),
+`libucx_ffi.so` de Android (arm64 y x86_64, alineada a 16 KB) y un APK, y comprobación para iOS.
+Falta probar en un teléfono real y en Windows/macOS reales.
 
 Las versiones se publican con `.github/workflows/release.yml` (binarios de la CLI, bibliotecas para
 Android/iOS y la app para cada sistema).
@@ -162,7 +177,7 @@ pruebas/         generadores de documentos de prueba y comparador visual
 ## Desarrollo
 
 ```
-cargo test --workspace --release        # ~360 pruebas
+cargo test --workspace --release        # ~380 pruebas
 python3 pruebas/generar/hacer_archivos.py pruebas/archivos
 cargo run -p ucx-pdf --example volcar -- archivo.pdf 1     # qué ve el análisis en la página 1
 ```
@@ -175,11 +190,12 @@ Los modelos de `ocrs` (CC-BY-SA 4.0, 12 MB) no van en el repositorio: `tools/ocr
 
 ## Límites conocidos
 
-* Las fórmulas matemáticas de un PDF se reconstruyen como texto con sub/superíndices, no como
-  ecuaciones de Word; las figuras vectoriales van a Word como imagen a 200 ppp en su sitio.
-* Las hojas con muchos gráficos (diagramas con muchas etiquetas) a veces pasan a modo exacto
-  (marcos): se ven igual pero se editan peor. Las tablas dibujadas solo con rayas horizontales
-  (estilo *booktabs*) se detectan a medias.
+* Fórmulas: acentos (m̂), matrices y sistemas de varias líneas alineadas se reconstruyen solo en
+  parte; LibreOffice dibuja las ecuaciones a 12 pt, por lo que un artículo muy denso en fórmulas
+  puede ganar una página al abrirlo allí. Las figuras vectoriales van a Word como imagen a 200 ppp.
+* Algunas hojas (primeras páginas de artículos, tablas o figuras muy anchas) siguen en modo
+  exacto (marcos): se ven igual pero se editan peor. Dos columnas de números muy juntas pueden
+  quedar en una misma celda.
 * La validación se hizo con LibreOffice; el Word generado usa elementos estándar (saltos,
   guiones opcionales, interletrado, marcos), pero no se ha abierto en Microsoft Word.
 * OCR: solo alfabeto latino (sin CJK ni cirílico), sin negrita/cursiva; ~0,1 s por renglón.

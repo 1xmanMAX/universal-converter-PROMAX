@@ -603,7 +603,7 @@ pub fn tex_simbolo(c: char) -> Option<&'static str> {
         '∑' => "\\sum", '∏' => "\\prod", '∫' => "\\int", '∮' => "\\oint", '⋃' => "\\bigcup", '⋂' => "\\bigcap",
         '≤' => "\\le", '≥' => "\\ge", '≠' => "\\neq", '≈' => "\\approx", '≡' => "\\equiv", '∼' => "\\sim", '∝' => "\\propto",
         '±' => "\\pm", '∓' => "\\mp", '×' => "\\times", '·' => "\\cdot", '⋅' => "\\cdot", '÷' => "\\div", '∗' => "\\ast",
-        '∈' => "\\in", '∉' => "\\notin", '⊂' => "\\subset", '⊆' => "\\subseteq", '∪' => "\\cup", '∩' => "\\cap",
+        '∣' => "\\mid", '∈' => "\\in", '∉' => "\\notin", '⊂' => "\\subset", '⊆' => "\\subseteq", '∪' => "\\cup", '∩' => "\\cap",
         '∀' => "\\forall", '∃' => "\\exists", '∂' => "\\partial", '∇' => "\\nabla", '∞' => "\\infty", '∅' => "\\emptyset",
         '→' => "\\to", '←' => "\\leftarrow", '⇒' => "\\Rightarrow", '⇔' => "\\Leftrightarrow", '↦' => "\\mapsto",
         '…' => "\\ldots", '⋯' => "\\cdots", '√' => "\\surd", '−' => "-", '⊤' => "\\top", '′' => "'", '∘' => "\\circ",
