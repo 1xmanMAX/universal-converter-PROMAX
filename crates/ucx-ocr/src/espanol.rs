@@ -112,7 +112,32 @@ fn palabra(t: &str, sigue: Option<char>) -> String {
 
 /// Devuelve tildes, eñes y «¿ ¡» a un texto en castellano leído por el OCR. Los saltos de renglón
 /// se conservan (se puede pasar una página entera y volver a partirla por renglones).
+/// El modelo lee «²» y «³» como «?»: tras una unidad («m», «cm», «kg/cm», «m/s»...) que sigue a
+/// un número, un «?» seguido de espacio o puntuación es un exponente, no una pregunta.
+fn exponentes(texto: &str) -> String {
+    const UNIDADES: [&str; 10] = ["mm", "cm", "dm", "m", "km", "ft", "in", "pie", "pulg", "s"];
+    let cs: Vec<char> = texto.chars().collect();
+    let mut out = String::with_capacity(texto.len());
+    for (i, &c) in cs.iter().enumerate() {
+        if c == '?' && i > 0 && cs.get(i + 1).is_none_or(|n| n.is_whitespace() || matches!(n, '.' | ',' | ';' | ')' | ':')) {
+            // La palabra de delante, hasta un espacio.
+            let ini = cs[..i].iter().rposition(|c| c.is_whitespace()).map_or(0, |p| p + 1);
+            let palabra: String = cs[ini..i].iter().collect();
+            let unidad = palabra.rsplit('/').next().unwrap_or("");
+            let con_numero = palabra.contains('/') || palabra.chars().next().is_some_and(|c| c.is_ascii_digit()) || cs[..ini].iter().rev().skip_while(|c| c.is_whitespace()).next().is_some_and(|c| c.is_ascii_digit());
+            if UNIDADES.contains(&unidad) && con_numero {
+                out.push('²');
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn restaurar(texto: &str) -> String {
+    let texto = exponentes(texto);
+    let texto = texto.as_str();
     let cs: Vec<char> = texto.chars().collect();
     let mut out = String::with_capacity(texto.len() + 16);
     let mut i = 0;
@@ -247,5 +272,15 @@ mod pruebas {
         assert!(!parece_espanol("The bridge construction started in January and will finish next year"));
         assert_eq!(restaurar("Se revisó Ia dirección V el teléfono. Ilegar?"), "Se revisó la dirección y el teléfono. ¿llegar?");
         assert_eq!(limpiar("I don?t know?"), "I don't know?");
+    }
+}
+
+#[cfg(test)]
+mod pruebas_exponentes {
+    #[test]
+    fn la_unidad_al_cuadrado_no_es_una_pregunta() {
+        assert_eq!(super::exponentes("de 210 kg/cm? según"), "de 210 kg/cm² según");
+        assert_eq!(super::exponentes("son 25 m? de losa"), "son 25 m² de losa");
+        assert_eq!(super::exponentes("¿Cumple? Sí"), "¿Cumple? Sí");
     }
 }

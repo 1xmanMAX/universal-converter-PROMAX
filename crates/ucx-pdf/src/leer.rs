@@ -487,7 +487,9 @@ impl<'a> Device<'a> for Recolector {
                 None => {
                     let cc = g.char_code();
                     match char::from_u32(cc) {
-                        Some(c) if (0x20..0x7f).contains(&cc) => c.to_string(),
+                        // Sin ToUnicode ni nombre de glifo: el código como WinAnsi (lo más común en
+                        // fuentes simples), o el carácter de sustitución si no es imprimible.
+                        Some(c) if (0x20..0x7f).contains(&cc) || (0xa0..=0xff).contains(&cc) => c.to_string(),
                         _ => "\u{FFFD}".to_string(),
                     }
                 }

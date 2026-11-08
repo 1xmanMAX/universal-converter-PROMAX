@@ -384,7 +384,9 @@ pub fn leer(bytes: &[u8], nombre: Option<&str>) -> Result<Proyecto, String> {
         Tipo::Mpx => match mpx::leer(bytes, nombre) {
             Ok(p) => p,
             // El MPX es de muchos dialectos (idiomas, separadores): si el propio no puede, MPXJ.
-            Err(e) => mpp::con_mpxj(bytes, nombre, Formato::Mpx).map_err(|e2| format!("{e} ({e2})"))?,
+            // MPXJ solo como segunda opción, y solo si está: si no, el error es del archivo.
+            Err(e) if mpp::puente().is_ok() => mpp::con_mpxj(bytes, nombre, Formato::Mpx).map_err(|e2| format!("{e} (MPXJ tampoco pudo: {e2})"))?,
+            Err(e) => return Err(e),
         },
         Tipo::Ole => mpp::leer(bytes, nombre)?,
         Tipo::Bc3 => return Err("Es un presupuesto BC3 (FIEBDC-3), no un cronograma: se lee con bc3::leer_bc3".into()),
