@@ -75,6 +75,11 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
             let h = hojas_de(bytes, origen, op, lib)?;
             ucx_pdf::hojas_a_pdf(&h, lib).map_err(Error::Escritura)
         }
+        Formato::Docx if origen != Formato::Docx => {
+            let h = hojas_de(bytes, origen, op, lib)?;
+            let d = ucx_pdf::analizar(&h);
+            ucx_ooxml::documento_a_docx(&d, &ucx_ooxml::OpcionesDocx { exacto: op.modo_docx == ModoDocx::Exacto }, lib).map_err(Error::Escritura)
+        }
         d => Err(Error::SinCamino(origen, d)),
     }
 }

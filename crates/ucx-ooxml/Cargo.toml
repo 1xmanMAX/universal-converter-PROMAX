@@ -1,7 +1,12 @@
 [package]
 name = "ucx-ooxml"
+description = "Escritores de Office Open XML (Word, Excel, PowerPoint) desde los modelos del conversor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ucx-modelo.workspace = true
+ucx-fuentes.workspace = true
+ucx-pdf.workspace = true
+zip.workspace = true

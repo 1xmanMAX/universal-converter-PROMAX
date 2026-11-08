@@ -143,6 +143,21 @@ pub fn equivalente_metrico(familia: &str) -> Option<&'static str> {
     })
 }
 
+/// El nombre con que Office conoce una familia: las sustitutas libres vuelven a su original
+/// (un PDF hecho con LibreOffice trae «Carlito», pero en Word debe decir «Calibri»).
+pub fn nombre_office(familia: &str) -> String {
+    match familia.trim().to_lowercase().as_str() {
+        "carlito" => "Calibri".into(),
+        "caladea" => "Cambria".into(),
+        "liberation sans" | "arimo" | "helvetica" | "nimbus sans" | "nimbus sans l" => "Arial".into(),
+        "liberation sans narrow" | "nimbus sans narrow" => "Arial Narrow".into(),
+        "liberation serif" | "tinos" | "times" | "nimbus roman" | "nimbus roman no9 l" => "Times New Roman".into(),
+        "liberation mono" | "cousine" | "courier" | "nimbus mono" | "nimbus mono ps" => "Courier New".into(),
+        "symbol" | "zapf dingbats" | "zapfdingbats" => "Symbol".into(),
+        _ => familia.trim().to_string(),
+    }
+}
+
 /// Si una familia desconocida es de las de remates (la heurística del PC de PixPin).
 pub fn es_serif(familia: &str) -> bool {
     let f = familia.to_ascii_lowercase();

@@ -1050,6 +1050,12 @@ dependencies = [
 [[package]]
 name = "ucx-ooxml"
 version = "0.1.0"
+dependencies = [
+ "ucx-fuentes",
+ "ucx-modelo",
+ "ucx-pdf",
+ "zip",
+]
 
 [[package]]
 name = "ucx-pdf"
