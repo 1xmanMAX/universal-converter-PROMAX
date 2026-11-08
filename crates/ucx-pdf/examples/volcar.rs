@@ -17,6 +17,7 @@ fn main() {
             Elemento::Linea { desde, hasta, trazo } => println!("L  {desde:?}→{hasta:?} {trazo:?}"),
             Elemento::Imagen { id, rect, .. } => println!("I  {id} {rect:?}"),
             Elemento::Trayecto { figuras, .. } => println!("P  {} figuras", figuras.len()),
+            Elemento::Grupo { transformada, elementos, .. } => println!("G  {transformada:?} con {} elementos", elementos.len()),
             otro => println!("·  {:?}", std::mem::discriminant(otro)),
         }
     }

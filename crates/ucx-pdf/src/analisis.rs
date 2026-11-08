@@ -858,7 +858,115 @@ fn medir_parrafo(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>) -> Parraf
 
 // ───────────────────────────── la hoja ─────────────────────────────
 
-fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
+// ───────────────────────────── texto girado ─────────────────────────────
+
+/// Si una transformación es un giro recto de 90, 180 o 270° (sin escala ni simetría): su parte
+/// lineal (a, b, c, d) redondeada.
+fn giro_recto(m: &[f32; 6]) -> Option<[i8; 4]> {
+    let r = |v: f32| -> Option<i8> {
+        if (v - 1.0).abs() < 1e-3 {
+            Some(1)
+        } else if (v + 1.0).abs() < 1e-3 {
+            Some(-1)
+        } else if v.abs() < 1e-3 {
+            Some(0)
+        } else {
+            None
+        }
+    };
+    let q = [r(m[0])?, r(m[1])?, r(m[2])?, r(m[3])?];
+    let det = q[0] as i32 * q[3] as i32 - q[1] as i32 * q[2] as i32;
+    (det == 1 && q != [1, 0, 0, 1]).then_some(q)
+}
+
+/// Los textos dentro de grupos girados (con su origen en la hoja y el giro), y cuántas letras
+/// hay sin girar.
+fn textos_girados(els: &[Elemento], dx: f32, dy: f32, out: &mut Vec<([i8; 4], Texto)>, rectos: &mut usize) {
+    for e in els {
+        match e {
+            Elemento::Texto(t) => *rectos += t.texto.chars().count(),
+            Elemento::Efecto { elementos, .. } => textos_girados(elementos, dx, dy, out, rectos),
+            Elemento::Grupo { transformada: m, elementos, .. } => {
+                if (m[0] - 1.0).abs() < 1e-3 && m[1].abs() < 1e-3 && m[2].abs() < 1e-3 && (m[3] - 1.0).abs() < 1e-3 {
+                    textos_girados(elementos, dx + m[4], dy + m[5], out, rectos);
+                } else if let Some(q) = giro_recto(m) {
+                    // Los textos del grupo (también dentro de traslados), con su origen en la hoja.
+                    fn dentro(els: &[Elemento], lx: f32, ly: f32, m: &[f32; 6], dx: f32, dy: f32, q: [i8; 4], out: &mut Vec<([i8; 4], Texto)>) {
+                        for e in els {
+                            match e {
+                                Elemento::Texto(t) => {
+                                    let (x, y) = (t.x + lx, t.y + ly);
+                                    let mut t = t.clone();
+                                    t.x = m[0] * x + m[2] * y + m[4] + dx;
+                                    t.y = m[1] * x + m[3] * y + m[5] + dy;
+                                    out.push((q, t));
+                                }
+                                Elemento::Efecto { elementos, .. } => dentro(elementos, lx, ly, m, dx, dy, q, out),
+                                Elemento::Grupo { transformada: n, elementos, .. }
+                                    if (n[0] - 1.0).abs() < 1e-3 && n[1].abs() < 1e-3 && n[2].abs() < 1e-3 && (n[3] - 1.0).abs() < 1e-3 =>
+                                {
+                                    dentro(elementos, lx + n[4], ly + n[5], m, dx, dy, q, out)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    dentro(elementos, 0.0, 0.0, m, dx, dy, q, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Una hoja cuyo texto va casi todo girado (una hoja con /Rotate, o compuesta de lado): la misma
+/// hoja vista derecha, con sus textos en el marco en que se leen. `None` si no lo es.
+fn hoja_enderezada(p: &Pagina) -> Option<Pagina> {
+    let mut girados = Vec::new();
+    let mut rectos = 0usize;
+    textos_girados(&p.elementos, 0.0, 0.0, &mut girados, &mut rectos);
+    if girados.is_empty() {
+        return None;
+    }
+    let mut cuenta: HashMap<[i8; 4], usize> = HashMap::new();
+    for (q, t) in &girados {
+        *cuenta.entry(*q).or_default() += t.texto.chars().count();
+    }
+    let (q, n) = cuenta.into_iter().max_by_key(|x| x.1)?;
+    // Prosa girada (renglones), no los rótulos sueltos de una figura (palabras de pocas letras).
+    let piezas = girados.iter().filter(|(g, _)| *g == q).count().max(1);
+    if n < 20 || n < rectos || n / piezas < 12 {
+        return None;
+    }
+    // Deshacer el giro R: Q = Rᵀ·P, llevado para que la hoja empiece en (0, 0).
+    let (a, b, c, d) = (q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32);
+    let rt = |x: f32, y: f32| (a * x + b * y, c * x + d * y);
+    let (w, h) = (p.ancho.max(0.0), p.alto.max(0.0));
+    let esquinas = [rt(0.0, 0.0), rt(w, 0.0), rt(0.0, h), rt(w, h)];
+    let mx = esquinas.iter().map(|e| e.0).fold(f32::MAX, f32::min);
+    let my = esquinas.iter().map(|e| e.1).fold(f32::MAX, f32::min);
+    let elementos = girados
+        .into_iter()
+        .filter(|(g, _)| *g == q)
+        .map(|(_, mut t)| {
+            let (x, y) = rt(t.x, t.y);
+            t.x = x - mx;
+            t.y = y - my;
+            Elemento::Texto(t)
+        })
+        .collect();
+    let (ancho, alto) = if q[0] == 0 { (h, w) } else { (w, h) };
+    Some(Pagina { ancho, alto, fondo: p.fondo.clone(), elementos, numero: p.numero })
+}
+
+fn analizar_hoja(p: &Pagina, cuerpo: f32) -> HojaFlujo {
+    if let Some(derecha) = hoja_enderezada(p) {
+        return analizar_hoja_recta(&derecha, cuerpo);
+    }
+    analizar_hoja_recta(p, cuerpo)
+}
+
+fn analizar_hoja_recta(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     let mut r = Recogido::default();
     recoger(&p.elementos, 0.0, 0.0, p.ancho, p.alto, &mut r);
     let fondo = match &p.fondo {
@@ -987,7 +1095,9 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     if x0 > x1 {
         (x0, x1, y0, y1) = (72.0, p.ancho - 72.0, 72.0, p.alto - 72.0);
     }
-    let margenes = [x0.clamp(0.0, p.ancho * 0.4), y0.clamp(0.0, p.alto * 0.4), (p.ancho - x1).clamp(0.0, p.ancho * 0.4), (p.alto - y1).clamp(0.0, p.alto * 0.4)];
+    // Sin pánico con hojas degeneradas (ancho o alto negativos o no finitos).
+    let entre = |v: f32, max: f32| v.max(0.0).min(if max.is_finite() { max.max(0.0) } else { 0.0 });
+    let margenes = [entre(x0, p.ancho * 0.4), entre(y0, p.alto * 0.4), entre(p.ancho - x1, p.ancho * 0.4), entre(p.alto - y1, p.alto * 0.4)];
     let (izq, der) = (margenes[0], p.ancho - margenes[2]);
 
     // 4. Bandas → franjas. Las tabulares se quedan en una columna (sus renglones con
@@ -1007,7 +1117,10 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
             && b.bloques.iter().enumerate().any(|(i, x)| {
                 b.bloques.iter().skip(i + 1).any(|y| x.y1().min(y.y1()) - x.y0().max(y.y0()) > 2.0 && (x.x1() < y.x0() || y.x1() < x.x0()))
             });
-        let tabular = es_tabular(&b) || lado_a_lado;
+        // Una «columna» muy estrecha (el número de una ecuación, un rótulo al margen) no es una
+        // columna de texto: va en el renglón con tabulaciones.
+        let estrecha = b.columnas.len() >= 2 && b.columnas.iter().any(|c| c.1 - c.0 < 60.0);
+        let tabular = es_tabular(&b) || lado_a_lado || estrecha;
         let columnas = if b.columnas.len() >= 2 && !tabular { b.columnas.clone() } else { vec![(izq, der)] };
         let mut porcol: Vec<Vec<Bloque>> = vec![Vec::new(); columnas.len()];
         if tabular {
@@ -1434,5 +1547,108 @@ mod pruebas {
         assert_eq!(ps[0].titulo, Some(1));
         assert!(ps[1].lista.is_some() && ps[2].lista.is_some());
         assert!(ps[3].lista.is_none() && ps[3].titulo.is_none());
+    }
+    fn hojas_de(p: Pagina) -> Hojas {
+        Hojas { paginas: vec![Arc::new(p)], recursos: ucx_modelo::Recursos::nuevo(), meta: Default::default(), origen: Default::default() }
+    }
+
+    #[test]
+    fn una_hoja_girada_se_lee_derecha() {
+        // Cada renglón en un grupo girado 90° (como sale una hoja con /Rotate 90).
+        let mut p = Pagina { ancho: 800.0, alto: 600.0, ..Default::default() };
+        for i in 0..5 {
+            let e = 750.0 - i as f32 * 14.0;
+            let t = texto(0.0, 0.0, &format!("renglón {i} de un texto girado que hay que leer"), 10.0);
+            p.elementos.push(Elemento::Grupo { transformada: [0.0, 1.0, -1.0, 0.0, e, 50.0], recorte: None, elementos: vec![t] });
+        }
+        let d = analizar(&hojas_de(p));
+        let t = d.texto();
+        assert!(t.find("renglón 0").unwrap() < t.find("renglón 4").unwrap(), "{t}");
+        // La hoja se ve derecha: alta en vez de ancha.
+        assert_eq!((d.hojas[0].ancho, d.hojas[0].alto), (600.0, 800.0));
+    }
+
+    #[test]
+    fn una_etiqueta_girada_suelta_sigue_en_el_dibujo() {
+        let mut p = Pagina { ancho: 600.0, alto: 800.0, ..Default::default() };
+        for i in 0..6 {
+            p.elementos.push(texto(50.0, 100.0 + i as f32 * 14.0, &format!("renglón {i} del cuerpo, que no va girado"), 10.0));
+        }
+        p.elementos.push(Elemento::Grupo { transformada: [0.0, -1.0, 1.0, 0.0, 20.0, 400.0], recorte: None, elementos: vec![texto(0.0, 0.0, "eje", 8.0)] });
+        let d = analizar(&hojas_de(p));
+        assert_eq!(d.hojas[0].ancho, 600.0);
+        assert!(!d.texto().contains("eje"));
+        assert!(!d.hojas[0].flotantes.is_empty());
+    }
+
+    #[test]
+    fn los_rotulos_girados_de_una_figura_no_giran_la_hoja() {
+        // Muchas palabras sueltas giradas (los ejes de una figura) y un pie corto: la hoja no se
+        // endereza (no es prosa girada).
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        for (i, w) in ["The", "Law", "will", "never", "be", "perfect", "but", "its", "application", "should", "be", "just"].iter().cycle().take(60).enumerate() {
+            p.elementos.push(Elemento::Grupo { transformada: [0.0, -1.0, 1.0, 0.0, 100.0 + i as f32 * 6.0, 300.0], recorte: None, elementos: vec![texto(0.0, 0.0, w, 7.0)] });
+        }
+        p.elementos.push(texto(90.0, 600.0, "Figure 4: Two attention heads.", 10.0));
+        let d = analizar(&hojas_de(p));
+        assert_eq!((d.hojas[0].ancho, d.hojas[0].alto), (612.0, 792.0));
+        assert!(d.texto().contains("Figure 4"));
+    }
+
+    #[test]
+    fn una_hoja_de_ancho_negativo_no_entra_en_panico() {
+        let mut p = Pagina { ancho: -100.0, alto: 800.0, ..Default::default() };
+        p.elementos.push(texto(50.0, 100.0, "hola", 10.0));
+        let d = analizar(&hojas_de(p));
+        assert!(d.hojas[0].margenes.iter().all(|m| *m >= 0.0));
+        let p = Pagina { ancho: f32::NAN, alto: -5.0, ..Default::default() };
+        analizar(&hojas_de(p));
+    }
+
+    #[test]
+    fn un_pie_a_toda_la_anchura_no_se_junta_a_una_columna() {
+        let mut p = Pagina { ancho: 600.0, alto: 800.0, ..Default::default() };
+        for i in 0..8 {
+            let y = 100.0 + i as f32 * 12.0;
+            p.elementos.push(texto(50.0, y, &format!("columna izquierda renglón {i} con texto"), 10.0));
+            p.elementos.push(texto(320.0, y, &format!("columna derecha renglón {i} con texto"), 10.0));
+        }
+        // Un pie centrado justo debajo de la columna derecha, más ancho que ella.
+        p.elementos.push(texto(280.0, 100.0 + 8.0 * 12.0 + 4.0, "Publicación de prueba (2026) número de catálogo 12345 y más", 10.0));
+        let d = analizar(&hojas_de(p));
+        assert_eq!(d.hojas[0].franjas[0].columnas.len(), 2, "{:?}", d.hojas[0].franjas.iter().map(|f| f.columnas.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn el_numero_de_una_ecuacion_no_es_una_columna() {
+        let mut p = Pagina { ancho: 600.0, alto: 800.0, ..Default::default() };
+        p.elementos.push(texto(200.0, 300.0, "f(x) = a + b", 10.0));
+        p.elementos.push(texto(540.0, 300.0, "(1)", 10.0));
+        let d = analizar(&hojas_de(p));
+        assert!(d.hojas[0].franjas.iter().all(|f| f.columnas.len() == 1));
+        assert!(d.texto().contains("f(x) = a + b\t(1)"), "{}", d.texto());
+    }
+
+    #[test]
+    fn un_rotulo_diminuto_junto_a_un_titulo_enorme_no_es_un_indice() {
+        let mut p = Pagina { ancho: 600.0, alto: 800.0, ..Default::default() };
+        p.elementos.push(texto(120.0, 150.0, "1040", 100.0));
+        p.elementos.push(texto(40.0, 140.0, "TAX YEAR", 8.0));
+        let d = analizar(&hojas_de(p));
+        let ps: Vec<&Parrafo> = d.hojas[0].bloques().filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).collect();
+        // Ningún tramo de 8 pt queda subido o bajado como índice del de 100 pt.
+        assert!(ps.iter().flat_map(|p| p.renglones.iter()).flat_map(|r| r.tramos.iter()).all(|t| t.sube.abs() < 0.5));
+    }
+
+    #[test]
+    fn un_texto_en_bandera_no_se_parte_en_parrafos() {
+        // Renglones de largo desigual (en bandera) en los que la siguiente palabra no cabía.
+        let mut p = Pagina { ancho: 600.0, alto: 800.0, ..Default::default() };
+        let rs = ["aa bb cc dd ee ff gg hh ii jj", "extraordinarias cosas pasan", "incomprensiblemente tarde y mal", "desafortunadamente no", "ciertamente fin."];
+        for (i, r) in rs.iter().enumerate() {
+            p.elementos.push(texto(50.0, 100.0 + i as f32 * 10.0, r, 8.0));
+        }
+        let d = analizar(&hojas_de(p));
+        assert_eq!(d.hojas[0].bloques().count(), 1);
     }
 }
