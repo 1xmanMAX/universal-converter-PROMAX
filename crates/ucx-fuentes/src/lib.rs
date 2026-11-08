@@ -249,6 +249,52 @@ pub fn sin_pua(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Familia, negrita y cursiva de una fuente de PDF por su nombre PostScript y su descriptor
+/// (`/Flags`, `/FontWeight`, `/ItalicAngle`). Reconoce las familias que más aparecen en PDF que
+/// no son de Office: las 14 estándar, las Nimbus/URW de Ghostscript y las Computer Modern de
+/// LaTeX, y las lleva a su equivalente de Office.
+pub fn interpretar_fuente_pdf(ps: &str, flags: u32, peso: Option<u32>, angulo: f32) -> (String, bool, bool) {
+    let (fam, mut negrita, mut cursiva) = familia_de_nombre_ps(ps);
+    let base = ps.rsplit('+').next().unwrap_or(ps);
+    let b = base.to_ascii_lowercase();
+    let sin = |p: &str| b.starts_with(p);
+    // Sufijos de estilo de las URW / Computer Modern.
+    if b.contains("medi") || b.contains("-bd") || b.ends_with("bd") || sin("cmbx") || sin("cmb") && !sin("cmbr") || b.contains("-b-") {
+        negrita = true;
+    }
+    if b.contains("ital") || b.contains("obli") || sin("cmti") || sin("cmmi") || sin("cmsl") || b.ends_with("-it") || b.contains("-reguita") || b.contains("-mediita") {
+        cursiva = true;
+    }
+    if peso.is_some_and(|w| w >= 600) || flags & (1 << 18) != 0 {
+        negrita = true;
+    }
+    if flags & 64 != 0 || angulo.abs() > 3.0 {
+        cursiva = true;
+    }
+    let fija = flags & 1 != 0;
+    let serif = flags & 2 != 0;
+    let familia = if sin("times") || sin("nimbusrom") || sin("nimbus roman") || sin("ptmr") || sin("dutch") || sin("tex gyre termes") || sin("texgyretermes") {
+        "Times New Roman".to_string()
+    } else if sin("helvetica") || sin("nimbussan") || sin("nimbus sans") || sin("phvr") || sin("swiss") || sin("texgyreheros") || sin("arialmt") {
+        "Arial".to_string()
+    } else if sin("courier") || sin("nimbusmon") || sin("pcrr") || sin("texgyrecursor") {
+        "Courier New".to_string()
+    } else if sin("cmtt") || sin("sftt") || sin("sfmono") || sin("lmmono") {
+        "Courier New".to_string()
+    } else if sin("cmss") || sin("lmsans") {
+        "Arial".to_string()
+    } else if sin("cm") && b.len() <= 8 || sin("lmroman") || sin("sfrm") || sin("sfbx") || sin("sfti") {
+        "Times New Roman".to_string()
+    } else if sin("symbol") || sin("cmsy") || sin("msbm") || sin("msam") || sin("cmex") {
+        "Symbol".to_string()
+    } else if fam.trim().is_empty() || fam.chars().all(|c| c.is_ascii_digit()) || fam.starts_with("F") && fam.len() <= 4 {
+        (if fija { "Courier New" } else if serif { "Times New Roman" } else { "Arial" }).to_string()
+    } else {
+        fam
+    };
+    (familia, negrita, cursiva)
+}
+
 /// Todas las letras que conoce el conversor.
 pub struct Libreria {
     caras: RwLock<Vec<Arc<Cara>>>,

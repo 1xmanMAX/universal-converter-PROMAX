@@ -143,6 +143,16 @@ impl Escritor<'_> {
                 continue;
             }
             self.anclas_de_hoja(h);
+            // El margen de arriba es donde empieza el primer renglón tal como lo coloca Word
+            // (con interlineado exacto, la base queda a ~80 % del renglón).
+            let mut h_aj = h.clone();
+            if let Some(t) = h.franjas.first().and_then(|f| f.bloques.iter().filter_map(|c| c.first()).map(tope_de).reduce(f32::min)) {
+                h_aj.margenes[1] = h.margenes[1].min(t).max(0.0);
+            }
+            // Abajo, un renglón de holgura: el contenido ya va colocado por sus espacios, y así un
+            // último renglón que en Word mida un poco más no salta a otra hoja.
+            h_aj.margenes[3] = (h.margenes[3] - 18.0).max(h.margenes[3].min(12.0));
+            let h = &h_aj;
             let mut fondo_previo = h.margenes[1];
             if h.franjas.is_empty() {
                 let mut s = String::new();
@@ -229,7 +239,7 @@ impl Escritor<'_> {
                     }
                 }
                 Bloque::Dibujo(d) => {
-                    if d.caja.ancho < 1.0 || d.caja.alto < 1.0 {
+                    if d.caja.ancho < 0.1 && d.caja.alto < 0.1 {
                         continue;
                     }
                     let caja = Rect::nuevo(d.caja.x - 2.0, d.caja.y - 2.0, d.caja.ancho + 4.0, d.caja.alto + 4.0);
@@ -700,6 +710,13 @@ impl Escritor<'_> {
         propiedades(&mut self.paquete, &mut raiz, self.doc.meta.titulo.as_deref(), self.doc.meta.autor.as_deref());
         self.paquete.parte("_rels/.rels", None, raiz.xml());
         self.paquete.terminar()
+    }
+}
+
+fn tope_de(b: &Bloque) -> f32 {
+    match b {
+        Bloque::Parrafo(p) => p.renglones[0].base - p.interlineado.max(tam(&p.renglones[0])) * 0.8,
+        otro => otro.caja().y,
     }
 }
 

@@ -13,6 +13,7 @@
 
 pub mod convertir;
 pub mod formato;
+pub mod hojas_calculo;
 pub mod office;
 
 pub use convertir::{Opciones, ModoDocx, convertir, destinos_de, hojas_de};

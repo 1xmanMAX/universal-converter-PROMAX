@@ -373,16 +373,27 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
         // Se busca el renglón con la línea base más cercana entre los últimos (un superíndice
         // sube, pero es del mismo renglón si se solapa en vertical).
         let mut mejor: Option<usize> = None;
-        for (i, (b, ts)) in lineas.iter().enumerate().rev().take(6) {
+        for (i, (b, ts)) in lineas.iter().enumerate().rev().take(8) {
             let tam_l = ts.iter().map(|x| x.0.letra.tam).fold(0.0, f32::max);
             let tol = 0.3 * t.letra.tam.min(tam_l).max(1.0);
-            let tol_sup = 0.45 * tam_l;
             let d = base - b;
-            let solapa_x = ts.iter().any(|(o, _)| t.x < o.x + o.ancho - 0.5 && o.x < t.x + t.ancho - 0.5);
+            let solapa_x = ts.iter().any(|(o, _)| t.x < o.x + o.ancho - 1.5 && o.x < t.x + t.ancho - 1.5);
             if solapa_x && d.abs() > 0.05 * t.letra.tam {
                 continue;
             }
-            if d.abs() <= tol || (t.letra.tam < 0.85 * tam_l && d.abs() <= tol_sup) {
+            if d.abs() <= tol {
+                mejor = Some(i);
+                break;
+            }
+            // Superíndice o subíndice: letra más pequeña, desplazada menos de media letra y
+            // pegada (por delante o por detrás) a un tramo del renglón.
+            let mayor = t.letra.tam.max(tam_l);
+            let menor = t.letra.tam.min(tam_l);
+            let pegado = ts.iter().any(|(o, _)| {
+                let hueco = (t.x - (o.x + o.ancho)).max(o.x - (t.x + t.ancho));
+                hueco < 0.6 * mayor
+            });
+            if menor < 0.85 * mayor && d.abs() <= 0.5 * mayor && pegado {
                 mejor = Some(i);
                 break;
             }
@@ -392,6 +403,42 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
             None => lineas.push((base, vec![(t, base)])),
         }
     }
+    // Segunda pasada: los tramos de letra pequeña que quedaron en un renglón propio (llamadas
+    // de nota ∗ † ¹, exponentes) van al renglón de letra mayor al que están pegados.
+    let n = lineas.len();
+    let pegado_a = |t: &Tramo, base: f32, o: &Tramo, b: f32| -> bool {
+        let hueco = (t.x - (o.x + o.ancho)).max(o.x - (t.x + t.ancho));
+        o.letra.tam * 0.85 > t.letra.tam && hueco < 0.6 * o.letra.tam && hueco > -1.5 && (base - b).abs() <= 0.5 * o.letra.tam
+    };
+    for i in 0..n {
+        let mut k = 0;
+        while k < lineas[i].1.len() {
+            let (t, base) = (&lineas[i].1[k].0, lineas[i].1[k].1);
+            // Si ya está pegado a uno mayor de su renglón, se queda.
+            if lineas[i].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
+                k += 1;
+                continue;
+            }
+            let mut destino = None;
+            for j in 0..n {
+                if j == i {
+                    continue;
+                }
+                if lineas[j].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
+                    destino = Some(j);
+                    break;
+                }
+            }
+            match destino {
+                Some(j) => {
+                    let x = lineas[i].1.remove(k);
+                    lineas[j].1.push(x);
+                }
+                None => k += 1,
+            }
+        }
+    }
+    lineas.retain(|l| !l.1.is_empty());
     let mut out = Vec::new();
     for (_, mut ts) in lineas {
         ts.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
@@ -869,11 +916,17 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     //    tabulaciones) o, si tienen filas de sobra, como tabla sin líneas.
     let mut franjas: Vec<Franja> = Vec::new();
     for b in bandas.drain(..) {
-        let tabular = es_tabular(&b);
+        // Bloques lado a lado que no llegan a ser columnas (una rejilla de autores, un
+        // membrete): renglones a la par con tabulaciones, para no apilarlos.
+        let lado_a_lado = b.columnas.len() == 1
+            && b.bloques.iter().enumerate().any(|(i, x)| {
+                b.bloques.iter().skip(i + 1).any(|y| x.y1().min(y.y1()) - x.y0().max(y.y0()) > 2.0 && (x.x1() < y.x0() || y.x1() < x.x0()))
+            });
+        let tabular = es_tabular(&b) || lado_a_lado;
         let columnas = if b.columnas.len() >= 2 && !tabular { b.columnas.clone() } else { vec![(izq, der)] };
         let mut porcol: Vec<Vec<Bloque>> = vec![Vec::new(); columnas.len()];
         if tabular {
-            if let Some(t) = tabla_sin_lineas(&b) {
+            if let Some(t) = if lado_a_lado { None } else { tabla_sin_lineas(&b) } {
                 porcol[0].push(Bloque::Tabla(t));
             } else {
                 // Renglones a la par: uno por base, con sus piezas como tabulaciones.
@@ -1137,7 +1190,18 @@ fn agrupar_dibujos(els: Vec<Elemento>) -> Vec<Dibujo> {
                 }
                 if c.0 > c.2 { Rect::default() } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
             }
-            Elemento::Grupo { transformada: m, .. } => Rect::nuevo(m[4], m[5], 1.0, 1.0),
+            Elemento::Grupo { transformada: m, elementos, .. } => {
+                // La caja de lo de dentro, transformada (sus cuatro esquinas).
+                let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for e in elementos {
+                    let r = caja_simple(e);
+                    for (x, y) in [(r.x, r.y), (r.derecha(), r.y), (r.x, r.abajo()), (r.derecha(), r.abajo())] {
+                        let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+                        c = (c.0.min(tx), c.1.min(ty), c.2.max(tx), c.3.max(ty));
+                    }
+                }
+                if c.0 > c.2 { Rect::nuevo(m[4], m[5], 1.0, 1.0) } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
+            }
             Elemento::Texto(t) => Rect::nuevo(t.x, t.y - t.letra.tam, t.ancho, t.letra.tam),
             Elemento::Efecto { .. } => Rect::default(),
         }
@@ -1160,16 +1224,45 @@ fn agrupar_dibujos(els: Vec<Elemento>) -> Vec<Dibujo> {
     ds
 }
 
+/// La caja aproximada de un elemento sin transformar (para los grupos).
+fn caja_simple(e: &Elemento) -> Rect {
+    match e {
+        Elemento::Texto(t) => Rect::nuevo(t.x, t.y - t.letra.tam * 0.9, t.ancho.max(t.letra.tam * 0.5), t.letra.tam * 1.15),
+        Elemento::Rect { rect, .. } | Elemento::Imagen { rect, .. } => *rect,
+        Elemento::Linea { desde, hasta, .. } => Rect::nuevo(desde.0.min(hasta.0), desde.1.min(hasta.1), (desde.0 - hasta.0).abs(), (desde.1 - hasta.1).abs()),
+        Elemento::Trayecto { figuras, .. } => {
+            let mut c = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for f in figuras {
+                let mut ver = |p: (f32, f32)| c = (c.0.min(p.0), c.1.min(p.1), c.2.max(p.0), c.3.max(p.1));
+                ver(f.inicio);
+                for t in &f.tramos {
+                    match t {
+                        ucx_modelo::TramoTrayecto::Linea(x, y) => ver((*x, *y)),
+                        ucx_modelo::TramoTrayecto::Bezier(_, _, d) => ver(*d),
+                    }
+                }
+            }
+            if c.0 > c.2 { Rect::default() } else { Rect::nuevo(c.0, c.1, c.2 - c.0, c.3 - c.1) }
+        }
+        Elemento::Grupo { transformada: m, .. } => Rect::nuevo(m[4], m[5], 1.0, 1.0),
+        Elemento::Efecto { elementos, .. } => elementos.first().map(caja_simple).unwrap_or_default(),
+    }
+}
+
 /// Los títulos: párrafos cortos con letra mayor que la del cuerpo (o en negrita, solos y del
 /// tamaño del cuerpo, si van separados). Los niveles salen de los tamaños, del mayor al menor.
 fn titulos(hojas: &mut [HojaFlujo], cuerpo: f32) {
     let es_candidato = |p: &Parrafo| -> Option<f32> {
         let texto = p.texto();
         let largo = texto.chars().count();
-        if p.lista.is_some() || largo == 0 || largo > 160 || p.renglones.len() > 3 {
+        if largo == 0 || largo > 160 || p.renglones.len() > 3 {
             return None;
         }
         let tam = p.renglones.iter().map(tam_renglon).fold(0.0, f32::max);
+        // Un «3. Presupuesto» en letra grande es un título numerado, no un elemento de lista.
+        if p.lista.as_ref().is_some_and(|l| !l.numerada || tam < cuerpo * 1.15) {
+            return None;
+        }
         if tam >= cuerpo * 1.15 {
             Some(tam)
         } else if tam >= cuerpo * 0.98 && p.renglones.len() == 1 && p.renglones.iter().all(negrita_toda) && largo < 90 && !texto.trim_end().ends_with(['.', ',', ';', ':']) {
@@ -1199,6 +1292,7 @@ fn titulos(hojas: &mut [HojaFlujo], cuerpo: f32) {
                     let t = (t * 2.0).round() / 2.0;
                     let nivel = tams.iter().position(|x| (*x - t).abs() < 0.01).unwrap_or(0) + 1;
                     p.titulo = Some(nivel.min(6) as u8);
+                    p.lista = None;
                 }
             }
         }

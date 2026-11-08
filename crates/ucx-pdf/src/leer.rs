@@ -264,7 +264,7 @@ impl Recolector {
                         let avance = dx * c + dy * s;
                         let lateral = -dx * s + dy * c;
                         if mismo && lateral.abs() < 0.12 * g.tam && avance > -0.35 * g.tam {
-                            if avance < 0.17 * g.tam || t.texto.ends_with(' ') || g.c.starts_with(' ') {
+                            if avance < 0.13 * g.tam || t.texto.ends_with(' ') || g.c.starts_with(' ') {
                                 seguir = true;
                             } else if avance < 0.9 * g.tam {
                                 t.texto.push(' ');
@@ -494,17 +494,25 @@ impl<'a> Device<'a> for Recolector {
             };
             let c = normalizar(&c);
             let (familia, negrita, cursiva) = match &**g {
-                Glyph::Outline(o) => match o.font_data() {
-                    Some(fd) => {
-                        let ps = fd.postscript_name.clone().unwrap_or_default();
-                        let (mut fam, n, k) = ucx_fuentes::familia_de_nombre_ps(&ps);
-                        if fam.is_empty() {
-                            fam = if fd.is_monospace { "Courier New" } else if fd.is_serif { "Times New Roman" } else { "Arial" }.into();
+                Glyph::Outline(o) => {
+                    let m = o.font_meta();
+                    let fd = o.font_data();
+                    let ps = m.postscript_name.clone().or_else(|| fd.as_ref().and_then(|f| f.postscript_name.clone())).unwrap_or_default();
+                    let mut flags = m.flags;
+                    if let Some(f) = &fd {
+                        if f.is_monospace {
+                            flags |= 1;
                         }
-                        (fam, n || fd.weight.is_some_and(|w| w >= 600), k || fd.is_italic)
+                        if f.is_serif {
+                            flags |= 2;
+                        }
+                        if f.is_italic {
+                            flags |= 64;
+                        }
                     }
-                    None => ("Times New Roman".to_string(), false, false),
-                },
+                    let peso = m.weight.or(fd.as_ref().and_then(|f| f.weight));
+                    ucx_fuentes::interpretar_fuente_pdf(&ps, flags, peso, m.italic_angle)
+                }
                 Glyph::Type3(_) => ("Arial".to_string(), false, false),
             };
             let estilo = self.estilo(Estilo { familia: Arc::from(familia.as_str()), negrita, cursiva, color });

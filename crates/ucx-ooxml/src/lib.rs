@@ -9,7 +9,7 @@ pub mod xlsx;
 
 pub use docx::{OpcionesDocx, documento_a_docx};
 pub use pptx::{documento_a_pptx, hojas_a_pptx};
-pub use xlsx::{Libro, Hoja as HojaXlsx, CeldaXlsx, documento_a_xlsx, libro_a_xlsx};
+pub use xlsx::{CeldaXlsx, EstiloBorde, EstiloXlsx, HojaXlsx, HorizontalXlsx, LineaXlsx, Libro, ValorXlsx, VerticalXlsx, ancho_de_puntos, documento_a_libro, documento_a_xlsx, libro_a_xlsx, puntos_de_ancho};
 
 /// Escapa texto para XML (y quita los caracteres de control que XML 1.0 no admite).
 pub fn esc(s: &str) -> String {

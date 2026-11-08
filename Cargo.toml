@@ -54,3 +54,8 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# hayro-font con un parche: cada glifo dice el nombre y el descriptor de su fuente (también
+# Type1 y estándar), para conservar familia, negrita y cursiva al leer un PDF.
+[patch.crates-io]
+hayro-font = { path = "vendor/hayro-font" }
