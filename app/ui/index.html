@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Universal Converter PROMAX</title>
+  <link rel="icon" href="icono.png">
+  <link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+  <header class="barra">
+    <div class="marca">
+      <img src="icono.png" alt="" width="32" height="32">
+      <div>
+        <h1>Universal Converter <span>PROMAX</span></h1>
+        <p class="sub">Conversión de documentos de alta fidelidad, sin conexión</p>
+      </div>
+    </div>
+    <button id="tema" class="boton-icono" type="button" title="Tema: automático" aria-label="Cambiar tema">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8C12.92 3.04 12.46 3 12 3z"/></svg>
+    </button>
+  </header>
+
+  <div id="aviso-sin-tauri" class="aviso" hidden role="status">
+    <strong>Vista sin motor de conversión.</strong>
+    Esta interfaz convierte con el núcleo nativo de la app <em>Universal Converter PROMAX</em>
+    (Windows, macOS, Linux, Android, iOS). Abierta en un navegador puede ver y probar la interfaz,
+    pero no convertir. Instale la app o ejecute <code>cargo tauri dev</code> en <code>app/</code>.
+  </div>
+
+  <main class="principal">
+    <section class="columna">
+      <label id="zona" class="zona" tabindex="0">
+        <input id="entrada" type="file" multiple hidden>
+        <svg viewBox="0 0 24 24" width="40" height="40" aria-hidden="true"><path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
+        <span class="zona-titulo">Suelte aquí sus archivos</span>
+        <span class="zona-sub">o <u>pulse para elegirlos</u> · PDF, Word, Excel, PowerPoint, HTML, imágenes…</span>
+      </label>
+
+      <section id="panel-destino" class="tarjeta" hidden>
+        <h2>Convertir a</h2>
+        <div id="destinos" class="destinos" role="radiogroup" aria-label="Formato de destino"></div>
+        <p id="nota-destino" class="nota" hidden></p>
+
+        <div class="opciones">
+          <div id="op-word" class="opcion" hidden>
+            <span class="etiqueta">Word</span>
+            <div class="segmentado" role="radiogroup" aria-label="Modo de Word">
+              <button type="button" data-modo="flujo" class="activo" role="radio" aria-checked="true">Editable</button>
+              <button type="button" data-modo="exacto" role="radio" aria-checked="false">Exacto</button>
+            </div>
+            <span class="ayuda" id="ayuda-word">Párrafos y tablas de verdad, listos para editar.</span>
+          </div>
+          <div id="op-html" class="opcion" hidden>
+            <span class="etiqueta">HTML</span>
+            <div class="segmentado" role="radiogroup" aria-label="Modo de HTML">
+              <button type="button" data-html="exacto" class="activo" role="radio" aria-checked="true">Exacto</button>
+              <button type="button" data-html="fluido" role="radio" aria-checked="false">Fluido</button>
+            </div>
+          </div>
+          <label class="opcion">
+            <span class="etiqueta">Páginas</span>
+            <input id="paginas" type="text" inputmode="numeric" placeholder="Todas (p. ej. 1-3, 5)" autocomplete="off">
+          </label>
+          <label id="op-ppp" class="opcion" hidden>
+            <span class="etiqueta">Resolución</span>
+            <select id="ppp">
+              <option value="96">96 ppp</option>
+              <option value="150" selected>150 ppp</option>
+              <option value="300">300 ppp</option>
+              <option value="600">600 ppp</option>
+            </select>
+          </label>
+          <label class="opcion">
+            <span class="etiqueta">Contraseña</span>
+            <input id="contrasena" type="password" placeholder="Si el PDF está cifrado" autocomplete="off">
+          </label>
+        </div>
+        <p id="error-opciones" class="error-opciones" role="alert" hidden></p>
+
+        <div class="acciones">
+          <button id="convertir" class="primario" type="button" disabled>Convertir</button>
+          <button id="guardar-todo" type="button" hidden>Guardar todo</button>
+          <button id="limpiar" class="discreto" type="button">Vaciar lista</button>
+        </div>
+      </section>
+
+      <ul id="lista" class="lista" aria-live="polite"></ul>
+    </section>
+
+    <aside id="vista" class="vista" aria-label="Vista previa">
+      <div class="vista-cabeza">
+        <h2 id="vista-titulo">Vista previa</h2>
+        <button id="vista-cerrar" class="boton-icono" type="button" aria-label="Cerrar vista previa">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </div>
+      <div id="vista-cuerpo" class="vista-cuerpo">
+        <p class="vacio">Convierta un archivo a PDF, HTML o imagen y pulse <strong>Ver</strong> para previsualizarlo aquí.</p>
+      </div>
+    </aside>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

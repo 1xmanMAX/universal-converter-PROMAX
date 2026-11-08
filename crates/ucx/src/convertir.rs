@@ -38,10 +38,17 @@ impl Default for Opciones {
 pub fn destinos_de(f: Formato) -> Vec<Formato> {
     use Formato::*;
     match f {
-        Pdf => vec![Docx, Xlsx, Pptx, Html, Markdown, Texto, Png, Pdf],
-        Docx => vec![Pdf, Html, Png, Pptx, Xlsx, Markdown, Texto],
-        Pptx => vec![Pdf, Html, Png, Docx, Markdown, Texto],
-        Xlsx | Xls => vec![Pdf, Html, Csv, Xlsx, Png, Docx, Markdown, Texto],
+        Pdf => vec![Docx, Xlsx, Pptx, Html, Markdown, Texto, Png, Svg, Pdf],
+        Docx => vec![Pdf, Html, Png, Svg, Pptx, Xlsx, Markdown, Texto],
+        Pptx => vec![Pdf, Html, Png, Svg, Docx, Markdown, Texto],
+        Xlsx | Xls => vec![Pdf, Html, Csv, Xlsx, Png, Svg, Docx, Markdown, Texto],
+        Markdown => vec![Html],
+        Epub => vec![Html],
+        Csv => vec![Html, Xlsx],
+        Texto => vec![Html],
+        Json => vec![Html],
+        Pixpin => vec![Html],
+        Excalidraw => vec![Svg, Html],
         Mpp | Mpx | Mspdi | Xer | Bc3 => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
         _ => vec![],
     }
@@ -100,6 +107,27 @@ fn tabla_a_xlsx(t: &[Vec<String>], nombre: &str) -> Result<Vec<u8>, Error> {
     ucx_ooxml::libro_a_xlsx(&Libro { hojas: vec![h] }).map_err(Error::Escritura)
 }
 
+/// Un renglón de CSV a campos (con comillas a la RFC 4180).
+fn partir_csv(l: &str, sep: char) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut c = String::new();
+    let mut comillas = false;
+    let mut it = l.chars().peekable();
+    while let Some(ch) = it.next() {
+        match ch {
+            '"' if comillas && it.peek() == Some(&'"') => {
+                c.push('"');
+                it.next();
+            }
+            '"' => comillas = !comillas,
+            x if x == sep && !comillas => v.push(std::mem::take(&mut c)),
+            x => c.push(x),
+        }
+    }
+    v.push(c);
+    v
+}
+
 fn tabla_a_csv(t: &[Vec<String>]) -> Vec<u8> {
     let mut s = String::from("\u{feff}");
     for fila in t {
@@ -153,6 +181,24 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         (Bc3, Html) => Ok(ucx_proyecto::bc3::obra_a_html(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?).into_bytes()),
         (Bc3, Xlsx) => tabla_a_xlsx(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?), "Presupuesto"),
         (Bc3, Csv) => Ok(tabla_a_csv(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?))),
+        // Lo que se ve en una página web (PixPin y texto).
+        (Markdown, Html) => Ok(ucx_html::markdown_a_html(&String::from_utf8_lossy(bytes), &titulo(nombre, None)).into_bytes()),
+        (Epub, Html) => ucx_html::epub_a_html(bytes).map(String::into_bytes).map_err(Error::Lectura),
+        (Csv, Html) => Ok(ucx_html::csv_a_html(bytes, &titulo(nombre, None)).into_bytes()),
+        (Csv, Xlsx) => {
+            let texto = String::from_utf8_lossy(bytes);
+            let sep = [',', ';', '\t'].into_iter().max_by_key(|c| texto.lines().next().unwrap_or("").matches(*c).count()).unwrap_or(',');
+            let filas: Vec<Vec<String>> = texto.trim_start_matches('\u{feff}').lines().map(|l| partir_csv(l, sep)).collect();
+            tabla_a_xlsx(&filas, &titulo(nombre, None))
+        }
+        (Texto, Html) => Ok(ucx_html::texto_a_html(&String::from_utf8_lossy(bytes), &titulo(nombre, None)).into_bytes()),
+        (Json, Html) => Ok(ucx_html::json_a_html(bytes).into_bytes()),
+        (Pixpin, Html) => ucx_html::pixpin_a_html(bytes).map(String::into_bytes).map_err(Error::Lectura),
+        (Excalidraw, Svg) => ucx_html::excalidraw_a_svg(bytes).map(String::into_bytes).map_err(Error::Lectura),
+        (Excalidraw, Html) => {
+            let svg = ucx_html::excalidraw_a_svg(bytes).map_err(Error::Lectura)?;
+            Ok(format!("<!doctype html><html lang=\"es\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{}</title><body style=\"margin:0;background:#fff\">{svg}</body></html>", ucx_html::escapar(&titulo(nombre, None))).into_bytes())
+        }
         (o, d) if o == d && o != Pdf => Ok(bytes.to_vec()),
         (_, Pdf) => {
             let h = hojas_de(bytes, origen, op, lib)?;
@@ -173,7 +219,17 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         }
         (_, Xlsx) => ucx_ooxml::documento_a_xlsx(&documento_de(bytes, origen, op, lib)?).map_err(Error::Escritura),
         (_, Pptx) => ucx_ooxml::hojas_a_pptx(&hojas_de(bytes, origen, op, lib)?, lib).map_err(Error::Escritura),
-        (_, Texto) => Ok(documento_de(bytes, origen, op, lib)?.texto().into_bytes()),
+        (_, Html) => {
+            let h = hojas_de(bytes, origen, op, lib)?;
+            let t = titulo(nombre, Some(&h.meta));
+            if op.html_exacto { Ok(ucx_html::hojas_a_html(&h, lib, &t).into_bytes()) } else { Ok(ucx_html::documento_a_html(&ucx_pdf::analizar(&h), &t).into_bytes()) }
+        }
+        (_, Svg) => {
+            let h = hojas_de(bytes, origen, op, lib)?;
+            Ok(ucx_html::hojas_a_svg(&h, 0, lib).into_bytes())
+        }
+        (_, Markdown) => Ok(ucx_html::documento_a_markdown(&documento_de(bytes, origen, op, lib)?).into_bytes()),
+        (_, Texto) => Ok(ucx_html::documento_a_texto(&documento_de(bytes, origen, op, lib)?).into_bytes()),
         _ => Err(sin_camino()),
     }
 }

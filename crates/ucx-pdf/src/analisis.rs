@@ -424,7 +424,14 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
                 if j == i {
                     continue;
                 }
-                if lineas[j].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
+                // Dentro de la banda de un renglón de letra mayor (subíndices y fracciones de
+                // una fórmula): también es suyo.
+                let x0 = lineas[j].1.iter().map(|x| x.0.x).fold(f32::MAX, f32::min);
+                let x1 = lineas[j].1.iter().map(|x| x.0.x + x.0.ancho).fold(f32::MIN, f32::max);
+                let dentro = lineas[j].1.iter().any(|(o, b)| o.letra.tam * 0.85 > t.letra.tam && (base - b).abs() <= 0.7 * o.letra.tam)
+                    && t.x >= x0 - 2.0
+                    && t.x + t.ancho <= x1 + 2.0;
+                if dentro || lineas[j].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
                     destino = Some(j);
                     break;
                 }

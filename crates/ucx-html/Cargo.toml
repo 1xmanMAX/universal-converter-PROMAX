@@ -1,7 +1,15 @@
 [package]
 name = "ucx-html"
+description = "Salidas web: hojas a HTML/SVG exacto, documento a HTML que refluye y Markdown, y PixPin, Excalidraw, Markdown, EPUB, CSV, texto y JSON a una sola página"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ucx-modelo.workspace = true
+ucx-fuentes.workspace = true
+ucx-pdf.workspace = true
+pixpin-docs.workspace = true
+base64.workspace = true
+zip.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

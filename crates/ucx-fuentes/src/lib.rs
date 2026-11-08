@@ -459,7 +459,7 @@ impl Libreria {
             if c.familia != familia || (solo_integradas && !c.integrada) {
                 continue;
             }
-            let p = (c.negrita == negrita) as i32 * 2 + (c.cursiva == cursiva) as i32 + c.integrada as i32 * 0;
+            let p = (c.negrita == negrita) as i32 * 2 + (c.cursiva == cursiva) as i32;
             if mejor.is_none_or(|(m, _)| p > m) {
                 mejor = Some((p, i));
             }

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Universal Converter PROMAX",
+  "mainBinaryName": "ucx-app",
+  "version": "0.1.0",
+  "identifier": "com.forge.ucx",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Universal Converter PROMAX",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 360,
+        "minHeight": 560,
+        "resizable": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob: data:; object-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data: blob:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Max Anthony Mamani Maquera",
+    "copyright": "© 2026 Max Anthony Mamani Maquera. MIT.",
+    "category": "Productivity",
+    "shortDescription": "Conversor universal de documentos de alta fidelidad",
+    "longDescription": "Convierte PDF, Word, Excel, PowerPoint, HTML, imágenes y más entre sí con la mayor fidelidad posible, sin conexión.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": { "section": "office" }
+    },
+    "android": {
+      "minSdkVersion": 24
+    },
+    "iOS": {
+      "minimumSystemVersion": "14.0"
+    }
+  }
+}

@@ -1,7 +1,19 @@
 [package]
 name = "ucx-ffi"
+description = "Universal Converter PROMAX: ABI de C estable (y JNI para Android) sobre el núcleo ucx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "ucx_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+# Exporta `Java_com_forge_ucx_Ucx_*` para cargar la biblioteca desde Kotlin/Java en Android.
+jni = ["dep:jni"]
+
 [dependencies]
+ucx.workspace = true
+jni = { version = "0.21", default-features = false, optional = true }

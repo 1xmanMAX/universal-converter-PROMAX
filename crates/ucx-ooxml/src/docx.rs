@@ -263,10 +263,14 @@ impl Escritor<'_> {
     fn bloque(&mut self, b: &Bloque, c: (f32, f32), previo: f32, s: &mut String) -> f32 {
         match b {
             Bloque::Parrafo(p) => {
-                let tope = p.renglones[0].base - p.interlineado.max(tam(&p.renglones[0])) * 0.8;
+                // `previo` es donde está el cursor de Word (no donde acabó lo anterior en el
+                // original): si un bloque se solapa con el anterior, el desfase se recupera en
+                // los huecos siguientes en vez de acumularse hasta desbordar la hoja.
+                let linea = p.interlineado.max(tam(&p.renglones[0]));
+                let tope = p.renglones[0].base - linea * 0.8;
                 let antes = (tope - previo).max(0.0);
                 self.parrafo(p, c, antes, None, s);
-                p.renglones.last().unwrap().base + p.interlineado * 0.2
+                previo + antes + linea + (p.renglones.len() as f32 - 1.0) * p.interlineado.max(1.0)
             }
             Bloque::Tabla(t) => {
                 self.lista_abierta = None;
@@ -278,13 +282,13 @@ impl Escritor<'_> {
                     let _ = write!(s, r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr>{anclas}</w:p>"#, tw(alto));
                 }
                 self.tabla(t, c, None, s);
-                t.caja.abajo()
+                previo.max(t.caja.y) + t.caja.alto
             }
             Bloque::Imagen(im) => {
                 self.lista_abierta = None;
                 let antes = (im.caja.y - previo).max(0.0);
                 self.imagen_en_linea(im, c, antes, s);
-                im.caja.abajo()
+                previo.max(im.caja.y) + im.caja.alto
             }
             Bloque::Dibujo(_) => previo,
         }

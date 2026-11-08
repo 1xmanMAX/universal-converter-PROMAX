@@ -95,8 +95,21 @@ pub struct Renglon {
 }
 
 impl Renglon {
+    /// El texto del renglón; los tramos separados por un hueco grande (tabulación) van con un
+    /// tabulador entre ellos.
     pub fn texto(&self) -> String {
-        self.tramos.iter().map(|t| t.texto.as_str()).collect()
+        let mut s = String::new();
+        for (i, t) in self.tramos.iter().enumerate() {
+            if i > 0 {
+                let p = &self.tramos[i - 1];
+                let hueco = t.x - (p.x + p.ancho);
+                if hueco > 1.5 * t.letra.tam.max(p.letra.tam) && !s.ends_with(char::is_whitespace) && !t.texto.starts_with(char::is_whitespace) {
+                    s.push('\t');
+                }
+            }
+            s.push_str(&t.texto);
+        }
+        s
     }
 }
 

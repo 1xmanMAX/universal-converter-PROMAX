@@ -1171,6 +1171,7 @@ dependencies = [
  "pixpin-office",
  "rayon",
  "ucx-fuentes",
+ "ucx-html",
  "ucx-modelo",
  "ucx-ooxml",
  "ucx-pdf",

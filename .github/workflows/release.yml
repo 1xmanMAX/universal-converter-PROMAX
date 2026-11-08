@@ -1,0 +1,225 @@
+name: Publicar
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------- CLI `ucx` + biblioteca C
+  cli:
+    name: CLI y ABI de C (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc }
+          - { os: macos-13, target: x86_64-apple-darwin }
+          - { os: macos-14, target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Compilar
+        run: cargo build --release --locked -p ucx-cli -p ucx-ffi --target ${{ matrix.target }}
+      - name: Empaquetar
+        shell: bash
+        run: |
+          set -euo pipefail
+          nombre="ucx-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          dir="dist/$nombre"
+          mkdir -p "$dir/include" "$dir/lib"
+          sal="target/${{ matrix.target }}/release"
+          cp crates/ucx-ffi/include/* "$dir/include/"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "$sal/ucx.exe" "$dir/"
+            cp "$sal/ucx_ffi.dll" "$sal/ucx_ffi.dll.lib" "$sal/ucx_ffi.lib" "$dir/lib/"
+            (cd dist && 7z a "$nombre.zip" "$nombre" > /dev/null)
+          else
+            cp "$sal/ucx" "$dir/"
+            cp "$sal"/libucx_ffi.* "$dir/lib/" 2>/dev/null || true
+            rm -f "$dir"/lib/*.d "$dir"/lib/*.rlib
+            tar -C dist -czf "dist/$nombre.tar.gz" "$nombre"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+  # ---------------------------------------------------------------- Android (.so por JNI)
+  android:
+    name: Android (.so con JNI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - name: Instalar cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Compilar jniLibs
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 -o dist/jniLibs \
+            build --release --locked -p ucx-ffi --features jni
+      - name: Empaquetar
+        run: |
+          mkdir -p dist/kotlin/com/forge/ucx
+          cp bindings/kotlin/Ucx.kt dist/kotlin/com/forge/ucx/
+          cp bindings/README.md dist/
+          (cd dist && zip -r "ucx-${GITHUB_REF_NAME}-android.zip" jniLibs kotlin README.md)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: dist/*.zip
+
+  # ---------------------------------------------------------------- iOS (XCFramework)
+  ios:
+    name: iOS (XCFramework)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - name: Compilar
+        run: |
+          for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo build --release --locked -p ucx-ffi --target "$t"
+          done
+      - name: XCFramework
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          lipo -create target/aarch64-apple-ios-sim/release/libucx_ffi.a \
+                       target/x86_64-apple-ios/release/libucx_ffi.a \
+               -output dist/libucx_ffi-sim.a
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libucx_ffi.a -headers crates/ucx-ffi/include \
+            -library dist/libucx_ffi-sim.a -headers crates/ucx-ffi/include \
+            -output dist/UcxFFI.xcframework
+          cp bindings/swift/Ucx.swift dist/
+          (cd dist && zip -r "ucx-${GITHUB_REF_NAME}-ios-xcframework.zip" UcxFFI.xcframework Ucx.swift)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: dist/*.zip
+
+  # ---------------------------------------------------------------- App de escritorio (Tauri)
+  app:
+    name: App (${{ matrix.nombre }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, nombre: linux-x64, args: "" }
+          - { os: windows-latest, nombre: windows-x64, args: "" }
+          - { os: macos-14, nombre: macos-arm64, args: "--target aarch64-apple-darwin" }
+          - { os: macos-13, nombre: macos-x64, args: "--target x86_64-apple-darwin" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Dependencias del sistema
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: CLI de Tauri
+        run: npm install -g @tauri-apps/cli@2
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tauriScript: tauri
+          args: ${{ matrix.args }}
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: Universal Converter PROMAX ${{ github.ref_name }}
+          releaseDraft: true
+          prerelease: false
+          uploadWorkflowArtifacts: true
+          workflowArtifactNamePattern: app-[platform]-[arch]-[bundle]
+
+  # ---------------------------------------------------------------- App Android (APK sin firmar)
+  app-android:
+    name: App (Android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compilar APK
+        env:
+          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        working-directory: app
+        run: |
+          npm install -g @tauri-apps/cli@2
+          tauri android init --ci
+          tauri android build --apk --ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-android
+          path: app/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  # ---------------------------------------------------------------- Publicación
+  publicar:
+    name: Adjuntar a la publicación
+    if: github.ref_type == 'tag'
+    needs: [cli, android, ios, app]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artefactos
+          pattern: cli-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: android
+          path: artefactos
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios
+          path: artefactos
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: artefactos/*

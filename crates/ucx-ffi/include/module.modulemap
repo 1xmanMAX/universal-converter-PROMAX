@@ -1,0 +1,5 @@
+module UcxFFI {
+    header "ucx.h"
+    link "ucx_ffi"
+    export *
+}
