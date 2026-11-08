@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Project xmlns="http://schemas.microsoft.com/project">
+<Name>Obra QA</Name><Title>Cronograma de prueba</Title><StartDate>2026-01-05T08:00:00</StartDate><MinutesPerDay>480</MinutesPerDay><Tasks>
+<Task><UID>1</UID><ID>1</ID><Name>Tarea 1 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-06T08:00:00</Start><Finish>2026-01-08T08:00:00</Finish><Duration>PT16H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>1</PercentComplete>
+</Task>
+<Task><UID>2</UID><ID>2</ID><Name>Tarea 2 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-07T08:00:00</Start><Finish>2026-01-10T08:00:00</Finish><Duration>PT24H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>2</PercentComplete>
+<PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>3</UID><ID>3</ID><Name>Tarea 3 ñ</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-08T08:00:00</Start><Finish>2026-01-12T08:00:00</Finish><Duration>PT32H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>3</PercentComplete>
+<PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>4</UID><ID>4</ID><Name>Tarea 4 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-09T08:00:00</Start><Finish>2026-01-14T08:00:00</Finish><Duration>PT40H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>4</PercentComplete>
+<PredecessorLink><PredecessorUID>3</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>5</UID><ID>5</ID><Name>Tarea 5 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-10T08:00:00</Start><Finish>2026-01-16T08:00:00</Finish><Duration>PT48H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>1</Critical><PercentComplete>5</PercentComplete>
+<PredecessorLink><PredecessorUID>4</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>6</UID><ID>6</ID><Name>Tarea 6 ✅</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-11T08:00:00</Start><Finish>2026-01-18T08:00:00</Finish><Duration>PT56H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>6</PercentComplete>
+<PredecessorLink><PredecessorUID>5</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>7</UID><ID>7</ID><Name>Tarea 7 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-12T08:00:00</Start><Finish>2026-01-20T08:00:00</Finish><Duration>PT64H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>7</PercentComplete>
+<PredecessorLink><PredecessorUID>6</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>8</UID><ID>8</ID><Name>Tarea 8 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-13T08:00:00</Start><Finish>2026-01-22T08:00:00</Finish><Duration>PT72H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>8</PercentComplete>
+<PredecessorLink><PredecessorUID>7</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>9</UID><ID>9</ID><Name>Tarea 9 ñ</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-14T08:00:00</Start><Finish>2026-01-15T08:00:00</Finish><Duration>PT8H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>9</PercentComplete>
+<PredecessorLink><PredecessorUID>8</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>10</UID><ID>10</ID><Name>Tarea 10 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-15T08:00:00</Start><Finish>2026-01-17T08:00:00</Finish><Duration>PT16H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>1</Critical><PercentComplete>10</PercentComplete>
+<PredecessorLink><PredecessorUID>9</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>11</UID><ID>11</ID><Name>Tarea 11 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-16T08:00:00</Start><Finish>2026-01-19T08:00:00</Finish><Duration>PT24H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>11</PercentComplete>
+<PredecessorLink><PredecessorUID>10</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>12</UID><ID>12</ID><Name>Tarea 12 ✅</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-17T08:00:00</Start><Finish>2026-01-21T08:00:00</Finish><Duration>PT32H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>12</PercentComplete>
+<PredecessorLink><PredecessorUID>11</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>13</UID><ID>13</ID><Name>Tarea 13 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-18T08:00:00</Start><Finish>2026-01-23T08:00:00</Finish><Duration>PT40H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>13</PercentComplete>
+<PredecessorLink><PredecessorUID>12</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>14</UID><ID>14</ID><Name>Tarea 14 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-19T08:00:00</Start><Finish>2026-01-25T08:00:00</Finish><Duration>PT48H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>14</PercentComplete>
+<PredecessorLink><PredecessorUID>13</PredecessorUID><Type>1</Type></PredecessorLink>
+<PredecessorLink><PredecessorUID>75</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>15</UID><ID>15</ID><Name>Tarea 15 ñ</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-20T08:00:00</Start><Finish>2026-01-27T08:00:00</Finish><Duration>PT56H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>1</Critical><PercentComplete>15</PercentComplete>
+<PredecessorLink><PredecessorUID>14</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>16</UID><ID>16</ID><Name>Tarea 16 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-21T08:00:00</Start><Finish>2026-01-29T08:00:00</Finish><Duration>PT64H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>16</PercentComplete>
+<PredecessorLink><PredecessorUID>15</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>17</UID><ID>17</ID><Name>Tarea 17 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-22T08:00:00</Start><Finish>2026-01-22T08:00:00</Finish><Duration>PT0H0M0S</Duration><Milestone>1</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>17</PercentComplete>
+<PredecessorLink><PredecessorUID>16</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>18</UID><ID>18</ID><Name>Tarea 18 ✅</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-23T08:00:00</Start><Finish>2026-01-24T08:00:00</Finish><Duration>PT8H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>18</PercentComplete>
+<PredecessorLink><PredecessorUID>17</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>19</UID><ID>19</ID><Name>Tarea 19 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-24T08:00:00</Start><Finish>2026-01-26T08:00:00</Finish><Duration>PT16H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>19</PercentComplete>
+<PredecessorLink><PredecessorUID>18</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>20</UID><ID>20</ID><Name>Tarea 20 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-25T08:00:00</Start><Finish>2026-01-28T08:00:00</Finish><Duration>PT24H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>1</Critical><PercentComplete>20</PercentComplete>
+<PredecessorLink><PredecessorUID>19</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>21</UID><ID>21</ID><Name>Tarea 21 ñ</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-26T08:00:00</Start><Finish>2026-01-30T08:00:00</Finish><Duration>PT32H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>21</PercentComplete>
+<PredecessorLink><PredecessorUID>20</PredecessorUID><Type>1</Type></PredecessorLink>
+<PredecessorLink><PredecessorUID>75</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>22</UID><ID>22</ID><Name>Tarea 22 ✅</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-27T08:00:00</Start><Finish>2026-02-01T08:00:00</Finish><Duration>PT40H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>0</Critical><PercentComplete>22</PercentComplete>
+<PredecessorLink><PredecessorUID>21</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>23</UID><ID>23</ID><Name>Tarea 23 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-28T08:00:00</Start><Finish>2026-02-03T08:00:00</Finish><Duration>PT48H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>23</PercentComplete>
+<PredecessorLink><PredecessorUID>22</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>24</UID><ID>24</ID><Name>Tarea 24 ✅</Name><OutlineLevel>1</OutlineLevel><Start>2026-01-29T08:00:00</Start><Finish>2026-02-05T08:00:00</Finish><Duration>PT56H0M0S</Duration><Milestone>0</Milestone><Summary>0</Summary><Critical>0</Critical><PercentComplete>24</PercentComplete>
+<PredecessorLink><PredecessorUID>23</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+<Task><UID>25</UID><ID>25</ID><Name>Tarea 25 ñ</Name><OutlineLevel>2</OutlineLevel><Start>2026-01-30T08:00:00</Start><Finish>2026-02-07T08:00:00</Finish><Duration>PT64H0M0S</Duration><Milestone>0</Milestone><Summary>1</Summary><Critical>1</Critical><PercentComplete>25</PercentComplete>
+<PredecessorLink><PredecessorUID>24</PredecessorUID><Type>1</Type></PredecessorLink>
+</Task>
+</Tasks><Resources><Resource><UID>1</UID><Name>Cuadrilla</Name></Resource></Resources></Project>

@@ -103,6 +103,59 @@ struct Escritor<'a> {
     lista_abierta: Option<(usize, usize, u32)>,
     exacto: bool,
     fuentes: HashMap<String, usize>,
+    /// Ancho original / ancho con la letra de Office, por letra (familia, negrita, cursiva):
+    /// lo que hay que estirar o encoger los renglones justificados para que midan lo mismo.
+    proporciones: HashMap<(String, bool, bool), f32>,
+    /// Factor del espacio antes de los párrafos del flujo (< 1 cuando la hoja no cabe).
+    k_antes: f32,
+    /// Espacio antes que se ha quitado al comprimir (para el cálculo de dónde acaba la hoja).
+    recorte: f32,
+    /// Espacio antes total escrito en el flujo de la hoja (para saber cuánto se puede comprimir).
+    antes_total: f32,
+    /// La hoja lleva algo que Word no coloca como se ha previsto (una tabla flotante junto al
+    /// texto: Word hace que el texto la rodee): mejor en modo exacto.
+    riesgo: bool,
+}
+
+/// Un trozo de un párrafo tal como se escribe: texto con su interletrado o un tabulador.
+#[derive(Debug, Clone)]
+enum Pieza {
+    Texto {
+        /// Renglón y tramo de origen.
+        ri: usize,
+        ti: usize,
+        texto: String,
+        /// Interletrado (puntos por carácter, ya redondeado a veinteavos).
+        extra: f32,
+        /// Guion blando al final (palabra partida en el original).
+        guion: bool,
+        /// Salto de línea al final (renglón que acaba aquí en el original).
+        salto: bool,
+    },
+    /// Un tabulador (en el renglón `ri` del original).
+    Tab { ri: usize },
+}
+
+/// Cómo son los renglones de un párrafo en Word: lo que mide cada uno, dónde empieza (respecto
+/// a la izquierda de la columna) y sus tabulaciones.
+#[derive(Debug, Clone)]
+struct Medida {
+    disp1: f32,
+    disp: f32,
+    x1: f32,
+    x: f32,
+    tabs: Vec<f32>,
+}
+
+impl Medida {
+    fn con(&self, tol: f32) -> Medida {
+        Medida { disp1: self.disp1 + tol, disp: self.disp + tol, ..self.clone() }
+    }
+    /// Adónde salta un tabulador desde `pos` (respecto a la columna): la siguiente tabulación
+    /// o, si no hay, la siguiente de las de cada 708 veinteavos de Word.
+    fn salto(&self, pos: f32) -> f32 {
+        self.tabs.iter().copied().find(|t| *t > pos + 0.5).unwrap_or_else(|| ((pos / 35.4).floor() + 1.0) * 35.4)
+    }
 }
 
 /// Escribe el documento como `.docx`.
@@ -121,7 +174,13 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
         lista_abierta: None,
         exacto: op.exacto,
         fuentes: HashMap::new(),
+        proporciones: HashMap::new(),
+        k_antes: 1.0,
+        recorte: 0.0,
+        antes_total: 0.0,
+        riesgo: false,
     };
+    e.medir_proporciones();
     let cuerpo = e.cuerpo();
     e.terminar(cuerpo)
 }
@@ -134,66 +193,47 @@ impl Escritor<'_> {
     fn cuerpo(&mut self) -> String {
         let mut secciones: Vec<(String, Seccion)> = Vec::new();
         for (hi, h) in self.doc.hojas.iter().enumerate() {
-            if self.exacto {
-                let mut s = String::new();
-                self.anclas_de_hoja(h);
-                self.hoja_exacta(h, &mut s);
-                let sec = Seccion { ancho: h.ancho, alto: h.alto, margenes: h.margenes, columnas: Vec::new(), pagina_nueva: hi > 0 };
-                secciones.push((s, sec));
-                continue;
-            }
             self.anclas_de_hoja(h);
-            // El margen de arriba es donde empieza el primer renglón tal como lo coloca Word
-            // (con interlineado exacto, la base queda a ~80 % del renglón).
-            let mut h_aj = h.clone();
-            if let Some(t) = h.franjas.first().and_then(|f| f.bloques.iter().filter_map(|c| c.first()).map(tope_de).reduce(f32::min)) {
-                h_aj.margenes[1] = h.margenes[1].min(t).max(0.0);
-            }
-            // Abajo, un renglón de holgura: el contenido ya va colocado por sus espacios, y así un
-            // último renglón que en Word mida un poco más no salta a otra hoja.
-            h_aj.margenes[3] = (h.margenes[3] - 36.0).max(h.margenes[3].min(8.0));
-            let h = &h_aj;
-            let mut fondo_previo = h.margenes[1];
-            if h.franjas.is_empty() {
-                let mut s = String::new();
-                self.parrafo_vacio(&mut s);
-                secciones.push((s, Seccion { ancho: h.ancho, alto: h.alto, margenes: h.margenes, columnas: Vec::new(), pagina_nueva: hi > 0 }));
+            if self.exacto || pagina_de_formulario(h) {
+                if std::env::var_os("UCX_DEPURAR").is_some() {
+                    eprintln!("hoja {}: formulario", hi + 1);
+                }
+                secciones.push(self.pagina_exacta(h, hi));
                 continue;
             }
-            for (fi, f) in h.franjas.iter().enumerate() {
-                let mut s = String::new();
-                let n = f.columnas.len();
-                let mut margenes = h.margenes;
-                let mut columnas = Vec::new();
-                if n > 1 {
-                    margenes[0] = f.columnas[0].0.min(h.margenes[0]);
-                    margenes[2] = (h.ancho - f.columnas[n - 1].1).min(h.margenes[2]).max(0.0);
-                    for (i, c) in f.columnas.iter().enumerate() {
-                        let izq = if i == 0 { margenes[0] } else { c.0 };
-                        let der = if i + 1 == n { h.ancho - margenes[2] } else { c.1 };
-                        let esp = if i + 1 < n { (f.columnas[i + 1].0 - der).max(0.0) } else { 0.0 };
-                        columnas.push((der - izq, esp));
-                    }
-                }
-                let mut fin_franja = fondo_previo;
-                for (ci, col) in f.bloques.iter().enumerate() {
-                    let c = if n > 1 { (if ci == 0 { margenes[0] } else { f.columnas[ci].0 }, f.columnas[ci].1) } else { (h.margenes[0], h.ancho - h.margenes[2]) };
-                    let mut previo = fondo_previo;
-                    if col.is_empty() && n > 1 {
-                        self.parrafo_vacio(&mut s);
-                    }
-                    for b in col {
-                        previo = self.bloque(b, c, previo, &mut s);
-                    }
-                    fin_franja = fin_franja.max(previo);
-                    if ci + 1 < n {
-                        s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:br w:type="column"/></w:r></w:p>"#);
-                    }
-                }
-                fondo_previo = fin_franja;
-                let sec = Seccion { ancho: h.ancho, alto: h.alto, margenes, columnas, pagina_nueva: hi > 0 && fi == 0 };
-                secciones.push((s, sec));
+            // Flujo. Si lo escrito no cabe en la hoja (según lo que mide en Word), se comprimen
+            // los espacios entre párrafos; si ni así, la hoja va en modo exacto: cada hoja del
+            // original sigue siendo una hoja del Word.
+            let anclas = self.anclas.clone();
+            let lista = self.lista_abierta;
+            let (secs, fin, limite) = self.hoja_flujo(h, hi, 1.0);
+            if std::env::var_os("UCX_DEPURAR").is_some() {
+                eprintln!("hoja {}: flujo acaba en {fin:.1} de {limite:.1} (antes total {:.1}){}", hi + 1, self.antes_total, if self.riesgo { " con riesgo" } else { "" });
             }
+            if self.riesgo {
+                self.anclas = anclas;
+                self.lista_abierta = lista;
+                secciones.push(self.pagina_exacta(h, hi));
+                continue;
+            }
+            if fin <= limite {
+                secciones.extend(secs);
+                continue;
+            }
+            let exceso = fin - limite + 3.0;
+            let total = self.antes_total;
+            if total > 0.0 && 1.0 - exceso / total >= 0.35 {
+                self.anclas = anclas.clone();
+                self.lista_abierta = lista;
+                let (secs, fin, limite) = self.hoja_flujo(h, hi, 1.0 - exceso / total);
+                if fin <= limite + 0.5 {
+                    secciones.extend(secs);
+                    continue;
+                }
+            }
+            self.anclas = anclas;
+            self.lista_abierta = lista;
+            secciones.push(self.pagina_exacta(h, hi));
         }
         // Juntar secciones iguales (una columna, misma hoja): sin saltos de sección de más.
         let mut juntas: Vec<(String, Seccion)> = Vec::new();
@@ -221,6 +261,90 @@ impl Escritor<'_> {
         }
         out
     }
+
+    /// Una hoja en modo exacto (marcos y tablas flotantes), con su sección.
+    fn pagina_exacta(&mut self, h: &HojaFlujo, hi: usize) -> (String, Seccion) {
+        let mut s = String::new();
+        self.lista_abierta = None;
+        self.hoja_exacta(h, &mut s);
+        (s, Seccion { ancho: h.ancho, alto: h.alto, margenes: h.margenes, columnas: Vec::new(), pagina_nueva: hi > 0 })
+    }
+
+    /// Una hoja en flujo, con el espacio antes multiplicado por `k`. Devuelve sus secciones,
+    /// dónde acaba lo escrito (según Word) y dónde acaba el cuerpo de la hoja.
+    fn hoja_flujo(&mut self, h: &HojaFlujo, hi: usize, k: f32) -> (Vec<(String, Seccion)>, f32, f32) {
+        self.k_antes = k;
+        self.recorte = 0.0;
+        self.antes_total = 0.0;
+        self.riesgo = false;
+        let mut secciones: Vec<(String, Seccion)> = Vec::new();
+        // El margen de arriba es donde empieza el primer renglón tal como lo coloca Word
+        // (con interlineado exacto, la base queda a ~80 % del renglón).
+        let mut h_aj = h.clone();
+        if let Some(t) = h.franjas.first().and_then(|f| f.bloques.iter().filter_map(|c| c.first()).map(tope_de).reduce(f32::min)) {
+            h_aj.margenes[1] = h.margenes[1].min(t).max(0.0);
+        }
+        // Abajo, un renglón de holgura: el contenido ya va colocado por sus espacios, y así un
+        // último renglón que en Word mida un poco más no salta a otra hoja.
+        h_aj.margenes[3] = (h.margenes[3] - 36.0).max(h.margenes[3].min(8.0));
+        let h = &h_aj;
+        let limite = h.alto - h.margenes[3] - 0.5;
+        let mut fondo_previo = h.margenes[1];
+        if h.franjas.is_empty() {
+            let mut s = String::new();
+            self.parrafo_vacio(&mut s);
+            secciones.push((s, Seccion { ancho: h.ancho, alto: h.alto, margenes: h.margenes, columnas: Vec::new(), pagina_nueva: hi > 0 }));
+            return (secciones, 0.0, limite);
+        }
+        let mut fin_real = fondo_previo;
+        for (fi, f) in h.franjas.iter().enumerate() {
+            let mut s = String::new();
+            let n = f.columnas.len();
+            let mut margenes = h.margenes;
+            let mut columnas = Vec::new();
+            if n > 1 {
+                margenes[0] = f.columnas[0].0.min(h.margenes[0]);
+                margenes[2] = (h.ancho - f.columnas[n - 1].1).min(h.margenes[2]).max(0.0);
+                for (i, c) in f.columnas.iter().enumerate() {
+                    let izq = if i == 0 { margenes[0] } else { c.0 };
+                    let der = if i + 1 == n { h.ancho - margenes[2] } else { c.1 };
+                    let esp = if i + 1 < n { (f.columnas[i + 1].0 - der).max(0.0) } else { 0.0 };
+                    columnas.push((der - izq, esp));
+                }
+            }
+            let mut fin_franja = fondo_previo;
+            let recorte_previo = self.recorte;
+            let mut fin_real_franja = fin_real;
+            for (ci, col) in f.bloques.iter().enumerate() {
+                let c = if n > 1 { (if ci == 0 { margenes[0] } else { f.columnas[ci].0 }, f.columnas[ci].1) } else { (h.margenes[0], h.ancho - h.margenes[2]) };
+                let mut previo = fondo_previo;
+                self.recorte = recorte_previo;
+                if col.is_empty() && n > 1 {
+                    self.parrafo_vacio(&mut s);
+                }
+                let lado = lado_a_lado(col);
+                for (bi, b) in col.iter().enumerate() {
+                    previo = self.bloque(b, c, previo, lado[bi], &mut s);
+                }
+                fin_franja = fin_franja.max(previo);
+                fin_real_franja = fin_real_franja.max(previo - self.recorte);
+                if ci + 1 < n {
+                    s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:br w:type="column"/></w:r></w:p>"#);
+                }
+            }
+            fondo_previo = fin_franja;
+            fin_real = fin_real_franja;
+            self.recorte = fin_franja - fin_real_franja;
+            // Lo anclado que queda (imágenes tras el último párrafo) va en esta misma hoja.
+            if fi + 1 == h.franjas.len() && !self.anclas.is_empty() {
+                self.parrafo_vacio(&mut s);
+            }
+            let sec = Seccion { ancho: h.ancho, alto: h.alto, margenes, columnas, pagina_nueva: hi > 0 && fi == 0 };
+            secciones.push((s, sec));
+        }
+        (secciones, fin_real, limite)
+    }
+
 
     fn parrafo_vacio(&mut self, s: &mut String) {
         let anclas = std::mem::take(&mut self.anclas);
@@ -258,37 +382,68 @@ impl Escritor<'_> {
         }
     }
 
-    /// Escribe un bloque en su columna `c` (izquierda, derecha); `previo` es dónde acabó lo
-    /// anterior (y de la hoja). Devuelve dónde acaba este.
-    fn bloque(&mut self, b: &Bloque, c: (f32, f32), previo: f32, s: &mut String) -> f32 {
+    /// Escribe un bloque en su columna `c` (izquierda, derecha); `previo` es dónde está el
+    /// cursor de Word (en la hoja, sin contar lo comprimido). `lado`: el bloque comparte altura
+    /// con otro de la columna (lado a lado), así que no puede ir en el flujo. Devuelve dónde
+    /// queda el cursor.
+    fn bloque(&mut self, b: &Bloque, c: (f32, f32), previo: f32, lado: bool, s: &mut String) -> f32 {
         match b {
             Bloque::Parrafo(p) => {
                 // `previo` es donde está el cursor de Word (no donde acabó lo anterior en el
                 // original): si un bloque se solapa con el anterior, el desfase se recupera en
                 // los huecos siguientes en vez de acumularse hasta desbordar la hoja.
-                let linea = p.interlineado.max(tam(&p.renglones[0]));
+                let linea = linea_de(p);
                 let tope = p.renglones[0].base - linea * 0.8;
                 let antes = (tope - previo).max(0.0);
-                self.parrafo(p, c, antes, None, s);
-                previo + antes + linea + (p.renglones.len() as f32 - 1.0) * p.interlineado.max(1.0)
+                let k = self.k_antes;
+                self.antes_total += antes;
+                self.recorte += antes * (1.0 - k);
+                let n = self.parrafo(p, c, antes * k, None, s);
+                previo + antes + linea * n as f32
             }
             Bloque::Tabla(t) => {
                 self.lista_abierta = None;
+                if lado {
+                    // Junto a otro bloque: tabla flotante en su sitio.
+                    self.riesgo = true;
+                    if !self.anclas.is_empty() {
+                        self.parrafo_vacio(s);
+                    }
+                    self.tabla(t, c, Some(t.caja), s);
+                    self.parrafo_vacio(s);
+                    return previo + 1.0;
+                }
                 let antes = (t.caja.y - previo).max(0.0);
+                let mut extra = 0.0;
                 if antes > 1.0 || !self.anclas.is_empty() {
                     // Un párrafo mínimo que da el espacio antes de la tabla (y lleva las anclas).
                     let anclas = std::mem::take(&mut self.anclas);
-                    let alto = antes.max(1.0);
+                    let alto = (antes * self.k_antes).max(1.0);
+                    self.antes_total += antes;
+                    self.recorte += antes - alto;
+                    extra = alto - antes * self.k_antes;
                     let _ = write!(s, r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr>{anclas}</w:p>"#, tw(alto));
                 }
-                self.tabla(t, c, None, s);
-                previo.max(t.caja.y) + t.caja.alto
+                let alto = self.tabla(t, c, None, s);
+                previo + antes + extra + alto
             }
             Bloque::Imagen(im) => {
                 self.lista_abierta = None;
+                // Si el cursor ya pasó su sitio o comparte altura con otro bloque, la imagen va
+                // anclada en su sitio (no empuja el flujo); si no, en línea.
+                if lado || previo > im.caja.y + 2.0 {
+                    if let Some(rid) = self.imagen(&im.id) {
+                        let a = self.ancla(&rid, im.caja, false);
+                        self.anclas.push_str(&a);
+                    }
+                    return previo;
+                }
                 let antes = (im.caja.y - previo).max(0.0);
-                self.imagen_en_linea(im, c, antes, s);
-                previo.max(im.caja.y) + im.caja.alto
+                self.antes_total += antes;
+                self.recorte += antes * (1.0 - self.k_antes);
+                self.imagen_en_linea(im, c, antes * self.k_antes, s);
+                let ancho_col = (c.1 - c.0).max(10.0);
+                previo + antes + im.caja.alto * (im.caja.ancho.min(ancho_col) / im.caja.ancho.max(0.01))
             }
             Bloque::Dibujo(_) => previo,
         }
@@ -345,8 +500,9 @@ impl Escritor<'_> {
         );
     }
 
-    /// Un párrafo. `marco`: su caja si va en un marco (modo exacto).
-    fn parrafo(&mut self, p: &Parrafo, c: (f32, f32), antes: f32, marco: Option<Rect>, s: &mut String) {
+    /// Un párrafo. `marco`: su caja si va en un marco (modo exacto). Devuelve cuántos renglones
+    /// ocupa en Word.
+    fn parrafo(&mut self, p: &Parrafo, c: (f32, f32), antes: f32, marco: Option<Rect>, s: &mut String) -> usize {
         let mut ppr = String::new();
         if let Some(t) = p.titulo {
             let _ = write!(ppr, r#"<w:pStyle w:val="Ttulo{t}"/>"#);
@@ -380,7 +536,7 @@ impl Escritor<'_> {
             } else {
                 x_rotulo + self.lib_ancho(&format!("{} ", l.rotulo), &renglones[0].tramos[0]) + 4.0
             };
-            quitar_rotulo(&mut renglones[0], &l.rotulo);
+            quitar_rotulo(&mut renglones[0], &l.rotulo, x_texto);
             let fi = match self.formatos.iter().position(|f| *f == fmt) {
                 Some(i) => i,
                 None => {
@@ -403,6 +559,9 @@ impl Escritor<'_> {
         } else {
             self.lista_abierta = None;
         }
+        if renglones.iter().all(|r| r.tramos.is_empty()) {
+            renglones = p.renglones.clone();
+        }
         if let Some(f) = p.fondo {
             let _ = write!(ppr, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, hex(f));
         }
@@ -414,7 +573,7 @@ impl Escritor<'_> {
             }
             ppr.push_str("</w:tabs>");
         }
-        let linea = p.interlineado.max(p.renglones.iter().map(tam).fold(0.0, f32::max) * 1.0);
+        let linea = linea_de(p);
         let _ = write!(ppr, r#"<w:spacing w:before="{}" w:after="0" w:line="{}" w:lineRule="exact"/>"#, tw(antes), tw(linea));
         // Sangrías. En multilínea, la derecha hace que se parta donde se partía.
         let der = if marco.is_none() && p.renglones.len() > 1 && !matches!(p.alineacion, Alineacion::Centro) {
@@ -423,7 +582,16 @@ impl Escritor<'_> {
         } else {
             0.0
         };
-        let (izq, pri) = if marco.is_some() { (0.0, primera.max(0.0)) } else { (sangria, primera) };
+        let (mut izq, pri) = if marco.is_some() { (0.0, primera.max(0.0)) } else { (sangria, primera) };
+        let mut der = der;
+        // Centrado respecto a otro eje que el de la columna: las sangrías lo llevan a su sitio.
+        if marco.is_none() && p.alineacion == Alineacion::Centro {
+            let d = p.caja.x + p.caja.ancho / 2.0 - (c.0 + c.1) / 2.0;
+            if d.abs() > 1.0 {
+                izq = (2.0 * d).max(0.0);
+                der = (-2.0 * d).max(0.0);
+            }
+        }
         let pri_xml = if pri > 0.05 {
             format!(r#" w:firstLine="{}""#, tw(pri))
         } else if pri < -0.05 {
@@ -441,12 +609,26 @@ impl Escritor<'_> {
             Alineacion::Izquierda => "left",
         };
         let _ = write!(ppr, r#"<w:jc w:val="{jc}"/>"#);
+        // El ancho de los renglones en Word (las sangrías en veinteavos, como las redondea Word).
+        let ancho = match marco {
+            Some(m) => tw(m.ancho + 2.0) as f32 / 20.0,
+            None => c.1 - c.0,
+        };
+        let (izq_w, der_w, pri_w) = (tw(izq) as f32 / 20.0, tw(der) as f32 / 20.0, tw(pri) as f32 / 20.0);
+        let disp = ancho - izq_w - der_w;
+        let m = if es_lista {
+            Medida { disp1: disp, disp, x1: izq_w, x: izq_w, tabs }
+        } else {
+            Medida { disp1: disp - pri_w, disp, x1: izq_w + pri_w, x: izq_w, tabs }
+        };
+        let (piezas, lineas) = self.piezas(&renglones, p.alineacion == Alineacion::Justificada, &m);
         s.push_str("<w:p><w:pPr>");
         s.push_str(&ppr);
         s.push_str("</w:pPr>");
         s.push_str(&std::mem::take(&mut self.anclas));
-        self.runs(&renglones, p.alineacion == Alineacion::Justificada, s);
+        self.escribir_piezas(&renglones, &piezas, s);
         s.push_str("</w:p>");
+        lineas
     }
 
     fn lib_ancho(&self, t: &str, tramo: &Tramo) -> f32 {
@@ -454,11 +636,92 @@ impl Escritor<'_> {
         self.lib.ancho(t, &tramo.letra)
     }
 
-    /// Los tramos de todos los renglones, juntando los renglones con un espacio (o sin él tras
-    /// un guion de partición) y los huecos grandes con tabuladores.
-    fn runs(&mut self, renglones: &[Renglon], justificado: bool, s: &mut String) {
-        let mut enlace_abierto: Option<Arc<str>> = None;
+    /// Lo que mide un texto en Word con la letra de Office y un interletrado.
+    fn ancho_word(&self, texto: &str, t: &Tramo, extra: f32) -> f32 {
+        use ucx_fuentes::Medidor;
+        if texto.is_empty() {
+            return 0.0;
+        }
+        self.lib.ancho(texto, &letra_office(t)) + extra * texto.chars().count() as f32
+    }
+
+    /// El interletrado de un tramo para que mida en Word lo que medía en el original (como
+    /// `letter-spacing` en pdf2htmlEX). En un renglón justificado (`ajustar` falso) el ancho
+    /// incluye el estiramiento: se usa la proporción de la letra medida en el resto del documento.
+    fn interletrado(&self, t: &Tramo, ajustar: bool) -> f32 {
+        use ucx_fuentes::Medidor;
+        let base = t.texto.trim_end();
+        let n = base.chars().count();
+        if n < 2 || t.ancho <= 0.0 {
+            return 0.0;
+        }
+        let natural = self.lib.ancho(base, &letra_office(t));
+        let extra = if ajustar {
+            (t.ancho - natural) / n as f32
+        } else {
+            match self.proporciones.get(&clave_letra(t)) {
+                Some(r) if (r - 1.0).abs() > 0.004 => (r - 1.0) * natural / n as f32,
+                _ => 0.0,
+            }
+        };
+        if extra.abs() > 0.02 && extra.abs() < t.letra.tam * 0.25 { (extra * 20.0).floor() / 20.0 } else { 0.0 }
+    }
+
+    /// La proporción entre el ancho original y el de la letra de Office de cada letra, medida en
+    /// los renglones que no están justificados (su ancho es el natural).
+    fn medir_proporciones(&mut self) {
+        use ucx_fuentes::Medidor;
+        let mut sumas: HashMap<(String, bool, bool), (f32, f32)> = HashMap::new();
+        let ver = |p: &Parrafo, sumas: &mut HashMap<(String, bool, bool), (f32, f32)>| {
+            let n = p.renglones.len();
+            for (ri, r) in p.renglones.iter().enumerate() {
+                if p.alineacion == Alineacion::Justificada && ri + 1 < n {
+                    continue;
+                }
+                for t in &r.tramos {
+                    let base = t.texto.trim_end();
+                    if base.chars().count() < 4 || t.ancho <= 0.0 {
+                        continue;
+                    }
+                    let natural = self.lib.ancho(base, &letra_office(t));
+                    let e = sumas.entry(clave_letra(t)).or_default();
+                    e.0 += t.ancho;
+                    e.1 += natural;
+                }
+            }
+        };
+        for h in &self.doc.hojas {
+            for b in h.bloques() {
+                match b {
+                    Bloque::Parrafo(p) => ver(p, &mut sumas),
+                    Bloque::Tabla(t) => {
+                        for c in &t.celdas {
+                            for p in &c.parrafos {
+                                ver(p, &mut sumas);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (k, (o, n)) in sumas {
+            if n > 60.0 {
+                self.proporciones.insert(k, (o / n).clamp(0.85, 1.15));
+            }
+        }
+    }
+
+    /// Los trozos de un párrafo tal como se escriben, y cuántos renglones ocupará en Word.
+    ///
+    /// Si Word, con las letras de Office y el interletrado, partiría los renglones donde se
+    /// partían en el original (con un margen para los redondeos), se deja que el párrafo fluya
+    /// (lo más editable, con guiones blandos donde había palabras partidas). Si no, cada renglón
+    /// acaba con un salto de línea y, si aun así no cabe, se estrecha su interletrado: el párrafo
+    /// ocupa los mismos renglones que en el original.
+    fn piezas(&self, renglones: &[Renglon], justificado: bool, m: &Medida) -> (Vec<Pieza>, usize) {
         let n = renglones.len();
+        let mut ps: Vec<Pieza> = Vec::new();
         for (ri, r) in renglones.iter().enumerate() {
             let tam_r = tam(r);
             for (ti, t) in r.tramos.iter().enumerate() {
@@ -466,33 +729,204 @@ impl Escritor<'_> {
                 if ti > 0 {
                     let fin = r.tramos[ti - 1].x + r.tramos[ti - 1].ancho;
                     if t.x - fin > 1.5 * tam_r {
-                        self.cerrar_enlace(&mut enlace_abierto, s);
-                        s.push_str("<w:r><w:tab/></w:r>");
+                        ps.push(Pieza::Tab { ri });
                         texto = texto.trim_start().to_string();
                     }
                 }
-                let ultimo = ti + 1 == r.tramos.len();
-                if ultimo && ri + 1 < n {
-                    // Fin de renglón: espacio, salvo guion de partición.
+                let mut guion = false;
+                if ti + 1 == r.tramos.len() && ri + 1 < n {
+                    // Fin de renglón: espacio, salvo guion de partición (que pasa a ser blando).
                     let siguiente = renglones[ri + 1].texto();
                     let partido = texto.ends_with('-') && !texto.ends_with(" -") && siguiente.chars().next().is_some_and(|c| c.is_lowercase()) && justificado;
                     if partido {
                         texto.pop();
+                        guion = true;
                     } else if !texto.ends_with(' ') {
                         texto.push(' ');
                     }
                 }
-                if t.enlace != enlace_abierto {
-                    self.cerrar_enlace(&mut enlace_abierto, s);
-                    if let Some(u) = &t.enlace {
-                        let rid = self.rels.nueva(R_ENLACE, u, true);
-                        let _ = write!(s, r#"<w:hyperlink r:id="{rid}">"#);
-                        enlace_abierto = Some(u.clone());
+                if texto.is_empty() && !guion {
+                    continue;
+                }
+                let extra = self.interletrado(t, !(justificado && ri + 1 < n));
+                ps.push(Pieza::Texto { ri, ti, texto, extra, guion, salto: false });
+            }
+        }
+        if ps.is_empty() {
+            return (ps, n);
+        }
+        let bien = |c: &[(usize, bool)]| c.len() + 1 == n && c.iter().enumerate().all(|(i, &(ri, primera))| ri == i + 1 && primera);
+        let tol = 0.5 + 0.004 * m.disp;
+        if [-tol, tol].iter().all(|tol| bien(&self.cortes(renglones, &ps, &m.con(*tol)))) {
+            return (ps, n);
+        }
+        // Saltos de línea donde acababa cada renglón.
+        if n > 1 {
+            for ri in 0..n - 1 {
+                if let Some(Pieza::Texto { texto, guion, salto, .. }) = ps.iter_mut().rev().find(|p| matches!(p, Pieza::Texto { ri: r, .. } if *r == ri)) {
+                    let t = texto.trim_end().to_string();
+                    *texto = t;
+                    if *guion {
+                        texto.push('-');
+                        *guion = false;
+                    }
+                    *salto = true;
+                }
+            }
+        }
+        // Y que cada renglón quepa: si no, se estrecha (lo que va tras su último tabulador).
+        for ri in 0..n {
+            let d = if ri == 0 { m.disp1 } else { m.disp };
+            // Con margen: Word y LibreOffice redondean el avance de cada letra.
+            let lim = d - 0.5 - 0.006 * d;
+            let (ancho, letras, desde) = self.fin_renglon(renglones, &ps, ri, m);
+            if ancho > lim && letras > 0 {
+                let tope = -0.12 * tam(&renglones[ri]);
+                let delta = ((lim - ancho) / letras as f32 * 20.0).floor() / 20.0;
+                for p in ps.iter_mut().skip(desde) {
+                    if let Pieza::Texto { ri: r, extra, .. } = p
+                        && *r == ri
+                    {
+                        *extra = (*extra + delta).max(tope.min(*extra));
                     }
                 }
-                // En un renglón justificado (salvo el último) el ancho incluye el estiramiento.
-                let ajustar = !(justificado && ri + 1 < n);
-                self.run(t, &texto, ajustar, s);
+            }
+        }
+        let lineas = self.cortes(renglones, &ps, m).len() + 1;
+        (ps, lineas.max(n))
+    }
+
+    /// Dónde acaba en Word el renglón `ri` (sin los espacios del final), cuántas letras tiene
+    /// tras su último tabulador y desde qué pieza.
+    fn fin_renglon(&self, renglones: &[Renglon], ps: &[Pieza], ri: usize, m: &Medida) -> (f32, usize, usize) {
+        let inicio = if ri == 0 { m.x1 } else { m.x };
+        let mut x = 0.0f32;
+        let mut letras = 0usize;
+        let mut desde: Option<usize> = None;
+        let mut sobra = 0.0f32;
+        for (i, p) in ps.iter().enumerate() {
+            match p {
+                Pieza::Tab { ri: r } if *r == ri => {
+                    x = m.salto(inicio + x) - inicio;
+                    letras = 0;
+                    desde = Some(i + 1);
+                    sobra = 0.0;
+                }
+                Pieza::Texto { ri: r, ti, texto, extra, .. } if *r == ri => {
+                    let t = &renglones[ri].tramos[*ti];
+                    x += self.ancho_word(texto, t, *extra);
+                    letras += texto.chars().count();
+                    let fin = texto.len() - texto.trim_end().len();
+                    sobra = self.ancho_word(&texto[texto.len() - fin..], t, *extra);
+                    if desde.is_none() {
+                        desde = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (x - sobra, letras, desde.unwrap_or(0))
+    }
+
+    /// Dónde parte Word los renglones (como Word: cada palabra va en el renglón si cabe). Devuelve,
+    /// por cada renglón nuevo, el renglón del original donde empieza su primera palabra y si es
+    /// la primera de ese renglón.
+    fn cortes(&self, renglones: &[Renglon], ps: &[Pieza], m: &Medida) -> Vec<(usize, bool)> {
+        struct Estado {
+            x: f32,
+            lim: f32,
+            inicio_x: f32,
+            out: Vec<(usize, bool)>,
+        }
+        let mut e = Estado { x: 0.0, lim: m.disp1, inicio_x: m.x1, out: Vec::new() };
+        let colocar = |w: f32, inicio: (usize, bool), e: &mut Estado| {
+            if e.x > 0.0 && e.x + w > e.lim {
+                e.out.push(inicio);
+                e.x = 0.0;
+                e.lim = m.disp;
+                e.inicio_x = m.x;
+            }
+            // Una palabra más larga que el renglón: Word la parte por letras.
+            let mut w = w;
+            while w > e.lim && e.lim > 1.0 {
+                e.out.push((usize::MAX, false));
+                w -= e.lim;
+                e.lim = m.disp;
+                e.inicio_x = m.x;
+            }
+            e.x += w;
+        };
+        let mut palabra = 0.0f32;
+        let mut inicio = (0usize, true);
+        let mut ri_previo = usize::MAX;
+        for p in ps {
+            let (ri, ti, texto, extra, guion, salto) = match p {
+                Pieza::Tab { ri } => {
+                    colocar(palabra, inicio, &mut e);
+                    palabra = 0.0;
+                    let x = m.salto(e.inicio_x + e.x) - e.inicio_x;
+                    // Un tabulador que se sale del renglón manda lo que sigue al siguiente.
+                    e.x = if x > e.lim { e.lim + 0.01 } else { x };
+                    ri_previo = *ri;
+                    inicio = (*ri, false);
+                    continue;
+                }
+                Pieza::Texto { ri, ti, texto, extra, guion, salto } => (*ri, *ti, texto, *extra, *guion, *salto),
+            };
+            let t = &renglones[ri].tramos[ti];
+            let mut nuevo_renglon = ri != ri_previo;
+            ri_previo = ri;
+            for trozo in texto.split_inclusive(' ') {
+                let w = trozo.trim_end_matches(' ');
+                let espacios = trozo.len() - w.len();
+                if !w.is_empty() {
+                    if palabra == 0.0 {
+                        inicio = (ri, nuevo_renglon);
+                    }
+                    palabra += self.ancho_word(w, t, extra);
+                }
+                nuevo_renglon = false;
+                if espacios > 0 {
+                    colocar(palabra, inicio, &mut e);
+                    palabra = 0.0;
+                    e.x += self.ancho_word(&trozo[w.len()..], t, extra);
+                }
+            }
+            if guion || salto {
+                colocar(palabra, inicio, &mut e);
+                palabra = 0.0;
+            }
+            if salto {
+                e.out.push((ri + 1, true));
+                e.x = 0.0;
+                e.lim = m.disp;
+                e.inicio_x = m.x;
+            }
+        }
+        colocar(palabra, inicio, &mut e);
+        e.out
+    }
+
+    fn escribir_piezas(&mut self, renglones: &[Renglon], ps: &[Pieza], s: &mut String) {
+        let mut enlace_abierto: Option<Arc<str>> = None;
+        for p in ps {
+            match p {
+                Pieza::Tab { .. } => {
+                    self.cerrar_enlace(&mut enlace_abierto, s);
+                    s.push_str("<w:r><w:tab/></w:r>");
+                }
+                Pieza::Texto { ri, ti, texto, extra, guion, salto } => {
+                    let t = &renglones[*ri].tramos[*ti];
+                    if t.enlace != enlace_abierto {
+                        self.cerrar_enlace(&mut enlace_abierto, s);
+                        if let Some(u) = &t.enlace {
+                            let rid = self.rels.nueva(R_ENLACE, u, true);
+                            let _ = write!(s, r#"<w:hyperlink r:id="{rid}">"#);
+                            enlace_abierto = Some(u.clone());
+                        }
+                    }
+                    self.run(t, texto, *extra, *guion, *salto, s);
+                }
             }
         }
         self.cerrar_enlace(&mut enlace_abierto, s);
@@ -504,8 +938,8 @@ impl Escritor<'_> {
         }
     }
 
-    fn run(&mut self, t: &Tramo, texto: &str, ajustar: bool, s: &mut String) {
-        if texto.is_empty() {
+    fn run(&mut self, t: &Tramo, texto: &str, extra: f32, guion: bool, salto: bool, s: &mut String) {
+        if texto.is_empty() && !guion && !salto {
             return;
         }
         let f = familia(t);
@@ -524,18 +958,9 @@ impl Escritor<'_> {
             let _ = write!(rpr, r#"<w:color w:val="{}"/>"#, hex(t.color));
         }
         // Interletrado para que el tramo mida lo que medía en el original aunque la letra se
-        // sustituya (como pdf2htmlEX con `letter-spacing`): así los renglones se parten igual.
-        let base = t.texto.trim_end();
-        let n = base.chars().count();
-        if ajustar && n >= 2 && t.ancho > 0.0 {
-            use ucx_fuentes::Medidor;
-            let mut letra = t.letra.clone();
-            letra.familia = Arc::from(f.as_str());
-            let natural = self.lib.ancho(base, &letra);
-            let extra = (t.ancho - natural) / n as f32;
-            if extra.abs() > 0.02 && extra.abs() < t.letra.tam * 0.25 {
-                let _ = write!(rpr, r#"<w:spacing w:val="{}"/>"#, tw(extra));
-            }
+        // sustituya: así los renglones se parten igual.
+        if tw(extra) != 0 {
+            let _ = write!(rpr, r#"<w:spacing w:val="{}"/>"#, tw(extra));
         }
         if t.sube.abs() > 0.5 {
             let _ = write!(rpr, r#"<w:position w:val="{}"/>"#, (t.sube * 2.0).round() as i32);
@@ -548,10 +973,20 @@ impl Escritor<'_> {
         if let Some(c) = t.resaltado {
             let _ = write!(rpr, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, hex(c));
         }
-        let _ = write!(s, r#"<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#, esc(texto));
+        let _ = write!(s, r#"<w:r><w:rPr>{rpr}</w:rPr>"#);
+        if !texto.is_empty() {
+            let _ = write!(s, r#"<w:t xml:space="preserve">{}</w:t>"#, esc(texto));
+        }
+        if guion {
+            s.push_str("<w:softHyphen/>");
+        }
+        if salto {
+            s.push_str("<w:br/>");
+        }
+        s.push_str("</w:r>");
     }
 
-    fn tabla(&mut self, t: &Tabla, c: (f32, f32), flotante: Option<Rect>, s: &mut String) {
+    fn tabla(&mut self, t: &Tabla, c: (f32, f32), flotante: Option<Rect>, s: &mut String) -> f32 {
         let anchos: Vec<f32> = t.xs.windows(2).map(|w| (w[1] - w[0]).max(1.0)).collect();
         let total: f32 = anchos.iter().sum();
         s.push_str("<w:tbl><w:tblPr>");
@@ -577,28 +1012,46 @@ impl Escritor<'_> {
         s.push_str("</w:tblGrid>");
         let filas = t.filas();
         let cols = t.cols();
+        let mut total = 0.0;
         for f in 0..filas {
             let alto = t.ys[f + 1] - t.ys[f];
-            let _ = write!(s, r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{}" w:hRule="atLeast"/></w:trPr>"#, tw(alto * 0.98));
+            // Primero las celdas (para saber lo que miden), luego la fila: alto exacto si lo de
+            // dentro cabe (así ningún detalle de Word la hace crecer), si no «al menos».
+            let mut fila = String::new();
+            let mut contenido = 0.0f32;
             let mut ci = 0;
             while ci < cols {
                 if let Some(cel) = t.celdas.iter().find(|x| x.fila == f && x.col == ci) {
-                    self.celda(t, cel, false, s);
+                    let h = self.celda(t, cel, false, &mut fila);
+                    if cel.filas <= 1 {
+                        contenido = contenido.max(h);
+                    }
                     ci += cel.cols.max(1);
                 } else if let Some(arriba) = t.celdas.iter().find(|x| x.col == ci && x.fila < f && x.fila + x.filas > f) {
-                    self.celda(t, arriba, true, s);
+                    self.celda(t, arriba, true, &mut fila);
                     ci += arriba.cols.max(1);
                 } else {
-                    let _ = write!(s, r#"<w:tc><w:tcPr><w:tcW w:w="{}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr></w:p></w:tc>"#, tw(anchos[ci]));
+                    let _ = write!(fila, r#"<w:tc><w:tcPr><w:tcW w:w="{}" w:type="dxa"/></w:tcPr>{PARRAFO_MINIMO}</w:tc>"#, tw(anchos[ci]));
                     ci += 1;
                 }
             }
+            let exacta = contenido <= alto + 0.3 && alto >= 2.0;
+            if exacta {
+                let _ = write!(s, r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{}" w:hRule="exact"/></w:trPr>"#, tw(alto));
+                total += alto;
+            } else {
+                let _ = write!(s, r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{}" w:hRule="atLeast"/></w:trPr>"#, tw(alto * 0.98));
+                total += contenido.max(alto);
+            }
+            s.push_str(&fila);
             s.push_str("</w:tr>");
         }
         s.push_str("</w:tbl>");
+        total
     }
 
-    fn celda(&mut self, t: &Tabla, cel: &Celda, continua: bool, s: &mut String) {
+    /// Una celda; devuelve lo que mide su contenido en Word.
+    fn celda(&mut self, t: &Tabla, cel: &Celda, continua: bool, s: &mut String) -> f32 {
         let x0 = t.xs[cel.col];
         let x1 = t.xs[(cel.col + cel.cols).min(t.xs.len() - 1)];
         let _ = write!(s, r#"<w:tc><w:tcPr><w:tcW w:w="{}" w:type="dxa"/>"#, tw(x1 - x0));
@@ -626,24 +1079,32 @@ impl Escritor<'_> {
             let _ = write!(s, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, hex(f));
         }
         s.push_str("</w:tcPr>");
+        let mut alto = 1.0;
         if continua || cel.parrafos.is_empty() {
-            s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr></w:p>"#);
+            s.push_str(PARRAFO_MINIMO);
         } else {
             let caja = (x0, x1);
-            let mut previo = t.ys[cel.fila];
+            let y0 = t.ys[cel.fila];
+            let mut previo = y0;
             for p in &cel.parrafos {
-                let tope = p.renglones[0].base - p.interlineado.max(tam(&p.renglones[0])) * 0.8;
+                let linea = linea_de(p);
+                let tope = p.renglones[0].base - linea * 0.8;
                 let antes = (tope - previo).max(0.0);
-                self.parrafo(p, caja, antes, None, s);
-                previo = p.renglones.last().unwrap().base + p.interlineado * 0.2;
+                let n = self.parrafo(p, caja, antes, None, s);
+                previo += antes + linea * n as f32;
             }
+            alto = previo - y0;
         }
         s.push_str("</w:tc>");
+        alto
     }
 
     /// Modo exacto: cada párrafo en un marco y cada tabla flotante, en su sitio.
     fn hoja_exacta(&mut self, h: &HojaFlujo, s: &mut String) {
-        let mut hay = false;
+        // Las anclas de la hoja, en un párrafo normal (no dentro de un marco).
+        if !self.anclas.is_empty() {
+            self.parrafo_vacio(s);
+        }
         for f in &h.franjas {
             for (ci, col) in f.bloques.iter().enumerate() {
                 let c = f.columnas[ci];
@@ -653,7 +1114,6 @@ impl Escritor<'_> {
                             let alto_l = p.interlineado.max(tam(&p.renglones[0]));
                             let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
                             self.parrafo(p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
-                            hay = true;
                         }
                         Bloque::Tabla(t) => {
                             if !self.anclas.is_empty() {
@@ -662,7 +1122,6 @@ impl Escritor<'_> {
                             self.tabla(t, c, Some(t.caja), s);
                             // Una tabla flotante debe ir seguida de un párrafo.
                             self.parrafo_vacio(s);
-                            hay = true;
                         }
                         Bloque::Imagen(im) => {
                             if let Some(rid) = self.imagen(&im.id) {
@@ -675,9 +1134,8 @@ impl Escritor<'_> {
                 }
             }
         }
-        if !hay || !self.anclas.is_empty() {
-            self.parrafo_vacio(s);
-        }
+        // Un párrafo normal al final: los marcos se anclan a él, y así se quedan en su hoja.
+        self.parrafo_vacio(s);
     }
 
     fn terminar(mut self, cuerpo: String) -> Result<Vec<u8>, String> {
@@ -733,15 +1191,102 @@ impl Escritor<'_> {
     }
 }
 
+/// Un párrafo vacío de 1 pt (celdas vacías, anclas).
+const PARRAFO_MINIMO: &str = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#;
+
 fn tope_de(b: &Bloque) -> f32 {
     match b {
-        Bloque::Parrafo(p) => p.renglones[0].base - p.interlineado.max(tam(&p.renglones[0])) * 0.8,
+        Bloque::Parrafo(p) => p.renglones[0].base - linea_de(p) * 0.8,
         otro => otro.caja().y,
     }
 }
 
 fn tam(r: &Renglon) -> f32 {
     r.tramos.iter().map(|t| t.letra.tam).fold(0.0, f32::max).max(1.0)
+}
+
+/// El interlineado exacto con que se escribe un párrafo (lo que mide cada renglón en Word).
+fn linea_de(p: &Parrafo) -> f32 {
+    let l = p.interlineado.max(p.renglones.iter().map(tam).fold(0.0, f32::max));
+    tw(l) as f32 / 20.0
+}
+
+/// La letra con la familia de Office con que la escribe (y la mide) Word.
+fn letra_office(t: &Tramo) -> ucx_modelo::Letra {
+    let mut l = t.letra.clone();
+    l.familia = Arc::from(familia(t).as_str());
+    l
+}
+
+fn clave_letra(t: &Tramo) -> (String, bool, bool) {
+    (familia(t), t.letra.negrita, t.letra.cursiva)
+}
+
+/// Qué bloques de una columna comparten altura con otro (están lado a lado): esos no pueden ir
+/// uno tras otro en el flujo.
+fn lado_a_lado(col: &[Bloque]) -> Vec<bool> {
+    let cajas: Vec<Rect> = col.iter().map(|b| b.caja()).collect();
+    (0..col.len())
+        .map(|i| {
+            let (a, contiene) = (cajas[i], |b: &Rect| b.x >= cajas[i].x - 2.0 && b.derecha() <= cajas[i].derecha() + 2.0 && b.y >= cajas[i].y - 2.0 && b.abajo() <= cajas[i].abajo() + 2.0);
+            // Lo que contiene a otro (una tabla con una imagen dentro) sigue en el flujo; lo de
+            // dentro va anclado.
+            !matches!(col[i], Bloque::Parrafo(_)) && (0..col.len()).any(|j| j != i && a.abajo().min(cajas[j].abajo()) - a.y.max(cajas[j].y) > 3.0 && !contiene(&cajas[j]))
+        })
+        .collect()
+}
+
+/// Si una hoja es un formulario (cajas, casillas, muchos rótulos cortos sueltos): esas hojas se
+/// ven mejor en modo exacto (cada cosa en su sitio) que en flujo.
+fn pagina_de_formulario(h: &HojaFlujo) -> bool {
+    let Some(pg) = &h.original else { return false };
+    // Rectángulos y líneas de la hoja (las cajas del formulario).
+    fn contar(els: &[ucx_modelo::Elemento], n: &mut usize) {
+        for e in els {
+            match e {
+                ucx_modelo::Elemento::Rect { .. } | ucx_modelo::Elemento::Linea { .. } => *n += 1,
+                ucx_modelo::Elemento::Grupo { elementos, .. } | ucx_modelo::Elemento::Efecto { elementos, .. } => contar(elementos, n),
+                _ => {}
+            }
+        }
+    }
+    let mut cajas = 0;
+    contar(&pg.elementos, &mut cajas);
+    let mut parrafos = 0usize;
+    let mut cortos = 0usize;
+    let mut letras = 0usize;
+    let mut en_tablas = 0usize;
+    let mut celdas = 0usize;
+    for b in h.bloques() {
+        match b {
+            Bloque::Parrafo(p) => {
+                parrafos += 1;
+                let n = p.texto().chars().count();
+                letras += n;
+                if p.renglones.len() == 1 && n < 45 {
+                    cortos += 1;
+                }
+            }
+            Bloque::Tabla(t) => {
+                for c in &t.celdas {
+                    celdas += 1;
+                    for p in &c.parrafos {
+                        let n = p.texto().chars().count();
+                        en_tablas += n;
+                        parrafos += 1;
+                        if p.renglones.len() == 1 && n < 45 {
+                            cortos += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let total = (letras + en_tablas).max(1);
+    // Muchas cajas y casi todo rótulos cortos, o casi todo el texto en una rejilla irregular
+    // de muchas celdas.
+    cajas >= 40 && parrafos >= 12 && (cortos * 10 >= parrafos * 6 || en_tablas * 10 >= total * 4 && celdas >= 20)
 }
 
 /// El formato de numeración de Word para un rótulo, y su valor inicial.
@@ -791,11 +1336,17 @@ fn formato_de(rotulo: &str, numerada: bool) -> Option<(FormatoLista, u32)> {
     Some((FormatoLista { formato: f, texto }, n))
 }
 
-fn quitar_rotulo(r: &mut Renglon, rotulo: &str) {
+/// Quita el rótulo de lista del primer renglón (`x_texto`: donde empieza el texto tras él).
+fn quitar_rotulo(r: &mut Renglon, rotulo: &str, x_texto: f32) {
     if let Some(t) = r.tramos.first_mut() {
         let s = t.texto.trim_start();
         if let Some(resto) = s.strip_prefix(rotulo) {
             t.texto = resto.trim_start().to_string();
+            // Lo que mide ya no incluye el rótulo (para el interletrado).
+            if x_texto > t.x && x_texto < t.x + t.ancho {
+                t.ancho = t.x + t.ancho - x_texto;
+                t.x = x_texto;
+            }
         }
     }
     if r.tramos.first().is_some_and(|t| t.texto.is_empty()) {

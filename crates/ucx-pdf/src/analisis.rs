@@ -393,7 +393,9 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
                 let hueco = (t.x - (o.x + o.ancho)).max(o.x - (t.x + t.ancho));
                 hueco < 0.6 * mayor
             });
-            if menor < 0.85 * mayor && d.abs() <= 0.5 * mayor && pegado {
+            // (Un índice mide al menos ~40 % de su letra: un rótulo diminuto junto a un título
+            // enorme no lo es.)
+            if menor < 0.85 * mayor && menor >= 0.4 * mayor && d.abs() <= 0.5 * mayor && pegado {
                 mejor = Some(i);
                 break;
             }
@@ -408,7 +410,7 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
     let n = lineas.len();
     let pegado_a = |t: &Tramo, base: f32, o: &Tramo, b: f32| -> bool {
         let hueco = (t.x - (o.x + o.ancho)).max(o.x - (t.x + t.ancho));
-        o.letra.tam * 0.85 > t.letra.tam && hueco < 0.6 * o.letra.tam && hueco > -1.5 && (base - b).abs() <= 0.5 * o.letra.tam
+        o.letra.tam * 0.85 > t.letra.tam && t.letra.tam >= 0.4 * o.letra.tam && hueco < 0.6 * o.letra.tam && hueco > -1.5 && (base - b).abs() <= 0.5 * o.letra.tam
     };
     for i in 0..n {
         let mut k = 0;
@@ -426,11 +428,19 @@ fn renglones(mut tramos: Vec<(Tramo, f32)>) -> Vec<Renglon> {
                 }
                 // Dentro de la banda de un renglón de letra mayor (subíndices y fracciones de
                 // una fórmula): también es suyo.
-                let x0 = lineas[j].1.iter().map(|x| x.0.x).fold(f32::MAX, f32::min);
-                let x1 = lineas[j].1.iter().map(|x| x.0.x + x.0.ancho).fold(f32::MIN, f32::max);
-                let dentro = lineas[j].1.iter().any(|(o, b)| o.letra.tam * 0.85 > t.letra.tam && (base - b).abs() <= 0.7 * o.letra.tam)
-                    && t.x >= x0 - 2.0
-                    && t.x + t.ancho <= x1 + 2.0;
+                // Solo cuenta lo de letra mayor que está cerca en horizontal (no un título de
+                // otra columna que comparta línea base).
+                let mayores: Vec<&(Tramo, f32)> = lineas[j]
+                    .1
+                    .iter()
+                    .filter(|(o, b)| {
+                        let hueco = (t.x - (o.x + o.ancho)).max(o.x - (t.x + t.ancho));
+                        o.letra.tam * 0.85 > t.letra.tam && t.letra.tam >= 0.4 * o.letra.tam && (base - b).abs() <= 0.7 * o.letra.tam && hueco < 2.0 * o.letra.tam
+                    })
+                    .collect();
+                let x0 = mayores.iter().map(|x| x.0.x).fold(f32::MAX, f32::min);
+                let x1 = mayores.iter().map(|x| x.0.x + x.0.ancho).fold(f32::MIN, f32::max);
+                let dentro = !mayores.is_empty() && t.x >= x0 - 2.0 - 2.0 * t.letra.tam && t.x + t.ancho <= x1 + 2.0 + 2.0 * t.letra.tam;
                 if dentro || lineas[j].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
                     destino = Some(j);
                     break;
@@ -493,7 +503,18 @@ fn mismo_formato(a: &Tramo, b: &Tramo) -> bool {
     a.letra == b.letra && a.color == b.color && a.subrayado == b.subrayado && a.tachado == b.tachado && (a.sube - b.sube).abs() < 0.5 && a.enlace == b.enlace
 }
 
-fn cerrar_renglon(tramos: Vec<Tramo>, base: f32) -> Renglon {
+fn cerrar_renglon(mut tramos: Vec<Tramo>, base: f32) -> Renglon {
+    // La línea base de la pieza es la de su letra mayor (una pieza de otra columna que se
+    // juntó al renglón por estar casi a la par conserva la suya).
+    let mut base = base;
+    if let Some(m) = tramos.iter().max_by(|a, b| a.letra.tam.total_cmp(&b.letra.tam)).map(|t| t.sube)
+        && m.abs() > 0.01
+    {
+        base -= m;
+        for t in &mut tramos {
+            t.sube -= m;
+        }
+    }
     let x0 = tramos.iter().map(|t| t.x).fold(f32::MAX, f32::min);
     let x1 = tramos.iter().map(|t| t.x + t.ancho).fold(f32::MIN, f32::max);
     let tam = tramos.iter().map(|t| t.letra.tam).fold(0.0, f32::max);
@@ -506,23 +527,41 @@ fn tam_renglon(r: &Renglon) -> f32 {
 
 // ───────────────────────────── bloques, franjas y columnas ─────────────────────────────
 
-/// Un bloque de renglones seguidos que van juntos en vertical.
+/// Un bloque de renglones seguidos que van juntos en vertical, o un objeto del flujo (una tabla
+/// o una imagen) que ocupa su sitio en las franjas y columnas como un bloque más.
 #[derive(Debug, Clone)]
 struct BloqueTexto {
     renglones: Vec<Renglon>,
+    /// El objeto: su índice en la lista de objetos de la hoja y su caja.
+    objeto: Option<(usize, Rect)>,
 }
 
 impl BloqueTexto {
+    fn de(renglones: Vec<Renglon>) -> BloqueTexto {
+        BloqueTexto { renglones, objeto: None }
+    }
     fn x0(&self) -> f32 {
+        if let Some((_, c)) = self.objeto {
+            return c.x;
+        }
         self.renglones.iter().map(|r| r.caja.x).fold(f32::MAX, f32::min)
     }
     fn x1(&self) -> f32 {
+        if let Some((_, c)) = self.objeto {
+            return c.derecha();
+        }
         self.renglones.iter().map(|r| r.caja.derecha()).fold(f32::MIN, f32::max)
     }
     fn y0(&self) -> f32 {
+        if let Some((_, c)) = self.objeto {
+            return c.y;
+        }
         self.renglones.first().map(|r| r.caja.y).unwrap_or(0.0)
     }
     fn y1(&self) -> f32 {
+        if let Some((_, c)) = self.objeto {
+            return c.abajo();
+        }
         self.renglones.last().map(|r| r.base + tam_renglon(r) * 0.25).unwrap_or(0.0)
     }
 }
@@ -548,6 +587,11 @@ fn bloques(rs: Vec<Renglon>) -> Vec<BloqueTexto> {
             if solape <= 0.0 && (r.caja.x - bx0).abs() > 2.0 {
                 continue;
             }
+            // Un renglón que empieza mucho más a la izquierda que un bloque ya formado no es
+            // suyo (un pie de página centrado bajo una columna, una nota a toda la anchura).
+            if b.renglones.len() >= 2 && r.caja.x < bx0 - 1.5 * tam.max(tu) {
+                continue;
+            }
             // Un renglón no puede saltar por encima de otro bloque que esté en medio.
             let p = solape.max(0.0) / r.caja.ancho.max(1.0) - d / 1000.0;
             if mejor.is_none_or(|(_, m)| p > m) {
@@ -556,7 +600,7 @@ fn bloques(rs: Vec<Renglon>) -> Vec<BloqueTexto> {
         }
         match mejor {
             Some((i, _)) => bs[i].renglones.push(r),
-            None => bs.push(BloqueTexto { renglones: vec![r] }),
+            None => bs.push(BloqueTexto::de(vec![r])),
         }
     }
     bs
@@ -681,7 +725,6 @@ fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
     }
     let izq_b = b.x0();
     let der_b = b.x1();
-    let ancho_b = (der_b - izq_b).max(1.0);
     // Interlineado típico del bloque.
     let mut difs: Vec<f32> = rs.windows(2).map(|w| w[1].base - w[0].base).filter(|d| *d > 0.1).collect();
     difs.sort_by(f32::total_cmp);
@@ -696,7 +739,9 @@ fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
             let d = r.base - p.base;
             let hueco = tipico.is_some_and(|t| d > t * 1.3 + 0.5);
             let cambia_letra = (tam_renglon(p) - tam).abs() > 0.12 * tam || negrita_toda(p) != negrita_toda(r) && (negrita_toda(p) || negrita_toda(r)) && r.texto().len() < 120;
-            let corto = p.caja.derecha() < der_b - (ancho_b * 0.12).max(2.0 * tam);
+            // El renglón anterior es corto si la primera palabra de este cabía tras él: ahí
+            // acababa un párrafo (vale para texto justificado y para el que va en bandera).
+            let corto = p.caja.derecha() + ancho_primera_palabra(r) + 0.25 * tam < der_b - 1.0;
             let sangrado = r.caja.x > izq_b + 0.8 * tam && (i + 1 >= rs.len() || (rs[i + 1].caja.x - izq_b).abs() < 2.0);
             let lista = rotulo_de_lista(&r.texto()).is_some();
             hueco || cambia_letra || lista || sangrado && corto || corto && (r.caja.x - izq_b).abs() < 2.0 && rotulo_de_lista(&p.texto()).is_none() && (p.caja.x - izq_b).abs() < 2.0
@@ -709,6 +754,15 @@ fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
     // Un renglón que sigue a uno de lista con la misma sangría que el texto de la lista es su
     // continuación (ya quedó junto: «corto» no lo separa si el anterior era de lista).
     grupos.into_iter().map(|g| medir_parrafo(&g, col, tipico)).collect()
+}
+
+/// Lo que mide la primera palabra de un renglón (en proporción a las letras de su tramo).
+fn ancho_primera_palabra(r: &Renglon) -> f32 {
+    let Some(t) = r.tramos.first() else { return 0.0 };
+    let texto = t.texto.trim_start();
+    let n = texto.chars().count().max(1);
+    let palabra = texto.split(' ').next().unwrap_or("").chars().count();
+    t.ancho * palabra as f32 / n as f32
 }
 
 fn negrita_toda(r: &Renglon) -> bool {
@@ -853,7 +907,7 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         for (ci, &(f, c, nf, nc)) in tc.celdas.iter().enumerate() {
             let col = (tc.xs[c], tc.xs[c + nc]);
             let rs = renglones(std::mem::take(&mut en_tabla[ti][ci]));
-            let b = BloqueTexto { renglones: rs };
+            let b = BloqueTexto::de(rs);
             let ps = if b.renglones.is_empty() { Vec::new() } else { parrafos(&b, col) };
             // Fondo de la celda: un relleno que la cubre.
             let caja = Rect::nuevo(col.0, tc.ys[f], col.1 - col.0, tc.ys[f + nf] - tc.ys[f]);
@@ -881,9 +935,31 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         tablas.push(Tabla { caja, xs: tc.xs.clone(), ys: tc.ys.clone(), celdas, con_lineas: true });
     }
 
-    // 3. Renglones, bloques y bandas del texto libre.
+    // 3. Renglones, bloques y bandas del texto libre. Las tablas y las imágenes del flujo
+    //    entran en las bandas como un bloque más: así una tabla o una foto en una columna (o
+    //    junto a una) deja las columnas como están y va en la suya.
     let rs = renglones(tramos_libres);
-    let bs = bloques(rs);
+    let mut objetos: Vec<Option<Bloque>> = Vec::new();
+    let mut flotantes: Vec<Bloque> = Vec::new();
+    for mut im in std::mem::take(&mut r.imagenes) {
+        let cubre_hoja = im.caja.ancho > p.ancho * 0.8 && im.caja.alto > p.alto * 0.8;
+        let pisa = rs.iter().any(|t| solapa(&t.caja, &im.caja) > 4.0);
+        if cubre_hoja || pisa {
+            im.flotante = true;
+            flotantes.push(Bloque::Imagen(im));
+        } else {
+            objetos.push(Some(Bloque::Imagen(im)));
+        }
+    }
+    for t in tablas {
+        objetos.push(Some(Bloque::Tabla(t)));
+    }
+    let mut bs = bloques(rs);
+    for (i, o) in objetos.iter().enumerate() {
+        if let Some(o) = o {
+            bs.push(BloqueTexto { renglones: Vec::new(), objeto: Some((i, o.caja())) });
+        }
+    }
     let mut bandas = bandas(bs);
 
     // Márgenes: lo que ocupa el contenido.
@@ -899,18 +975,13 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         y0 = y0.min(b.y0);
         y1 = y1.max(b.y1);
     }
-    for t in &tablas {
-        x0 = x0.min(t.caja.x);
-        x1 = x1.max(t.caja.derecha());
-        y0 = y0.min(t.caja.y);
-        y1 = y1.max(t.caja.abajo());
-    }
-    for i in &r.imagenes {
-        if i.caja.ancho < p.ancho * 0.95 {
-            x0 = x0.min(i.caja.x);
-            x1 = x1.max(i.caja.derecha());
-            y0 = y0.min(i.caja.y);
-            y1 = y1.max(i.caja.abajo());
+    for b in &flotantes {
+        let c = b.caja();
+        if c.ancho < p.ancho * 0.95 {
+            x0 = x0.min(c.x);
+            x1 = x1.max(c.derecha());
+            y0 = y0.min(c.y);
+            y1 = y1.max(c.abajo());
         }
     }
     if x0 > x1 {
@@ -922,7 +993,14 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
     // 4. Bandas → franjas. Las tabulares se quedan en una columna (sus renglones con
     //    tabulaciones) o, si tienen filas de sobra, como tabla sin líneas.
     let mut franjas: Vec<Franja> = Vec::new();
+    let depurar = std::env::var_os("UCX_DEPURAR").is_some();
     for b in bandas.drain(..) {
+        if depurar {
+            eprintln!("banda {:.1}..{:.1} columnas {:?} tabular {}", b.y0, b.y1, b.columnas, es_tabular(&b));
+            for bl in &b.bloques {
+                eprintln!("   bloque x {:.1}..{:.1} y {:.1}..{:.1} obj {:?} «{}»", bl.x0(), bl.x1(), bl.y0(), bl.y1(), bl.objeto.map(|o| o.0), bl.renglones.first().map(|r| r.texto()).unwrap_or_default().chars().take(40).collect::<String>());
+            }
+        }
         // Bloques lado a lado que no llegan a ser columnas (una rejilla de autores, un
         // membrete): renglones a la par con tabulaciones, para no apilarlos.
         let lado_a_lado = b.columnas.len() == 1
@@ -933,9 +1011,18 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         let columnas = if b.columnas.len() >= 2 && !tabular { b.columnas.clone() } else { vec![(izq, der)] };
         let mut porcol: Vec<Vec<Bloque>> = vec![Vec::new(); columnas.len()];
         if tabular {
-            if let Some(t) = if lado_a_lado { None } else { tabla_sin_lineas(&b) } {
+            let con_objetos = b.bloques.iter().any(|x| x.objeto.is_some());
+            if let Some(t) = if lado_a_lado || con_objetos { None } else { tabla_sin_lineas(&b) } {
                 porcol[0].push(Bloque::Tabla(t));
             } else {
+                // Los objetos van tal cual (lado a lado con el texto: el Word los pone en su sitio).
+                for x in &b.bloques {
+                    if let Some((i, _)) = x.objeto
+                        && let Some(o) = objetos[i].take()
+                    {
+                        porcol[0].push(o);
+                    }
+                }
                 // Renglones a la par: uno por base, con sus piezas como tabulaciones.
                 let mut todos: Vec<Renglon> = b.bloques.into_iter().flat_map(|x| x.renglones).collect();
                 todos.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.caja.x.total_cmp(&b.caja.x)));
@@ -951,7 +1038,7 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
                     }
                     juntos.push(r);
                 }
-                let bl = BloqueTexto { renglones: juntos };
+                let bl = BloqueTexto::de(juntos);
                 for pr in parrafos_sueltos(&bl, (izq, der)) {
                     porcol[0].push(Bloque::Parrafo(pr));
                 }
@@ -961,6 +1048,12 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
             bls.sort_by(|a, b| a.y0().total_cmp(&b.y0()));
             for bl in bls {
                 let ci = if columnas.len() == 1 { 0 } else { columnas.iter().position(|c| bl.x0() >= c.0 - 4.0 && bl.x0() <= c.1).unwrap_or(0) };
+                if let Some((i, _)) = bl.objeto {
+                    if let Some(o) = objetos[i].take() {
+                        porcol[ci].push(o);
+                    }
+                    continue;
+                }
                 for pr in parrafos(&bl, columnas[ci]) {
                     porcol[ci].push(Bloque::Parrafo(pr));
                 }
@@ -986,20 +1079,11 @@ fn analizar_hoja(p: &Pagina, _cuerpo: f32) -> HojaFlujo {
         franjas.push(Franja { y0: b.y0, y1: b.y1, columnas, bloques: porcol });
     }
 
-    // 5. Tablas e imágenes, en su sitio del flujo (o flotantes si no caben en él).
-    let mut flotantes: Vec<Bloque> = Vec::new();
-    let textos: Vec<Rect> = franjas.iter().flat_map(|f| f.bloques.iter().flatten()).map(|b| b.caja()).collect();
-    for t in tablas {
-        insertar(&mut franjas, Bloque::Tabla(t), izq, der);
-    }
-    for mut im in r.imagenes {
-        let cubre_hoja = im.caja.ancho > p.ancho * 0.8 && im.caja.alto > p.alto * 0.8;
-        let pisa = textos.iter().any(|t| solapa(t, &im.caja) > 4.0);
-        if cubre_hoja || pisa {
-            im.flotante = true;
-            flotantes.push(Bloque::Imagen(im));
-        } else {
-            insertar(&mut franjas, Bloque::Imagen(im), izq, der);
+    // 5. Lo que haya quedado sin franja (no debería) va al final, en la última.
+    for o in objetos.into_iter().flatten() {
+        match franjas.last_mut() {
+            Some(f) => f.bloques[0].push(o),
+            None => franjas.push(Franja { y0: o.caja().y, y1: o.caja().abajo(), columnas: vec![(izq, der)], bloques: vec![vec![o]] }),
         }
     }
     // Lo vectorial que no es tabla ni subrayado, y los fondos que no son de celda: flotantes.
@@ -1136,35 +1220,6 @@ fn en_alguna_tabla(s: &Seg, franjas: &[Franja]) -> bool {
             false
         }
     })
-}
-
-/// Mete un bloque (tabla o imagen) en la franja y columna donde cae; si no cae en ninguna,
-/// crea una franja de una columna para él.
-fn insertar(franjas: &mut Vec<Franja>, b: Bloque, izq: f32, der: f32) {
-    let c = b.caja();
-    let cy = c.y + c.alto / 2.0;
-    let cx = c.x + c.ancho / 2.0;
-    for f in franjas.iter_mut() {
-        if cy >= f.y0 - 2.0 && cy <= f.y1 + 2.0 {
-            let ci = f.columnas.iter().position(|col| cx >= col.0 - 4.0 && cx <= col.1 + 4.0);
-            let ancha = f.columnas.len() > 1 && ci.is_none_or(|i| c.ancho > (f.columnas[i].1 - f.columnas[i].0) * 1.2);
-            if !ancha {
-                f.bloques[ci.unwrap_or(0)].push(b);
-                return;
-            }
-        }
-    }
-    // Una franja nueva, en orden.
-    let nueva = Franja { y0: c.y, y1: c.abajo(), columnas: vec![(izq, der)], bloques: vec![vec![b]] };
-    let pos = franjas.iter().position(|f| f.y0 > c.y).unwrap_or(franjas.len());
-    // Si cae entre dos franjas de una columna, se junta con la de antes.
-    if pos > 0 && franjas[pos - 1].columnas.len() == 1 && franjas[pos - 1].y1 <= c.y + 2.0 {
-        let f = &mut franjas[pos - 1];
-        f.y1 = f.y1.max(c.abajo());
-        f.bloques[0].extend(nueva.bloques.into_iter().flatten());
-        return;
-    }
-    franjas.insert(pos, nueva);
 }
 
 /// Junta lo vectorial que está cerca en dibujos (un logotipo, un diagrama).

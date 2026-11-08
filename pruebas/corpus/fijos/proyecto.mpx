@@ -1,0 +1,7 @@
+MPX,Microsoft Project for Windows,4.0,ANSI
+30,Obra MPX
+60,Name,Duration,Start,Finish,Unique ID,ID,Outline Level
+61,1,40,50,51,98,90,3
+70,Excavación,5d,03/02/2026,07/02/2026,1,1,1
+70,Losa,3d,10/02/2026,12/02/2026,2,2,1
+70,Hito,0d,12/02/2026,12/02/2026,3,3,2

@@ -1,0 +1,6 @@
+~V|SOFT S.A.|FIEBDC-3/2016|Prueba|
+~C|OBRA##||Obra de prueba|1000|010126|0|
+~C|CAP1#||Capítulo 1|500|010126|0|
+~D|OBRA##|CAP1#\1\2\|
+~C|P1|m3|Excavación|25.5|010126|0|
+~D|CAP1#|P1\1\10\|

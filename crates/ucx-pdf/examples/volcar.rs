@@ -29,7 +29,7 @@ fn main() {
             for b in c {
                 match b {
                     Bloque::Parrafo(p) => println!("  [{i}] P t{:?} l{:?} {:?} sang {:.1}/{:.1} int {:.1} «{}»", p.titulo, p.lista.as_ref().map(|l| &l.rotulo), p.alineacion, p.sangria, p.sangria_primera, p.interlineado, p.texto().chars().take(60).collect::<String>()),
-                    Bloque::Tabla(t) => println!("  [{i}] TABLA {}×{} líneas:{}", t.filas(), t.cols(), t.con_lineas),
+                    Bloque::Tabla(t) => println!("  [{i}] TABLA {}×{} líneas:{} {:?}", t.filas(), t.cols(), t.con_lineas, t.caja),
                     Bloque::Imagen(im) => println!("  [{i}] IMAGEN {:?}", im.caja),
                     Bloque::Dibujo(d) => println!("  [{i}] DIBUJO {:?}", d.caja),
                 }

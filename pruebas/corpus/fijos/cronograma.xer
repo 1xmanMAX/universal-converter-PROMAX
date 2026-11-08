@@ -1,0 +1,9 @@
+ERMHDR	19.12	2026-01-01	Project	admin
+%T	PROJECT
+%F	proj_id	proj_short_name
+%R	1	QA
+%T	TASK
+%F	task_id	proj_id	task_name	target_start_date	target_end_date
+%R	10	1	Cimientos	2026-01-05 08:00	2026-01-20 17:00
+%R	11	1	Muros	2026-01-21 08:00	2026-02-10 17:00
+%E
