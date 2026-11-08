@@ -162,7 +162,7 @@ pruebas/         generadores de documentos de prueba y comparador visual
 ## Desarrollo
 
 ```
-cargo test --workspace --release        # ~290 pruebas
+cargo test --workspace --release        # ~360 pruebas
 python3 pruebas/generar/hacer_archivos.py pruebas/archivos
 cargo run -p ucx-pdf --example volcar -- archivo.pdf 1     # qué ve el análisis en la página 1
 ```
