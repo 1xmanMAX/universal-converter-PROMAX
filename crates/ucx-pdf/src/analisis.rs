@@ -111,7 +111,10 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
             }
             Elemento::Linea { desde, hasta, trazo } => {
                 let (x0, y0, x1, y1) = (desde.0 + dx, desde.1 + dy, hasta.0 + dx, hasta.1 + dy);
-                if (y0 - y1).abs() < 0.5 {
+                // Una raya discontinua no es el borde de una tabla: va tal cual (con sus rayas).
+                if trazo.discontinuo != ucx_modelo::Discontinuo::Solida {
+                    r.dibujos.push(trasladado(e, dx, dy));
+                } else if (y0 - y1).abs() < 0.5 {
                     r.segs.push(Seg { h: true, pos: (y0 + y1) / 2.0, a: x0.min(x1), b: x0.max(x1), color: trazo.color, grosor: trazo.grosor });
                 } else if (x0 - x1).abs() < 0.5 {
                     r.segs.push(Seg { h: false, pos: (x0 + x1) / 2.0, a: y0.min(y1), b: y0.max(y1), color: trazo.color, grosor: trazo.grosor });
@@ -152,7 +155,7 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
             Elemento::Trayecto { figuras, relleno, borde } => {
                 // Trayectos que son solo segmentos rectos horizontales/verticales (tablas
                 // dibujadas como un solo camino): a segmentos.
-                let mut todo_recto = borde.is_some() && relleno.is_none();
+                let mut todo_recto = borde.is_some_and(|b| b.discontinuo == ucx_modelo::Discontinuo::Solida) && relleno.is_none();
                 let mut segs = Vec::new();
                 for f in figuras {
                     let mut p = f.inicio;
@@ -196,6 +199,171 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
             Elemento::Efecto { elementos, .. } => recoger(elementos, dx, dy, ancho, alto, r),
         }
     }
+}
+
+/// Qué viñeta es una figura rellena pequeña: `●` un círculo (o elipse casi redonda), `■` un
+/// cuadrado, `◆` un rombo. `None` si no es ninguna de ellas.
+fn forma_de_vineta(figuras: &[ucx_modelo::Figura]) -> Option<char> {
+    use ucx_modelo::TramoTrayecto as T;
+    let vis: Vec<_> = figuras.iter().filter(|f| !f.tramos.is_empty()).collect();
+    if vis.len() != 1 {
+        return None;
+    }
+    let f = vis[0];
+    let curvas = f.tramos.iter().filter(|t| matches!(t, T::Bezier(..))).count();
+    if curvas >= 4 && f.tramos.len() <= 5 {
+        return Some('●');
+    }
+    if curvas > 0 {
+        return None;
+    }
+    let mut v: Vec<(f32, f32)> = std::iter::once(f.inicio).chain(f.tramos.iter().map(|t| if let T::Linea(x, y) = *t { (x, y) } else { (0.0, 0.0) })).collect();
+    if v.len() > 1 && (v[0].0 - v[v.len() - 1].0).abs() < 0.05 && (v[0].1 - v[v.len() - 1].1).abs() < 0.05 {
+        v.pop();
+    }
+    if v.len() != 4 {
+        return None;
+    }
+    let (x0, x1) = v.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
+    let (y0, y1) = v.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+    let tol = 0.08 * (x1 - x0).max(y1 - y0) + 0.05;
+    let en = |a: f32, b: f32| (a - b).abs() <= tol;
+    if v.iter().all(|p| (en(p.0, x0) || en(p.0, x1)) && (en(p.1, y0) || en(p.1, y1))) {
+        return Some('■');
+    }
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    if v.iter().all(|p| (en(p.0, cx) && (en(p.1, y0) || en(p.1, y1))) || (en(p.1, cy) && (en(p.0, x0) || en(p.0, x1)))) {
+        return Some('◆');
+    }
+    None
+}
+
+/// Las viñetas dibujadas: una figura rellena pequeña (círculo, cuadrado o rombo de hasta ~9 pt,
+/// casi cuadrada) justo a la izquierda de un renglón y centrada en la altura de sus minúsculas
+/// es su viñeta. Pasa a ser un tramo de texto (`●`, `■`, `◆`) del color de la figura, así el
+/// párrafo se reconoce como lista (y sale como lista de Word) y la figura deja de ser un dibujo.
+fn vinetas_dibujadas(r: &mut Recogido) -> Vec<VinetaDibujada> {
+    let mut hechas = Vec::new();
+    if r.tramos.is_empty() {
+        return hechas;
+    }
+    // (caja, color, carácter, de dónde sale: true = dibujo, false = fondo; índice)
+    let mut candidatas: Vec<(Rect, Color, char, bool, usize)> = Vec::new();
+    for (i, e) in r.dibujos.iter().enumerate() {
+        if let Elemento::Trayecto { figuras, relleno: Some(Relleno::Solido(c)), borde } = e
+            && borde.is_none_or(|b| b.color == *c)
+            && let Some(ch) = forma_de_vineta(figuras)
+        {
+            candidatas.push((caja_elemento(e), *c, ch, true, i));
+        }
+    }
+    for (i, (rc, c)) in r.fondos.iter().enumerate() {
+        candidatas.push((*rc, *c, '■', false, i));
+    }
+    let mut quitar_dibujos = vec![false; r.dibujos.len()];
+    let mut quitar_fondos = vec![false; r.fondos.len()];
+    let mut nuevos: Vec<(Tramo, f32, Texto)> = Vec::new();
+    for (caja, color, ch, de_dibujo, i) in candidatas {
+        let (w, h) = (caja.ancho, caja.alto);
+        if w < 1.5 || h < 1.5 || w > 9.5 || h > 9.5 || w / h > 1.4 || h / w > 1.4 || color.a < 128 {
+            continue;
+        }
+        let cy = caja.y + h / 2.0;
+        // El renglón cuyo texto empieza justo a su derecha, con la figura a la altura de las
+        // minúsculas (el centro, a ~0,3 de la letra sobre la base).
+        let mut mejor: Option<(usize, f32)> = None;
+        for (j, (t, base)) in r.tramos.iter().enumerate() {
+            let tam = t.letra.tam;
+            let hueco = t.x - caja.derecha();
+            if hueco < -0.5 || hueco > 25.0 || (cy - (base - 0.3 * tam)).abs() > 0.2 * tam || w > 0.9 * tam {
+                continue;
+            }
+            if mejor.is_none_or(|(_, hm)| hueco < hm) {
+                mejor = Some((j, hueco));
+            }
+        }
+        let Some((j, _)) = mejor else { continue };
+        let (t, base) = (&r.tramos[j].0, r.tramos[j].1);
+        let tam = t.letra.tam;
+        // Nada escrito pegado a su izquierda en el mismo renglón (no es una viñeta, sino un
+        // adorno en medio del texto).
+        let pegado = r.tramos.iter().any(|(u, b)| (b - base).abs() < 0.3 * tam && u.x < caja.x && u.x + u.ancho > caja.x - 0.6 * tam);
+        if pegado {
+            continue;
+        }
+        // El `●`, `■` o `◆` de Arial (la letra de las viñetas de Word) del tamaño de la figura:
+        // lo que mide su tinta, dónde empieza y a qué altura va su centro, en fracciones de la
+        // letra.
+        let (tinta, izquierda, centro) = match ch {
+            '●' => (0.432, 0.086, 0.282),
+            '■' => (0.484, 0.060, 0.299),
+            _ => (0.550, 0.100, 0.344),
+        };
+        let tam_vineta = (w.max(h) / tinta).clamp(4.0, 72.0);
+        let sube = (base - cy) - centro * tam_vineta;
+        let x = caja.x - izquierda * tam_vineta;
+        hechas.push(VinetaDibujada { x, base, tam: tam_vineta, sube });
+        let tramo = Tramo {
+            texto: ch.to_string(),
+            letra: t.letra.clone(),
+            color: Color { a: 255, ..color },
+            x,
+            ancho: caja.derecha() - x,
+            subrayado: false,
+            tachado: false,
+            sube: 0.0,
+            enlace: None,
+            resaltado: None,
+            formula: None,
+        };
+        let texto = Texto {
+            x,
+            y: base,
+            letra: t.letra.clone(),
+            color: tramo.color,
+            texto: tramo.texto.clone(),
+            subrayado: None,
+            tachado: false,
+            espaciado: 0.0,
+            extra_espacio: 0.0,
+            ancho: caja.derecha() - x,
+            campo: None,
+            enlace: None,
+        };
+        nuevos.push((tramo, base, texto));
+        if de_dibujo {
+            quitar_dibujos[i] = true;
+        } else {
+            quitar_fondos[i] = true;
+        }
+    }
+    if nuevos.is_empty() {
+        return hechas;
+    }
+    let mut k = 0;
+    r.dibujos.retain(|_| {
+        k += 1;
+        !quitar_dibujos[k - 1]
+    });
+    let mut k = 0;
+    r.fondos.retain(|_| {
+        k += 1;
+        !quitar_fondos[k - 1]
+    });
+    for (t, b, x) in nuevos {
+        r.tramos.push((t, b));
+        r.textos.push(x);
+    }
+    hechas
+}
+
+/// Una viñeta dibujada que pasó a ser texto: dónde empieza, su línea base, el tamaño de letra
+/// con que su carácter mide lo que la figura y cuánto sube sobre la base.
+struct VinetaDibujada {
+    x: f32,
+    base: f32,
+    tam: f32,
+    sube: f32,
 }
 
 fn trasladado(e: &Elemento, dx: f32, dy: f32) -> Elemento {
@@ -1583,7 +1751,9 @@ fn medir_parrafo(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>) -> Parraf
     let mut lista = None;
     let primero = renglones[0].texto();
     if let Some((rotulo, numerada)) = rotulo_de_lista(&primero) {
-        lista = Some(Lista { numerada, nivel: 0, rotulo: rotulo.clone() });
+        // El color del rótulo: el de su tramo (una viñeta dibujada de color lo conserva).
+        let color = renglones[0].tramos.iter().find(|t| !t.texto.trim().is_empty()).filter(|t| t.texto.trim_start().starts_with(rotulo.as_str())).map(|t| t.color);
+        lista = Some(Lista { numerada, nivel: 0, rotulo: rotulo.clone(), color, tam: None, sube: 0.0 });
     }
     let (sangria, primera) = match alineacion {
         Alineacion::Centro | Alineacion::Derecha => (0.0, 0.0),
@@ -1824,6 +1994,7 @@ fn analizar_hoja(p: &Pagina, cuerpo: f32) -> HojaFlujo {
 fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     let mut r = Recogido::default();
     recoger(&p.elementos, 0.0, 0.0, p.ancho, p.alto, &mut r);
+    let vinetas = vinetas_dibujadas(&mut r);
     let fondo = match &p.fondo {
         Some(Relleno::Solido(c)) if !(c.r > 250 && c.g > 250 && c.b > 250) => Some(*c),
         _ => None,
@@ -2179,6 +2350,20 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         flotantes.push(Bloque::Dibujo(d));
     }
 
+    // Las listas cuya viñeta era una figura: su tamaño y su altura.
+    if !vinetas.is_empty() {
+        for b in franjas.iter_mut().flat_map(|f| f.bloques.iter_mut().flatten()) {
+            if let Bloque::Parrafo(pr) = b
+                && let Some(l) = &mut pr.lista
+                && let Some(t) = pr.renglones[0].tramos.first()
+                && let Some(v) = vinetas.iter().find(|v| (v.x - t.x).abs() < 0.01 && (v.base - pr.renglones[0].base).abs() < 0.5 * t.letra.tam)
+            {
+                l.tam = Some(v.tam);
+                l.sube = v.sube;
+            }
+        }
+    }
+
     // 6. Espacio antes de cada bloque (exacto, desde lo anterior de su columna).
     for f in &mut franjas {
         for col in &mut f.bloques {
@@ -2484,6 +2669,44 @@ mod pruebas {
         assert_eq!(d.hojas[0].franjas[0].columnas.len(), 2);
         let t = d.texto();
         assert!(t.find("izquierda 5").unwrap() < t.find("derecha 0").unwrap(), "{t}");
+    }
+
+    #[test]
+    fn una_vineta_dibujada_es_el_rotulo_de_una_lista() {
+        use ucx_modelo::{Figura, TramoTrayecto as T};
+        let mut p = Pagina { ancho: 595.0, alto: 842.0, ..Default::default() };
+        for (i, y) in [170.0f32, 198.0].into_iter().enumerate() {
+            let (cx, cy, r, k) = (58.0, y - 4.0, 4.0, 2.21);
+            p.elementos.push(Elemento::Trayecto {
+                figuras: vec![Figura {
+                    inicio: (cx + r, cy),
+                    tramos: vec![
+                        T::Bezier((cx + r, cy - k), (cx + k, cy - r), (cx, cy - r)),
+                        T::Bezier((cx - k, cy - r), (cx - r, cy - k), (cx - r, cy)),
+                        T::Bezier((cx - r, cy + k), (cx - k, cy + r), (cx, cy + r)),
+                        T::Bezier((cx + k, cy + r), (cx + r, cy + k), (cx + r, cy)),
+                    ],
+                    cerrada: false,
+                    rellenar: true,
+                    trazar: false,
+                    sombra: Default::default(),
+                }],
+                relleno: Some(Relleno::Solido(Color::rgb(232, 137, 12))),
+                borde: None,
+            });
+            p.elementos.push(texto(72.0, y, &format!("Elemento {} de la lista con viñeta dibujada", i + 1), 13.0));
+        }
+        let d = analizar(&hojas_de(p));
+        let h = &d.hojas[0];
+        let ps: Vec<&Parrafo> = h.bloques().filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).collect();
+        assert_eq!(ps.len(), 2);
+        for p in ps {
+            let l = p.lista.as_ref().expect("lista");
+            assert_eq!(l.rotulo, "●");
+            assert_eq!(l.color, Some(Color::rgb(232, 137, 12)));
+            assert!(l.tam.is_some_and(|t| (t - 8.0 / 0.432).abs() < 0.5), "{:?}", l.tam);
+        }
+        assert!(h.flotantes.is_empty(), "la viñeta ya no es un dibujo");
     }
 
     #[test]

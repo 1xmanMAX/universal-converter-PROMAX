@@ -297,6 +297,7 @@ impl Html<'_> {
                 "▪" | "■" | "□" => " style=\"list-style-type:square\"",
                 "–" | "-" | "—" => " style=\"list-style-type:'– '\"",
                 "✓" | "✔" => " style=\"list-style-type:'✓ '\"",
+                "◆" | "◇" | "❖" => " style=\"list-style-type:'◆ '\"",
                 "➢" | "➤" | "►" | "▸" | "→" => " style=\"list-style-type:'➢ '\"",
                 _ => "",
             }
@@ -908,9 +909,9 @@ mod pruebas {
         let mut p = parrafo(vec![vec![tramo("Una pala", false), tramo("bra", true)], vec![tramo("parti-", false)], vec![tramo("da y *más*.", false)]]);
         p.alineacion = Alineacion::Justificada;
         let mut l1 = parrafo(vec![vec![tramo("• Uno", false)]]);
-        l1.lista = Some(Lista { numerada: false, nivel: 0, rotulo: "•".into() });
+        l1.lista = Some(Lista { numerada: false, nivel: 0, rotulo: "•".into(), color: None, tam: None, sube: 0.0 });
         let mut l2 = parrafo(vec![vec![tramo("1. Dos", false)]]);
-        l2.lista = Some(Lista { numerada: true, nivel: 1, rotulo: "1.".into() });
+        l2.lista = Some(Lista { numerada: true, nivel: 1, rotulo: "1.".into(), color: None, tam: None, sube: 0.0 });
         let celda = |f, c, s: &str, cols| Celda {
             fila: f,
             col: c,

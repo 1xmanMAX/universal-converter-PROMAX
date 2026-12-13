@@ -12,8 +12,10 @@
 //!   tabla flotante en su sitio. Se ve igual que el PDF y sigue siendo texto editable.
 //!
 //! Las imágenes van en línea si están en el flujo y ancladas a la hoja si pisan texto o son
-//! fondo. Lo vectorial que Word no tiene (diagramas, logotipos) va como imagen anclada en su
-//! sitio, pintada a 200 ppp con transparencia.
+//! fondo. Lo vectorial sencillo (bandas, cajas, rectángulos redondeados, círculos, rayas, flechas)
+//! va como formas de Word (`wps:wsp`) ancladas en su sitio detrás del texto, con una imagen de
+//! reserva para los lectores antiguos; lo complejo (gráficas, logotipos, lo que lleva imágenes,
+//! degradados o recortes) va como una imagen anclada, pintada a 200 ppp con transparencia.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use ucx_fuentes::Libreria;
 use ucx_modelo::{Alineacion, Bloque, Celda, Documento, Ecuacion, HojaFlujo, ImagenBloque, Parrafo, Rect, Renglon, Tabla, Tramo, hex};
 
+use crate::formas::{Forma, formas_sencillas, holgura_forma, juntar_puntas, sppr_forma, vertical_girada};
 use crate::paquete::{Paquete, R_DOC, R_ENLACE, R_ESTILOS, R_IMAGEN, Relaciones, ext_imagen, propiedades};
 use crate::{emu, esc, tw};
 
@@ -31,7 +34,7 @@ pub struct OpcionesDocx {
     pub exacto: bool,
 }
 
-const NS: &str = r#"xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" mc:Ignorable="w14""#;
+const NS: &str = r#"xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" mc:Ignorable="w14 wp14""#;
 
 /// Una sección de Word: hoja, márgenes y columnas.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +87,11 @@ impl Seccion {
 struct FormatoLista {
     formato: &'static str,
     texto: String,
+    /// El color del rótulo (`RRGGBB`), si no es el negro de siempre.
+    color: Option<String>,
+    /// Tamaño (medios puntos) y desplazamiento vertical (medios puntos) del rótulo, si los lleva.
+    tam: Option<i64>,
+    posicion: i64,
 }
 
 struct Escritor<'a> {
@@ -377,6 +385,9 @@ impl Escritor<'_> {
 
     /// Las imágenes y dibujos flotantes de una hoja, como anclas para su primer párrafo.
     fn anclas_de_hoja(&mut self, h: &HojaFlujo) {
+        // Las formas sencillas de todos los dibujos de la hoja, juntas: la punta de una flecha
+        // puede haber quedado en otro dibujo que su línea.
+        let mut formas: Vec<Forma> = Vec::new();
         for b in &h.flotantes {
             match b {
                 Bloque::Imagen(im) => {
@@ -388,6 +399,12 @@ impl Escritor<'_> {
                 }
                 Bloque::Dibujo(d) => {
                     if d.caja.ancho < 0.1 && d.caja.alto < 0.1 {
+                        continue;
+                    }
+                    // Lo sencillo (rectángulos, elipses, líneas, flechas, trayectos sueltos) va
+                    // como formas de Word, editables; lo complejo, como una imagen.
+                    if let Some(fs) = formas_sencillas(&d.elementos) {
+                        formas.extend(fs);
                         continue;
                     }
                     let caja = Rect::nuevo(d.caja.x - 2.0, d.caja.y - 2.0, d.caja.ancho + 4.0, d.caja.alto + 4.0);
@@ -403,6 +420,14 @@ impl Escritor<'_> {
                 }
                 _ => {}
             }
+        }
+        juntar_puntas(&mut formas);
+        for f in &formas {
+            if std::env::var_os("UCX_DEPURAR").is_some() {
+                eprintln!("forma {:?} {:?}", f.caja, f.geo);
+            }
+            let a = self.ancla_forma(f);
+            self.anclas.push_str(&a);
         }
     }
 
@@ -578,16 +603,53 @@ impl Escritor<'_> {
     }
 
     fn ancla(&mut self, rid: &str, caja: Rect, detras: bool) -> String {
+        format!("<w:r><w:drawing>{}</w:drawing></w:r>", self.ancla_imagen(rid, caja, detras))
+    }
+
+    /// El `wp:anchor` de una imagen colocada en la hoja.
+    fn ancla_imagen(&mut self, rid: &str, caja: Rect, detras: bool) -> String {
         self.n_imagen += 1;
         let n = self.n_imagen + 1000;
         let (w, h) = (emu(caja.ancho), emu(caja.alto));
         format!(
-            r#"<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{n}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{w}" cy="{h}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Imagen {n}"/><wp:cNvGraphicFramePr/>{}</wp:anchor></w:drawing></w:r>"#,
+            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{n}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{w}" cy="{h}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Imagen {n}"/><wp:cNvGraphicFramePr/>{}</wp:anchor>"#,
             detras as u8,
             emu(caja.x),
             emu(caja.y),
             self.grafico(rid, w, h, n)
         )
+    }
+
+    /// Una forma de Word (`wps:wsp`) colocada en la hoja, detrás del texto, con su imagen de
+    /// reserva (`mc:Fallback`) para los lectores que no saben de formas.
+    fn ancla_forma(&mut self, f: &Forma) -> String {
+        // La reserva, con la caja original; la forma, con las verticales giradas.
+        let original = f;
+        let girada = vertical_girada(f);
+        let f = &girada;
+        self.n_imagen += 1;
+        let n = self.n_imagen + 1000;
+        let (sppr, _) = sppr_forma(f);
+        let forma = format!(
+            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{n}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="{}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Forma {n}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr>{sppr}</wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#,
+            emu(f.caja.x),
+            emu(f.caja.y),
+            emu(f.caja.ancho).max(0),
+            emu(f.caja.alto).max(0),
+        );
+        let f = original;
+        let h = holgura_forma(f);
+        let caja = Rect::nuevo(f.caja.x - h, f.caja.y - h, f.caja.ancho + 2.0 * h, f.caja.alto + 2.0 * h);
+        let mut reserva = String::new();
+        if let Some(png) = ucx_pdf::elementos_a_png(&f.elementos, caja, &self.doc.recursos, self.lib, 150.0) {
+            self.n_dibujo += 1;
+            let id: Arc<str> = Arc::from(format!("dibujo{}", self.n_dibujo));
+            self.doc.recursos.poner(id.clone(), Arc::from(png));
+            if let Some(rid) = self.imagen(&id) {
+                reserva = format!("<mc:Fallback><w:drawing>{}</w:drawing></mc:Fallback>", self.ancla_imagen(&rid, caja, true));
+            }
+        }
+        format!(r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>{forma}</w:drawing></mc:Choice>{reserva}</mc:AlternateContent></w:r>"#)
     }
 
     fn imagen_en_linea(&mut self, im: &ImagenBloque, c: (f32, f32), antes: f32, s: &mut String) {
@@ -644,8 +706,11 @@ impl Escritor<'_> {
         if let Some(l) = &p.lista
             && marco.is_none()
             && p.titulo.is_none()
-            && let Some((fmt, inicio)) = formato_de(&l.rotulo, l.numerada)
+            && let Some((mut fmt, inicio)) = formato_de(&l.rotulo, l.numerada)
         {
+            fmt.color = l.color.filter(|c| (c.r, c.g, c.b) != (0, 0, 0)).map(hex);
+            fmt.tam = l.tam.map(|t| (t * 2.0).round() as i64);
+            fmt.posicion = (l.sube * 2.0).round() as i64;
             let x_rotulo = renglones[0].caja.x;
             let x_texto = if renglones.len() > 1 {
                 renglones[1].caja.x
@@ -1349,7 +1414,22 @@ impl Escritor<'_> {
         if !self.numeros.is_empty() {
             let mut num = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#);
             for (i, f) in self.formatos.iter().enumerate() {
-                let fuente = if f.formato == "bullet" { r#"<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr>"# } else { "" };
+                let mut fuente = String::new();
+                if f.formato == "bullet" {
+                    fuente.push_str(r#"<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>"#);
+                }
+                if let Some(c) = &f.color {
+                    let _ = write!(fuente, r#"<w:color w:val="{c}"/>"#);
+                }
+                if f.posicion != 0 {
+                    let _ = write!(fuente, r#"<w:position w:val="{}"/>"#, f.posicion);
+                }
+                if let Some(t) = f.tam {
+                    let _ = write!(fuente, r#"<w:sz w:val="{t}"/><w:szCs w:val="{t}"/>"#);
+                }
+                if !fuente.is_empty() {
+                    fuente = format!("<w:rPr>{fuente}</w:rPr>");
+                }
                 let _ = write!(
                     num,
                     r#"<w:abstractNum w:abstractNumId="{i}"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{}"/><w:lvlText w:val="{}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>{fuente}</w:lvl></w:abstractNum>"#,
@@ -1564,7 +1644,7 @@ fn pagina_de_formulario(h: &HojaFlujo) -> bool {
 /// El formato de numeración de Word para un rótulo, y su valor inicial.
 fn formato_de(rotulo: &str, numerada: bool) -> Option<(FormatoLista, u32)> {
     if !numerada {
-        return Some((FormatoLista { formato: "bullet", texto: rotulo.to_string() }, 1));
+        return Some((FormatoLista { formato: "bullet", texto: rotulo.to_string(), color: None, tam: None, posicion: 0 }, 1));
     }
     let abre = rotulo.starts_with('(');
     let cierre = if rotulo.ends_with(')') { ")" } else { "." };
@@ -1574,13 +1654,13 @@ fn formato_de(rotulo: &str, numerada: bool) -> Option<(FormatoLista, u32)> {
     }
     let texto = format!("{}%1{cierre}", if abre { "(" } else { "" });
     if let Ok(n) = cuerpo.parse::<u32>() {
-        return Some((FormatoLista { formato: "decimal", texto }, n));
+        return Some((FormatoLista { formato: "decimal", texto, color: None, tam: None, posicion: 0 }, n));
     }
     let c = cuerpo.chars().next()?;
     if cuerpo.chars().count() == 1 && c.is_ascii_alphabetic() && !"ivxIVX".contains(c) {
         let n = (c.to_ascii_lowercase() as u32) - ('a' as u32) + 1;
         let f = if c.is_ascii_lowercase() { "lowerLetter" } else { "upperLetter" };
-        return Some((FormatoLista { formato: f, texto }, n));
+        return Some((FormatoLista { formato: f, texto, color: None, tam: None, posicion: 0 }, n));
     }
     let romano = |s: &str| -> Option<u32> {
         let v = |c: char| match c.to_ascii_lowercase() {
@@ -1605,7 +1685,7 @@ fn formato_de(rotulo: &str, numerada: bool) -> Option<(FormatoLista, u32)> {
     };
     let n = romano(cuerpo)?;
     let f = if c.is_ascii_lowercase() { "lowerRoman" } else { "upperRoman" };
-    Some((FormatoLista { formato: f, texto }, n))
+    Some((FormatoLista { formato: f, texto, color: None, tam: None, posicion: 0 }, n))
 }
 
 /// Quita el rótulo de lista del primer renglón (`x_texto`: donde empieza el texto tras él).

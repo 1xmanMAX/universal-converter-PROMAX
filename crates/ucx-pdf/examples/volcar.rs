@@ -16,7 +16,7 @@ fn main() {
             Elemento::Rect { rect, relleno, borde } => println!("R  {rect:?} {:?} {:?}", relleno.as_ref().map(|r| r.color_medio()), borde),
             Elemento::Linea { desde, hasta, trazo } => println!("L  {desde:?}→{hasta:?} {trazo:?}"),
             Elemento::Imagen { id, rect, .. } => println!("I  {id} {rect:?}"),
-            Elemento::Trayecto { figuras, .. } => println!("P  {} figuras", figuras.len()),
+            Elemento::Trayecto { figuras, relleno, borde } => println!("P  {} figuras {:?} {:?} {:?}", figuras.len(), relleno.as_ref().map(|r| r.color_medio()), borde, if std::env::var_os("UCX_FIGURAS").is_some() { format!("{figuras:?}") } else { String::new() }),
             Elemento::Grupo { transformada, elementos, .. } => println!("G  {transformada:?} con {} elementos", elementos.len()),
             otro => println!("·  {:?}", std::mem::discriminant(otro)),
         }

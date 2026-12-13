@@ -125,6 +125,12 @@ pub struct Lista {
     pub nivel: u8,
     /// El rótulo tal como se ve («•», «1.», «a)»).
     pub rotulo: String,
+    /// El color del rótulo si se sabe (una viñeta dibujada de color, la de un texto).
+    pub color: Option<Color>,
+    /// El tamaño de letra del rótulo si no es el del texto (una viñeta dibujada: el que hace que
+    /// `●` mida lo que medía la figura) y cuánto sube sobre la línea base (puntos).
+    pub tam: Option<f32>,
+    pub sube: f32,
 }
 
 /// Un párrafo, con las medidas que lo colocan como en el original.
