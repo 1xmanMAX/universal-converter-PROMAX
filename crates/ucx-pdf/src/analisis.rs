@@ -1553,7 +1553,16 @@ fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
         // dos columnas se juntan.)
         let (g0, g1) = (bases[i..j].iter().map(|b| b.1).fold(f32::MAX, f32::min), bases[i..j].iter().map(|b| b.2).fold(f32::MIN, f32::max));
         let ocupado: f32 = bases[i..j].iter().map(|b| b.2 - b.1).sum();
-        let centrado = ((g0 + g1) / 2.0 - ancho / 2.0).abs() < 0.05 * ancho && ocupado > 0.9 * (g1 - g0) && g0 > 0.1 * ancho && g1 < 0.9 * ancho;
+        // (Seguido: sin un hueco que lo parta en dos mitades llenas de texto; dos columnas a la
+        // par no lo son.)
+        let mut xs: Vec<(f32, f32)> = bases[i..j].iter().map(|b| (b.1, b.2)).collect();
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let seguido = (1..xs.len()).all(|k| {
+            let izq: f32 = xs[..k].iter().map(|p| p.1 - p.0).sum();
+            let der: f32 = xs[k..].iter().map(|p| p.1 - p.0).sum();
+            xs[k].0 - xs[k - 1].1 < 6.0 || izq < 0.3 * ancho || der < 0.3 * ancho
+        });
+        let centrado = seguido && ((g0 + g1) / 2.0 - ancho / 2.0).abs() < 0.05 * ancho && ocupado > 0.9 * (g1 - g0) && g0 > 0.1 * ancho && g1 < 0.9 * ancho;
         if centrado {
             i = j;
             continue;
@@ -1593,8 +1602,11 @@ fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
             x += 1;
         }
         let b = x;
-        let izq = cubre[a.saturating_sub(4)..a].iter().copied().max().unwrap_or(0);
-        let der = cubre[b..(b + 4).min(n)].iter().copied().max().unwrap_or(0);
+        // (Lo lleno se busca algo lejos del canal: los renglones de una columna no acaban
+        // todos en el mismo sitio, como el resumen sangrado de la primera hoja de un artículo.)
+        let v = ((ancho * 0.04) as usize).max(4);
+        let izq = cubre[a.saturating_sub(v)..a].iter().copied().max().unwrap_or(0);
+        let der = cubre[b..(b + v).min(n)].iter().copied().max().unwrap_or(0);
         if b - a >= 6 && izq >= lleno && der >= lleno {
             out.push((a as f32, b as f32));
         }
@@ -1711,7 +1723,9 @@ fn renglones_con(mut tramos: Vec<(Tramo, f32)>, canales: &[(f32, f32)]) -> Vec<R
             t.sube = base - b;
             let hueco = t.x - fin;
             let tam = t.letra.tam.max(tam_p);
-            let en_canal = hueco > 0.5 * tam && canales.iter().any(|c| fin <= c.0 + 1.0 && t.x >= c.1 - 1.0);
+            // (Lo de la izquierda puede acabar dentro del canal: en la primera hoja de un artículo el
+            // resumen va sangrado y marca el canal más a la izquierda que el texto de debajo.)
+            let en_canal = hueco > 0.5 * tam && canales.iter().any(|c| t.x >= c.1 - 1.0 && (fin <= c.0 + 1.0 || (fin <= c.1 - 0.4 * tam && t.x <= c.1 + 2.5 * tam)));
             if !pieza.is_empty() && (hueco > 1.6 * tam.max(4.0) || en_canal) {
                 out.push(cerrar_renglon(std::mem::take(&mut pieza), base));
                 tam_p = 0.0;
@@ -2506,15 +2520,6 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     let imagenes: Vec<Rect> = r.imagenes.iter().map(|im| im.caja).collect();
     let mut sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado, &imagenes);
     for tc in crudas.iter_mut().chain(sin_rejilla.iter_mut()) {
-        if std::env::var_os("UCX_DEPURAR_REJILLA").is_some() {
-            let c = tc.caja();
-            eprintln!("cruda xs {:?} ys {:?}", tc.xs, tc.ys);
-            for (t, b) in &r.tramos {
-                if t.x >= c.x - 1.0 && t.x < c.derecha() && *b > c.y && *b < c.abajo() {
-                    eprintln!("   {:.1} {:.1}..{:.1} «{}»", b, t.x, t.x + t.ancho, t.texto);
-                }
-            }
-        }
         afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
     }
     // Los textos de una fila escritos de una vez por encima de varias columnas, partidos.
@@ -2717,6 +2722,16 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
                         continue;
                     }
                     juntos.push(r);
+                }
+                // Un solo renglón (la cabecera de una tabla sin bordes): sus piezas, por x (con
+                // bases que difieren algo, la de la izquierda puede haber venido después).
+                // (Con más, lo dejado tal cual hace que una hoja mal tomada por tabular no
+                // quepa y vaya en modo exacto, que es lo que le va mejor.)
+                if let [u] = juntos.as_mut_slice() {
+                    let x0 = u.tramos.iter().map(|t| t.x).fold(u.caja.x, f32::min);
+                    u.tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    u.caja.ancho += u.caja.x - x0;
+                    u.caja.x = x0;
                 }
                 let bl = BloqueTexto::de(juntos);
                 for pr in parrafos_sueltos(&bl, (izq, der)) {

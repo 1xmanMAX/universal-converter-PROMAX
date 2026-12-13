@@ -851,21 +851,31 @@ impl Escritor<'_> {
         let mut pri = pri;
         if self.en_celda && !rtl && !es_lista {
             let w = c.1 - c.0;
-            let ancho_r = |r: &Renglon| r.tramos.iter().map(|t| self.ancho_word(&t.texto, t, 0.0)).sum::<f32>().max(r.caja.ancho);
-            let resto = renglones.iter().skip(1).map(ancho_r).fold(0.0, f32::max);
-            let uno = renglones.first().map(ancho_r).unwrap_or(0.0);
-            let max_izq = (w - der - resto * 1.05 - 1.0).max(0.0);
-            if renglones.len() > 1 && izq > max_izq {
-                pri += izq - max_izq;
-                izq = max_izq;
-            }
-            let max_ini = (w - der - uno * 1.05 - 1.0).max(0.0);
-            if izq + pri > max_ini {
-                if renglones.len() == 1 {
+            let yo: &Self = self;
+            // La palabra más larga (un renglón de varios puede partirse, pero no una palabra).
+            let palabra = |r: &Renglon| {
+                r.tramos
+                    .iter()
+                    .flat_map(|t| t.texto.split_whitespace().map(move |p| yo.ancho_word(p, t, 0.0)))
+                    .fold(0.0, f32::max)
+            };
+            if renglones.len() > 1 {
+                let larga = renglones.iter().map(palabra).fold(0.0, f32::max);
+                let max_izq = (w - der - larga * 1.05 - 1.0).max(0.0);
+                if izq > max_izq {
+                    pri += izq - max_izq;
+                    izq = max_izq;
+                }
+                let max_ini = (w - der - palabra(&renglones[0]) * 1.05 - 1.0).max(0.0);
+                if izq + pri > max_ini {
+                    pri = max_ini - izq;
+                }
+            } else if let Some(r) = renglones.first() {
+                // (Con lo que medía en el original: si allí cabía, se deja donde estaba.)
+                let max_ini = (w - der - r.caja.ancho - 1.0).max(0.0);
+                if izq + pri > max_ini {
                     izq = max_ini;
                     pri = 0.0;
-                } else {
-                    pri = max_ini - izq;
                 }
             }
         }
@@ -2173,6 +2183,8 @@ mod pruebas {
             fuentes: HashMap::new(),
             proporciones: HashMap::new(),
             k_antes: 1.0,
+            en_celda: false,
+            renglones_hoja: Vec::new(),
             recorte: 0.0,
             antes_total: 0.0,
             riesgo: false,

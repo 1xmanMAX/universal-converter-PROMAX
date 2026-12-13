@@ -349,9 +349,9 @@ impl Recolector {
         let Recolector { glifos, estilos, elementos, orden, .. } = self;
         let mut out: Vec<Elemento> = Vec::with_capacity(elementos.len() + glifos.len() / 4);
         let mut elementos: Vec<Option<Elemento>> = elementos.into_iter().map(Some).collect();
-        let mut actual: Option<(Texto, f32, u32, f32, f32)> = None; // (texto, fin x, estilo, ángulo, fin sin espacios)
-        let cerrar = |a: &mut Option<(Texto, f32, u32, f32, f32)>, out: &mut Vec<Elemento>| {
-            if let Some((mut t, _, _, ang, util)) = a.take() {
+        let mut actual: Option<(Texto, f32, u32, f32, f32, f32)> = None; // (texto, fin x, estilo, ángulo, fin sin espacios, fin a la antigua)
+        let cerrar = |a: &mut Option<(Texto, f32, u32, f32, f32, f32)>, out: &mut Vec<Elemento>| {
+            if let Some((mut t, _, _, ang, util, _)) = a.take() {
                 t.ancho = (util - t.x).max(0.0);
                 let recortado = t.texto.trim_end().len();
                 t.texto.truncate(recortado);
@@ -386,7 +386,7 @@ impl Recolector {
                     // Coordenadas a lo largo de la línea base (para texto girado).
                     let (s, c) = g.angulo.sin_cos();
                     let mut seguir = false;
-                    if let Some((t, fin, est, ang, util)) = &mut actual {
+                    if let Some((t, fin, est, ang, util, viejo)) = &mut actual {
                         let mismo = *est == g.estilo && (g.tam - t.letra.tam).abs() < 0.05 * t.letra.tam.max(1.0) && (g.angulo - *ang).abs() < 0.01;
                         // Distancia del glifo al final del texto, medida sobre la línea base.
                         let (fx, fy) = (t.x + (*fin - t.x) * c, t.y + (*fin - t.x) * s);
@@ -409,13 +409,20 @@ impl Recolector {
                             // y sumando se iría comiendo los espacios entre palabras: «PARASER».
                             // Un acento o una marca estrecha que vuelve sobre su letra no lo
                             // retrasa.)
+                            // (El ancho del texto, en cambio, se sigue midiendo como antes,
+                            // sumando: es con lo que se ajustan los renglones al escribir.)
+                            let avance_viejo = avance - (*viejo - *fin);
+                            *viejo += avance_viejo.max(0.0) + g.ancho;
                             if g.ancho >= 0.25 * g.tam && avance < 0.0 {
                                 *fin += avance + g.ancho;
                             } else {
                                 *fin += avance.max(0.0) + g.ancho;
                             }
+                            // (Sin pasarse: en una capa de texto de OCR, con glifos más anchos
+                            // que su sitio, la suma se dispara y el renglón invade el canal.)
+                            *viejo = viejo.min(*fin + 0.3 * g.tam);
                             if !g.c.trim().is_empty() {
-                                *util = *fin;
+                                *util = *viejo;
                             }
                         }
                     }
@@ -447,7 +454,7 @@ impl Recolector {
                         }
                         // `fin` se mide a lo largo de la línea base, desde `t.x`.
                         let fin = g.x + g.ancho;
-                        actual = Some((t, fin, g.estilo, g.angulo, fin));
+                        actual = Some((t, fin, g.estilo, g.angulo, fin, fin));
                     }
                 }
             }
