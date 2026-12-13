@@ -175,7 +175,13 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
     };
     let mut lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
     drop(actual);
-    lineas.retain(|l| l.confianza >= CONFIANZA_RUIDO);
+    lineas.retain(|l| {
+        let ok = l.confianza >= CONFIANZA_RUIDO;
+        if !ok {
+            depurar(|| format!("ruido ({:.2}) en {:.0},{:.0} {:.0}x{:.0}: «{}»", l.confianza, l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.texto));
+        }
+        ok
+    });
     unir_renglones(&mut lineas);
     partir_renglones(&mut lineas);
     // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
@@ -393,20 +399,22 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
         k.ancho = (kc.right() as f32 + 2.0).min(k.derecha()) - k.x;
         let (base, tinta) = medir_tinta(img, k);
         let mut pal = Vec::new();
-        for wd in linea.words() {
-            let r = wd.bounding_rect();
-            let kw = CajaPx { x: r.left() as f32, y: k.y, ancho: (r.right() - r.left()) as f32, alto: k.alto };
+        for (t, x0, x1) in palabras_del_renglon(linea.chars(), rects, k.alto) {
+            let kw = CajaPx { x: x0, y: k.y, ancho: (x1 - x0).max(1.0), alto: k.alto };
             let prob = probabilidad(palabras, kw);
-            let t = wd.to_string();
             let conf = (prob * verosimilitud(&t)).clamp(0.0, 1.0);
             pal.push(PalabraOcr { texto: t, caja: kw, confianza: conf });
+        }
+        if pal.is_empty() {
+            continue;
         }
         let letras: usize = pal.iter().map(|p| p.texto.chars().count()).sum::<usize>().max(1);
         let confianza = pal.iter().map(|p| p.confianza * p.texto.chars().count() as f32).sum::<f32>() / letras as f32;
         let (dx, dy) = al_original(k);
         let mover = |b: CajaPx| CajaPx { x: b.x + dx, y: b.y + dy, ..b };
+        let texto = pal.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
         out.push(LineaOcr {
-            texto: texto.to_string(),
+            texto,
             caja: mover(k),
             base: base + dy,
             altura_tinta: tinta,
@@ -416,6 +424,76 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
         });
     }
     Ok(out)
+}
+
+/// Las palabras de un renglón reconocido, con su extensión en x: `(texto, x0, x1)`.
+///
+/// `ocrs` da a cada carácter la caja que va desde donde lo emitió el modelo hasta donde emitió el
+/// siguiente, así que la última letra de una palabra seguida de un hueco grande (las celdas de una
+/// fila de tabla) se estira hasta la palabra siguiente; y si el modelo no puso espacio en el hueco,
+/// las dos palabras salen pegadas («20456789123Moneda:»). Con las palabras que vio el detector
+/// (`rects`, separadas por tinta) se arreglan las dos cosas: una palabra cuyos caracteres caen en
+/// dos palabras detectadas separadas por un hueco claro se parte ahí, y cada palabra se recorta a
+/// las palabras detectadas que ocupa.
+fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f32) -> Vec<(String, f32, f32)> {
+    // Las palabras detectadas, de izquierda a derecha (sin los 3 px que se les añadieron por lado).
+    let mut det: Vec<(f32, f32)> = rects
+        .iter()
+        .map(|r| {
+            let b = r.bounding_rect();
+            (b.left() + 2.0, (b.right() - 2.0).max(b.left() + 2.0))
+        })
+        .collect();
+    det.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cual = |x: f32| -> Option<usize> {
+        if det.is_empty() {
+            return None;
+        }
+        det.iter()
+            .enumerate()
+            .map(|(i, d)| (i, if x < d.0 { d.0 - x } else if x > d.1 { x - d.1 } else { 0.0 }))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+    // Hueco mínimo entre dos palabras detectadas para partir lo que el modelo leyó junto.
+    let hueco_min = (alto * 0.35).max(3.0);
+    let mut out: Vec<(String, f32, f32)> = Vec::new();
+    let mut actual: Vec<(char, f32, f32, Option<usize>)> = Vec::new();
+    let cerrar = |actual: &mut Vec<(char, f32, f32, Option<usize>)>, out: &mut Vec<(String, f32, f32)>| {
+        if actual.is_empty() {
+            return;
+        }
+        let t: String = actual.iter().map(|c| c.0).collect();
+        let mut x0 = actual[0].1;
+        let mut x1 = actual.last().map_or(x0, |c| c.2);
+        if let Some(i) = actual[0].3 {
+            x0 = x0.max(det[i].0 - 2.0).min(x1 - 1.0);
+        }
+        if let Some(j) = actual.last().and_then(|c| c.3) {
+            // La caja no pasa del final de la palabra detectada en la que acaba.
+            x1 = x1.min(det[j].1 + 2.0).max(x0 + 1.0);
+        }
+        out.push((t, x0, x1));
+        actual.clear();
+    };
+    for c in chars {
+        let (l, r) = (c.rect.left() as f32, c.rect.right() as f32);
+        if c.char == ' ' {
+            cerrar(&mut actual, &mut out);
+            continue;
+        }
+        // Dónde emitió el modelo el carácter: el principio de su caja.
+        let i = cual(l + 1.0);
+        if let (Some(prev), Some(i)) = (actual.last().and_then(|p| p.3), i)
+            && i > prev
+            && det[i].0 - det[prev].1 >= hueco_min
+        {
+            cerrar(&mut actual, &mut out);
+        }
+        actual.push((c.char, l, r, i));
+    }
+    cerrar(&mut actual, &mut out);
+    out
 }
 
 /// Junta los trozos de un mismo renglón que `ocrs` dio por separado (pasa con ruido o con la
