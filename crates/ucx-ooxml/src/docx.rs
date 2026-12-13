@@ -333,8 +333,12 @@ impl Escritor<'_> {
         // A la derecha, la holgura con que se comprueba el corte de renglones: así el renglón
         // más largo de la columna también cabe con margen (ver `piezas`).
         h_aj.margenes[2] = (h.margenes[2] - holgura(h.ancho - h.margenes[0] - h.margenes[2])).max(0.0);
+        let limite = h_aj.alto - h_aj.margenes[3] - 0.5;
+        // Lo que cabe se decide con ese margen; la sección se escribe con unos puntos menos abajo
+        // (LibreOffice mide los renglones algo más altos que Word: un pie de diapositiva que
+        // acaba a 1 pt del límite saltaba solo a otra hoja).
+        h_aj.margenes[3] = (h_aj.margenes[3] - 6.0).max(0.0);
         let h = &h_aj;
-        let limite = h.alto - h.margenes[3] - 0.5;
         let mut fondo_previo = h.margenes[1];
         if h.franjas.is_empty() {
             let mut s = String::new();
@@ -834,8 +838,10 @@ impl Escritor<'_> {
         };
         let _ = write!(ppr, r#"<w:jc w:val="{jc}"/>"#);
         // El ancho de los renglones en Word (las sangrías en veinteavos, como las redondea Word).
+        // (En un marco, el ancho con que se escribe, holgura incluida: si en él cabe la primera
+        // palabra del renglón siguiente, Word la sube, así que el corte va como salto de línea.)
         let ancho = match marco {
-            Some(m) => tw(m.ancho + 2.0) as f32 / 20.0,
+            Some(m) => tw(m.ancho + 2.0 + (m.ancho * 0.08).max(6.0)) as f32 / 20.0,
             None => c.1 - c.0,
         };
         let (izq_w, der_w, pri_w) = (tw(izq) as f32 / 20.0, tw(der) as f32 / 20.0, tw(pri) as f32 / 20.0);

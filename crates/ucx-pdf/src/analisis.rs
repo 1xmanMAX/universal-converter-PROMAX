@@ -1123,9 +1123,6 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
                 *k += u32::from(*m);
             }
         }
-        if std::env::var_os("UCX_DEPURAR").is_some() {
-            eprintln!("columna {c} {x0:.1}..{x1:.1}: {filas_aqui} filas, huecos {:?}", cubre.iter().map(|k| if *k == 0 { '.' } else { '#' }).collect::<String>());
-        }
         if filas_aqui < 3 {
             continue;
         }
@@ -1133,7 +1130,7 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
         // (Lo que cruza un hueco en pocas filas, un rótulo que abarca dos columnas, queda en
         // una celda combinada.)
         let tolera = filas_aqui / 8;
-        let (Some(primero), Some(ultimo)) = (cubre.iter().position(|k| *k > 0), cubre.iter().rposition(|k| *k > 0)) else { continue };
+        let (Some(primero), Some(ultimo)) = (cubre.iter().position(|k| *k > tolera), cubre.iter().rposition(|k| *k > tolera)) else { continue };
         let mut k = primero;
         let mut cortes: Vec<f32> = Vec::new();
         while k < ultimo {
@@ -2543,9 +2540,6 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
                 && !con_objetos
                 && b.bloques.iter().enumerate().any(|(i, x)| b.bloques.iter().skip(i + 1).any(|y| x.x1() >= y.x0() && y.x1() >= x.x0() && a_la_par(x, y)));
             let de_texto = if a_par { tabla_de_renglones(&b) } else { None };
-            if depurar {
-                eprintln!("a la par {a_par} → tabla {}", de_texto.is_some());
-            }
             if let Some(t) = de_texto.or_else(|| if lado_a_lado || con_objetos { None } else { tabla_sin_lineas(&b) }) {
                 porcol[0].push(Bloque::Tabla(t));
             } else {

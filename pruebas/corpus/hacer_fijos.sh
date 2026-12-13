@@ -27,6 +27,8 @@ for f in rotado_mixto.pdf cifrado_rc4_usuario_qa.pdf cifrado_aes256_usuario_qa.p
 done
 # Formas vectoriales sencillas (cajas, flechas, rayas, viñetas dibujadas): formas de Word nativas.
 python3 pruebas/corpus/hacer_formas.py "$dest/formas_vectoriales.pdf"
+# Una tabla de datos densa (rayas cada 5 filas, columnas sombreadas): tabla de Word en flujo.
+python3 pruebas/corpus/hacer_tabla_densa.py "$dest/tabla_densa.pdf"
 # Sin la contraseña: debe dar Err, no pánico.
 cp "$dest/cifrado_aes256_usuario_qa.pdf" "$dest/cifrado_aes256_sin_contrasena.pdf"
 find "$dest" -size +200k -print -delete
