@@ -1,0 +1,82 @@
+# Banco de fidelidad: manifiesto del corpus. Los PDF NO se versionan: preparar_corpus.py los descarga/genera.
+# origen: url | repo:<ruta en el repo> | pdfs:<archivo en $UCX_PDFS> | sintetico (generar_sinteticos.py) | escaneo:<id de origen>
+# paginas: rango a conservar (1-12) o vacío = todas. escaneo: notas lleva dpi/rot/ruido/jpeg; la verdad es el PDF de origen.
+id	categoria	origen	fuente	paginas	licencia	notas
+irs_fw9	formulario	url	https://www.irs.gov/pub/irs-pdf/fw9.pdf		dominio público (EE. UU.)	formulario con casillas, Designer/Acrobat
+irs_fw4	formulario	url	https://www.irs.gov/pub/irs-pdf/fw4.pdf		dominio público (EE. UU.)	formulario con hojas de cálculo
+irs_f1040sc	formulario	url	https://www.irs.gov/pub/irs-pdf/f1040sc.pdf		dominio público (EE. UU.)	formulario denso con casillas
+irs_f1099msc	formulario	url	https://www.irs.gov/pub/irs-pdf/f1099msc.pdf	1-4	dominio público (EE. UU.)	formulario de varias copias, color
+irs_i1040	formulario	pdfs:i1040.pdf	(copia local IRS)		dominio público (EE. UU.)	formulario 1040
+irs_form	formulario	pdfs:form.pdf	(copia local IRS Designer 6.5)		dominio público (EE. UU.)	formulario
+boe_constitucion	gobierno	url	https://www.boe.es/buscar/pdf/1978/BOE-A-1978-31229-consolidado.pdf	1-10	reutilizable (BOE, aviso legal)	texto legal consolidado ES
+boe_sumario	gobierno	url	https://www.boe.es/boe/dias/2024/01/01/pdfs/BOE-S-2024-1.pdf	1-8	reutilizable (BOE, aviso legal)	sumario del BOE, índice con puntos guía
+sunat_anexo160	gobierno	url	https://www.sunat.gob.pe/legislacion/superin/2017/anexo-160-2017.pdf		uso público (SUNAT, Perú)	anexo normativo con formulario
+sunat_anexo301	gobierno	url	https://www.sunat.gob.pe/legislacion/superin/2024/anexo-000301-2024.pdf	1-12	uso público (SUNAT, Perú)	anexo con tablas
+sunat_prico	formulario	url	https://orientacion.sunat.gob.pe/sites/default/files/inline-files/Guia_pagos_varios_PRICO_5_0.pdf		uso público (SUNAT, Perú)	guía de pagos con formulario
+sunat_modidatos	gobierno	url	https://www.sunat.gob.pe/orientacion/modiDatosRuc/guiaModiDatos.pdf		uso público (SUNAT, Perú)	guía corta
+mef_dji_faq	gobierno	url	https://mef.gob.pe/contenidos/ogiiro/pfrecuentes_dji.pdf		uso público (MEF, Perú)	preguntas frecuentes
+mef_dji	formulario	url	https://mef.gob.pe/contenidos/ogiiro/Declaracion_Jurada_de_Intereses.pdf	1-10	uso público (MEF, Perú)	declaración jurada (formulario)
+census_p60	gobierno	url	https://www.census.gov/content/dam/Census/library/publications/2023/demo/p60-279.pdf	1-14	dominio público (EE. UU.)	informe con gráficos y tablas
+who_sitrep	folleto	url	https://www.who.int/docs/default-source/coronaviruse/situation-reports/20200121-sitrep-1-2019-ncov.pdf		CC BY-NC-SA 3.0 IGO (OMS)	informe con mapa, tablas y logos
+un_udhr	libro	url	https://www.un.org/sites/un2.un.org/files/2021/03/udhr.pdf		uso público (ONU)	declaración universal, texto corrido
+arxiv_resnet	academico	url	https://arxiv.org/pdf/1512.03385	1-9	licencia arXiv (no exclusiva)	dos columnas, figuras, tablas
+arxiv_attention	academico	url	https://arxiv.org/pdf/1706.03762	1-11	licencia arXiv (no exclusiva)	una columna, fórmulas, tablas
+arxiv_vae	academico	url	https://arxiv.org/pdf/1312.6114	1-8	licencia arXiv (no exclusiva)	una columna, muchas fórmulas
+arxiv_bert	academico	pdfs:bert.pdf	(copia local arXiv 1810.04805)	1-10	licencia arXiv (no exclusiva)	dos columnas
+ieee_paper	academico	pdfs:ieee.pdf	(copia local)		licencia arXiv (no exclusiva)	dos columnas IEEE
+arxiv_lora	academico	pdfs:lora.pdf	(copia local arXiv 2106.09685)	1-12	licencia arXiv (no exclusiva)	una columna, tablas
+arxiv_llama	academico	pdfs:llama.pdf	(copia local)	1-12	licencia arXiv (no exclusiva)	dos columnas, tablas grandes
+lshort	libro	url	https://mirrors.ctan.org/info/lshort/english/lshort.pdf	1-16	GPL (CTAN)	libro LaTeX con índice, código
+tcolorbox	libro	url	https://mirrors.ctan.org/macros/latex/contrib/tcolorbox/tcolorbox.pdf	1-10	LPPL (CTAN)	manual con cajas de color
+lo_quijote	libro	sintetico	Gutenberg #2000 (texto) → Word → LibreOffice		dominio público	novela, A5, justificado
+p15t8	gobierno	pdfs:p15t8.pdf	(copia local, Antenna House)	1-14	dominio público (EE. UU.)	publicación IRS con tablas
+beamer_guia	diapositivas	url	https://mirrors.ctan.org/macros/latex/contrib/beamer/doc/beameruserguide.pdf	1-8	GPL/LPPL (CTAN)	manual (portada estilo diapositiva)
+cs231n	diapositivas	url	http://cs231n.stanford.edu/slides/2017/cs231n_2017_lecture1.pdf	1-20	uso educativo (Stanford)	diapositivas con muchas imágenes
+lo_diapos	diapositivas	sintetico	python-pptx → LibreOffice		propio	diapositivas con gráfico, tabla, formas
+lo_avance	diapositivas	sintetico	pruebas/archivos/avance.pptx → LibreOffice		propio	diapositivas del repo
+lo_hoja_ancha	hoja_calculo	sintetico	openpyxl → LibreOffice		propio	hoja ancha apaisada, cabecera repetida
+lo_presupuesto	hoja_calculo	sintetico	pruebas/archivos/presupuesto.xlsx → LibreOffice		propio	hoja del repo
+sint_apaisado	hoja_calculo	sintetico	ReportLab		propio	cuadro estadístico apaisado 14 columnas
+ti_lm358	ficha_tecnica	url	https://www.ti.com/lit/ds/symlink/lm358.pdf	1-12	© Texas Instruments (uso de prueba)	hoja de datos con tablas y gráficas
+ti_ne555	ficha_tecnica	url	https://www.ti.com/lit/ds/symlink/ne555.pdf	1-12	© Texas Instruments (uso de prueba)	hoja de datos
+st_lm317	ficha_tecnica	url	https://www.st.com/resource/en/datasheet/lm317.pdf	1-12	© STMicroelectronics (uso de prueba)	hoja de datos
+pico	ficha_tecnica	url	https://datasheets.raspberrypi.com/pico/pico-datasheet.pdf	1-10	CC BY-ND 4.0 (Raspberry Pi)	hoja de datos con fotos, diagramas
+unicode_arabe	cjk_arabe	url	https://www.unicode.org/charts/PDF/U0600.pdf	1-6	Unicode (términos de uso)	tabla de glifos árabes
+lo_cjk	cjk_arabe	sintetico	python-docx → LibreOffice		propio	chino/japonés con tabla
+lo_arabe	cjk_arabe	sintetico	python-docx → LibreOffice		propio	árabe RTL
+cr_tabla_cjk	cjk_arabe	sintetico	HTML → Chrome		propio	tabla multilingüe, impreso con Chrome
+fijo_cjk	cjk_arabe	repo:pruebas/corpus/fijos/cjk_incrustado.pdf	(repo)		propio	CJK incrustado
+fijo_arabe	cjk_arabe	repo:pruebas/corpus/fijos/arabe_incrustado.pdf	(repo)		propio	árabe incrustado
+nps_unigrid	folleto	url	https://npshistory.com/brochures/unigrid-brief-history.pdf		dominio público (NPS)	folleto con fotos y columnas
+nps_clba_1978	escaneado_real	url	https://npshistory.com/publications/clba/brochures/1978.pdf		dominio público (NPS)	folleto escaneado
+nps_shen_1979	escaneado_real	url	https://npshistory.com/publications/shen/brochures/1979.pdf		dominio público (NPS)	folleto escaneado con mapa
+nps_crla_1916	escaneado_real	url	https://npshistory.com/publications/crla/brochures/1916.pdf	1-8	dominio público (NPS)	folleto de 1916 escaneado
+marad_archbold	escaneado_real	url	https://vesselhistory.marad.dot.gov/documents/JohnDArchbold_8754_008.pdf	1-6	dominio público (EE. UU.)	documentos mecanografiados escaneados
+fijo_escaneado	escaneado_real	repo:pruebas/corpus/fijos/escaneado_torcido_1bit.pdf	(repo)		propio	escaneo 1 bit torcido
+sint_periodico	periodico	sintetico	ReportLab		propio	tres columnas, titulares, fotos
+sint_recibo	recibo	sintetico	ReportLab		propio	ticket 80 mm con código de barras
+sint_factura	oficina	sintetico	ReportLab		propio	factura electrónica con logo y tablas
+sint_cv	oficina	sintetico	ReportLab		propio	CV a dos columnas con barra lateral
+sint_carta	oficina	sintetico	ReportLab		propio	carta formal ES
+sint_contrato	oficina	sintetico	ReportLab		propio	contrato con cláusulas
+lo_word_estilos	oficina	sintetico	python-docx → LibreOffice		propio	informe Word con estilos, tabla, imagen, sección apaisada
+lo_informe	oficina	sintetico	pruebas/archivos/informe.docx → LibreOffice		propio	informe del repo
+cr_articulo	oficina	sintetico	HTML → Chrome		propio	artículo web impreso con Chrome (tabla, figura, aside)
+w3c_dummy	oficina	url	https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf		W3C	PDF mínimo (Word)
+guia_pindesk	oficina	pdfs:guia.pdf	(copia local)		propio	guía ReportLab corta
+sint_formulario	formulario	sintetico	ReportLab		propio	AcroForm: texto, casillas; casillas dibujadas; rejilla
+sint_tablas	estructura	sintetico	ReportLab		propio	6 estilos de tabla (rejilla, booktabs, combinadas, sin bordes, multilínea, larga)
+sint_listas_notas	estructura	sintetico	ReportLab		propio	listas anidadas, notas al pie, cabecera/pie
+sint_imagenes	estructura	sintetico	ReportLab		propio	imágenes con pie, lado a lado, junto a texto
+sint_cajas	estructura	sintetico	ReportLab		propio	cuadros de texto, diagrama vectorial, texto girado
+fijo_dos_columnas	estructura	repo:pruebas/corpus/fijos/dos_columnas.pdf	(repo)		propio	dos columnas
+fijo_tablas	estructura	repo:pruebas/corpus/fijos/tablas.pdf	(repo)		propio	tablas
+sint_rotada	rotado_apaisado	sintetico	ReportLab + pypdf		propio	/Rotate 90 y 270
+fijo_rotado_mixto	rotado_apaisado	repo:pruebas/corpus/fijos/rotado_mixto.pdf	(repo)		propio	rotaciones mezcladas
+esc_carta	escaneado_sintetico	escaneo:sint_carta	(derivado: rasterizado sintético)		propio	dpi=200;rot=0.8;ruido=8;jpeg=55
+esc_tablas	escaneado_sintetico	escaneo:sint_tablas	(derivado: rasterizado sintético)	1-2	propio	dpi=300;rot=-0.4;ruido=5;jpeg=70
+esc_attention	escaneado_sintetico	escaneo:arxiv_attention	(derivado: rasterizado sintético)	1-3	licencia arXiv	dpi=150;rot=0.5;ruido=6;jpeg=50
+esc_fw9	escaneado_sintetico	escaneo:irs_fw9	(derivado: rasterizado sintético)	1	dominio público	dpi=200;rot=-1.0;ruido=10;jpeg=45
+esc_quijote	escaneado_sintetico	escaneo:lo_quijote	(derivado: rasterizado sintético)	1-3	dominio público	dpi=200;rot=1.2;ruido=12;jpeg=50
+esc_boe	escaneado_sintetico	escaneo:boe_sumario	(derivado: rasterizado sintético)	1-2	reutilizable (BOE)	dpi=300;rot=0.3;ruido=4;jpeg=40
+esc_factura	escaneado_sintetico	escaneo:sint_factura	(derivado: rasterizado sintético)		propio	dpi=150;rot=-0.6;ruido=8;jpeg=60
