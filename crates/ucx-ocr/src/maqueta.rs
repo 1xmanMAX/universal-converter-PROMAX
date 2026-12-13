@@ -143,7 +143,7 @@ pub fn analizar(img: &GrayImage, lineas: &[LineaOcr]) -> Maqueta {
     rayas.retain(|r| {
         !(r.horizontal
             && figuras.iter().any(|f| {
-                ((r.pos - f.caja.y).abs() <= 4.0 || (r.pos - f.caja.abajo()).abs() <= 4.0)
+                ((r.pos - f.caja.y).abs() <= 6.0 || (r.pos - f.caja.abajo()).abs() <= 6.0)
                     && r.desde >= f.caja.x - 4.0
                     && r.hasta <= f.caja.derecha() + 4.0
                     && r.hasta - r.desde < f.caja.ancho * 0.9

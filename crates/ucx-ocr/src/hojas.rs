@@ -416,7 +416,14 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
     }
     // Un renglón que cruza una raya vertical son dos celdas: se parte por la raya.
     let antes = pag.lineas.len();
-    let verticales: Vec<maqueta::Raya> = maq.rayas.iter().filter(|r| !r.horizontal).copied().collect();
+    let mut verticales: Vec<maqueta::Raya> = maq.rayas.iter().filter(|r| !r.horizontal).copied().collect();
+    // Los lados de los recuadros también separan (el texto de fuera no sigue dentro).
+    for q in &maq.recuadros {
+        for x in [q.caja.x, q.caja.derecha()] {
+            verticales.push(maqueta::Raya { horizontal: false, pos: x, desde: q.caja.y, hasta: q.caja.abajo(), grosor: q.grosor, gris: q.gris });
+        }
+    }
+    partir_palabras_en_rayas(&gris, &mut pag.lineas, &verticales);
     crate::reconocer::partir_renglones_por(&mut pag.lineas, |l, k| {
         let (a, b) = (l.palabras[k - 1].caja.derecha(), l.palabras[k].caja.x);
         verticales.iter().any(|r| r.pos > a - 2.0 && r.pos < b + 2.0 && r.desde < l.base && r.hasta > l.base - l.altura_tinta)
@@ -428,6 +435,72 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
     quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
     pag.enderezada = Some(gris);
     Ok((pag, maq))
+}
+
+/// Una «palabra» que cruza una raya vertical son dos palabras que el reconocimiento juntó (el
+/// texto de dentro de un recuadro y el de fuera, sin espacio). Se parte por el hueco de tinta en
+/// el que cae la raya; los caracteres se reparten según el ancho de tinta de cada lado, ajustando
+/// el corte a un cambio de clase cercano (minúscula → mayúscula, letra ↔ cifra, tras un punto).
+fn partir_palabras_en_rayas(img: &GrayImage, lineas: &mut [LineaOcr], verticales: &[maqueta::Raya]) {
+    let (w, h) = img.dimensions();
+    for l in lineas.iter_mut() {
+        let mut k = 0;
+        let mut cambiado = false;
+        while k < l.palabras.len() {
+            let p = &l.palabras[k];
+            let n = p.texto.chars().count();
+            let margen = l.altura_tinta.max(4.0);
+            let raya = verticales.iter().find(|r| {
+                r.pos > p.caja.x + margen && r.pos < p.caja.derecha() - margen && r.desde < l.base && r.hasta > l.base - l.altura_tinta
+            });
+            let Some(r) = raya.filter(|_| n >= 4) else {
+                k += 1;
+                continue;
+            };
+            // Perfil de tinta por columnas en la banda de las letras (sin la raya).
+            let (x0, x1) = (p.caja.x.max(0.0) as u32, (p.caja.derecha() as u32).min(w));
+            let (y0, y1) = ((l.base - l.altura_tinta).max(0.0) as u32, (l.base as u32).min(h));
+            let umbral = 140u8;
+            let tinta: Vec<bool> = (x0..x1)
+                .map(|x| (x as f32 - r.pos).abs() > r.grosor / 2.0 + 2.0 && (y0..y1).filter(|&y| img.get_pixel(x, y).0[0] < umbral).count() >= 2)
+                .collect();
+            let i_raya = (r.pos as u32).saturating_sub(x0) as usize;
+            let (mut a, mut b) = (i_raya.min(tinta.len().saturating_sub(1)), i_raya);
+            while a > 0 && !tinta[a] {
+                a -= 1;
+            }
+            while b < tinta.len() && !tinta[b] {
+                b += 1;
+            }
+            let izq = tinta[..=a].iter().filter(|&&t| t).count() as f32;
+            let der = tinta[b.min(tinta.len())..].iter().filter(|&&t| t).count() as f32;
+            if izq < 2.0 || der < 2.0 {
+                k += 1;
+                continue;
+            }
+            let cs: Vec<char> = p.texto.chars().collect();
+            let ideal = ((n as f32 * izq / (izq + der)).round() as usize).clamp(1, n - 1);
+            let fuerte = |i: usize| {
+                let (x, y) = (cs[i - 1], cs[i]);
+                (x.is_lowercase() && y.is_uppercase()) || (x.is_alphabetic() && y.is_ascii_digit()) || (x.is_ascii_digit() && y.is_alphabetic())
+            };
+            let debil = |i: usize| matches!(cs[i - 1], '.' | ':' | ';' | ',');
+            let cerca = |f: &dyn Fn(usize) -> bool| (0..=5usize).flat_map(|d| [ideal.checked_sub(d), Some(ideal + d)]).flatten().find(|&i| i >= 1 && i < n && f(i));
+            let corte = cerca(&fuerte).or_else(|| cerca(&debil)).unwrap_or(ideal);
+            let (t1, t2): (String, String) = (cs[..corte].iter().collect(), cs[corte..].iter().collect());
+            let caja1 = crate::CajaPx { x: p.caja.x, ancho: (x0 as usize + a + 1) as f32 - p.caja.x, ..p.caja };
+            let x2 = (x0 as usize + b) as f32;
+            let caja2 = crate::CajaPx { x: x2, ancho: p.caja.derecha() - x2, ..p.caja };
+            let conf = p.confianza;
+            l.palabras[k] = crate::reconocer::PalabraOcr { texto: t1, caja: caja1, confianza: conf };
+            l.palabras.insert(k + 1, crate::reconocer::PalabraOcr { texto: t2, caja: caja2, confianza: conf });
+            cambiado = true;
+            k += 2;
+        }
+        if cambiado {
+            l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+        }
+    }
 }
 
 /// Segunda pasada sobre las figuras: las oscuras (fondo más oscuro que el papel) se leen en
