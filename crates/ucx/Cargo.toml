@@ -19,3 +19,7 @@ ucx-html.workspace = true
 ucx-cad.workspace = true
 ucx-legado.workspace = true
 ucx-ocr.workspace = true
+# ECW (ortofotos): el lector propio de PinDesk; image para sacar la vista a PNG/TIFF y base64 para el visor HTML.
+lector-ecw.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+base64.workspace = true

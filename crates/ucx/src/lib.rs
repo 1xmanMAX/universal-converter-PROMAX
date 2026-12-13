@@ -12,6 +12,7 @@
 //! ```
 
 pub mod convertir;
+pub mod ecw;
 pub mod formato;
 pub mod hojas_calculo;
 pub mod office;

@@ -84,25 +84,69 @@ const ALTURA_IDEAL: f32 = 18.0;
 /// Los renglones con menos confianza que esto son ruido (motas, bordes del escaneo).
 const CONFIANZA_RUIDO: f32 = 0.35;
 
+/// Una página reconocida en su marco **enderezado**: si estaba torcida, `enderezada` es la imagen
+/// girada (mismo tamaño que la original) y las cajas de `lineas` son las de esa imagen.
+pub struct PaginaOcr {
+    pub lineas: Vec<LineaOcr>,
+    /// Giro medido de la página, en grados (positivo = los renglones bajaban hacia la derecha).
+    pub angulo: f32,
+    /// La imagen enderezada (`None` si no hizo falta girarla: vale la original).
+    pub enderezada: Option<GrayImage>,
+}
+
+impl PaginaOcr {
+    /// Lleva las cajas del marco enderezado al de la imagen original (solo se mueven los centros
+    /// de las cajas: el texto de cada renglón sigue horizontal).
+    pub fn al_marco_original(mut self, ancho: u32, alto: u32) -> Vec<LineaOcr> {
+        if self.angulo == 0.0 || self.enderezada.is_none() {
+            return self.lineas;
+        }
+        let (s, c) = self.angulo.to_radians().sin_cos();
+        let (cx, cy) = (ancho as f32 / 2.0, alto as f32 / 2.0);
+        for l in &mut self.lineas {
+            let (mx, my) = (l.caja.x + l.caja.ancho / 2.0 - cx, l.caja.y + l.caja.alto / 2.0 - cy);
+            let dx = c * mx - s * my + cx - (l.caja.x + l.caja.ancho / 2.0);
+            let dy = s * mx + c * my + cy - (l.caja.y + l.caja.alto / 2.0);
+            l.caja.x += dx;
+            l.caja.y += dy;
+            l.base += dy;
+            for p in &mut l.palabras {
+                p.caja.x += dx;
+                p.caja.y += dy;
+            }
+        }
+        self.lineas
+    }
+}
+
 /// Como [`reconocer_gris`]; `idioma` = `false` deja el texto tal cual sale del modelo (con «?»
-/// donde había una letra que el modelo no conoce).
+/// donde había una letra que el modelo no conoce). Las cajas van en el marco de la imagen dada.
 pub fn reconocer_gris_con(img: &GrayImage, idioma: bool) -> Result<Vec<LineaOcr>, String> {
+    let (w, h) = img.dimensions();
+    Ok(reconocer_pagina(img, idioma)?.al_marco_original(w, h))
+}
+
+/// Por debajo de este giro (grados) la página no se endereza: los renglones de una tabla de 18 cm
+/// se desplazan menos de 0,6 mm de un lado a otro.
+const GIRO_MINIMO: f32 = 0.2;
+
+/// Reconoce una página y la devuelve en su marco enderezado (ver [`PaginaOcr`]).
+pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, String> {
     let m = motor()?;
     let (w, h) = img.dimensions();
     if w < 8 || h < 8 {
-        return Ok(Vec::new());
+        return Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None });
     }
-    // 1. La escala: se lleva la altura mediana de las palabras a la ideal. Una imagen grande se
-    //    mide ya reducida a la mitad (detectar cuesta en proporción a los píxeles) y, si esa
-    //    escala vale, se sigue con ella.
-    let redimensionar = |f: f32| {
+    let redimensionar = |src: &GrayImage, f: f32| {
         let (nw, nh) = (((w as f32 * f).round() as u32).max(8), ((h as f32 * f).round() as u32).max(8));
         let filtro = if f < 1.0 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::CatmullRom };
-        image::imageops::resize(img, nw, nh, filtro)
+        image::imageops::resize(src, nw, nh, filtro)
     };
+    // 1. Sonda: una imagen grande se mide ya reducida a la mitad (detectar cuesta en proporción a
+    //    los píxeles). De ella salen la altura de las palabras (la escala) y el giro.
     let f_sonda = if w.max(h) > 2000 { 0.5 } else { 1.0 };
-    let mut actual: std::borrow::Cow<GrayImage> = if f_sonda < 1.0 { std::borrow::Cow::Owned(redimensionar(f_sonda)) } else { std::borrow::Cow::Borrowed(img) };
-    let (mut palabras, mut renglones) = detectar(m, &actual)?;
+    let sonda: std::borrow::Cow<GrayImage> = if f_sonda < 1.0 { std::borrow::Cow::Owned(redimensionar(img, f_sonda)) } else { std::borrow::Cow::Borrowed(img) };
+    let (palabras, renglones) = detectar(m, &sonda)?;
     let mut alturas: Vec<f32> = palabras.iter().filter(|p| p.prob > 0.4).map(|p| p.rect.width().min(p.rect.height()) / f_sonda).collect();
     alturas.sort_by(f32::total_cmp);
     let mediana = alturas.get(alturas.len() / 2).copied().unwrap_or(ALTURA_IDEAL);
@@ -114,38 +158,45 @@ pub fn reconocer_gris_con(img: &GrayImage, idioma: bool) -> Result<Vec<LineaOcr>
     } else {
         1.0
     };
-    if alturas.len() < 3 {
+    if alturas.len() < 3 || (escala / f_sonda - 1.0).abs() <= 0.2 {
         escala = f_sonda;
     }
-    if (escala / f_sonda - 1.0).abs() <= 0.2 {
-        escala = f_sonda;
-    } else {
-        actual = if escala == 1.0 { std::borrow::Cow::Borrowed(img) } else { std::borrow::Cow::Owned(redimensionar(escala)) };
-        (palabras, renglones) = detectar(m, &actual)?;
-    }
-    let img: &GrayImage = &actual;
-    // 2. El giro.
+    // 2. El giro: la página entera se endereza (a su resolución) y todo sigue en ese marco, así
+    //    las celdas de una fila de tabla y las columnas quedan alineadas de verdad.
     let angulo = inclinacion(&renglones);
-    let mut lineas = if angulo.abs() > 0.5 && angulo.abs() < 15.0 {
-        let derecha = girar(img, angulo);
-        let (p2, r2) = detectar(m, &derecha)?;
-        leer(m, &derecha, &p2, &r2, angulo, (img.width() as f32 / 2.0, img.height() as f32 / 2.0))?
+    let enderezada = (angulo.abs() > GIRO_MINIMO && angulo.abs() < 15.0).then(|| girar(img, angulo));
+    let base: &GrayImage = enderezada.as_ref().unwrap_or(img);
+    let (palabras, renglones, actual) = if enderezada.is_none() && escala == f_sonda {
+        (palabras, renglones, sonda)
     } else {
-        leer(m, img, &palabras, &renglones, 0.0, (0.0, 0.0))?
+        let actual: std::borrow::Cow<GrayImage> = if escala == 1.0 { std::borrow::Cow::Borrowed(base) } else { std::borrow::Cow::Owned(redimensionar(base, escala)) };
+        let (p, r) = detectar(m, &actual)?;
+        (p, r, actual)
     };
+    let mut lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
+    drop(actual);
     lineas.retain(|l| l.confianza >= CONFIANZA_RUIDO);
     unir_renglones(&mut lineas);
-    // 3. De vuelta a los píxeles de la imagen original.
-    if escala != 1.0 {
-        let f = 1.0 / escala;
-        let k = |c: CajaPx| CajaPx { x: c.x * f, y: c.y * f, ancho: c.ancho * f, alto: c.alto * f };
-        for l in &mut lineas {
+    // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
+    let f = 1.0 / escala;
+    for l in &mut lineas {
+        l.angulo = if enderezada.is_some() { angulo } else { 0.0 };
+        if escala != 1.0 {
+            let k = |c: CajaPx| CajaPx { x: c.x * f, y: c.y * f, ancho: c.ancho * f, alto: c.alto * f };
             l.caja = k(l.caja);
             l.base *= f;
             l.altura_tinta *= f;
             for p in &mut l.palabras {
                 p.caja = k(p.caja);
             }
+        }
+    }
+    // La tinta se vuelve a medir a resolución completa (a escala reducida se pierde precisión).
+    for l in &mut lineas {
+        let (b, t) = medir_tinta(base, l.caja);
+        if t >= 3.0 {
+            l.base = b;
+            l.altura_tinta = t;
         }
     }
     // 4. Las letras que el modelo no tiene (tildes, eñes, ¿¡, apóstrofos), con toda la página.
@@ -165,7 +216,7 @@ pub fn reconocer_gris_con(img: &GrayImage, idioma: bool) -> Result<Vec<LineaOcr>
             }
         }
     }
-    Ok(lineas)
+    Ok(PaginaOcr { lineas, angulo: if enderezada.is_some() { angulo } else { 0.0 }, enderezada })
 }
 
 /// Con `UCX_OCR_DEPURAR` puesta, escribe por stderr los pasos y sus tiempos.

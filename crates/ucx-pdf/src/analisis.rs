@@ -938,6 +938,219 @@ fn rejilla_de_texto(tramos: &[(Tramo, f32)], caja: Rect, cortes_y: &[f32], corte
     Some(TablaCruda { xs, ys, celdas, color, grosor: grosor.clamp(0.25, 3.0) })
 }
 
+/// Afina la rejilla de una tabla con líneas cuyas rayas no separan todas las filas ni todas las
+/// columnas (las tablas de datos densas, como las de retenciones de Hacienda: una raya cada
+/// cinco filas y una vertical por cada grupo de dos columnas, con las columnas sombreadas). Sin
+/// esto cada celda de la rejilla lleva cinco filas y dos columnas de números apilados, y en Word
+/// esas celdas crecen hasta desbordar la hoja.
+///
+/// Una franja entre dos rayas se parte en filas si su texto forma filas completas (renglones
+/// cortos con texto en casi todas las columnas, a intervalos regulares); y dentro de cada columna
+/// se buscan los huecos verticales que ninguna fila de esas franjas cruza. Las líneas nuevas
+/// prefieren el borde de un sombreado o de una raya parcial (la cabecera) que caiga en el hueco.
+/// Lo que cruza una línea nueva (los rótulos de la cabecera) queda en una celda combinada.
+fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fondos: &[(Rect, Color)]) {
+    let caja = tc.caja();
+    let centro_y = |t: &Tramo, b: f32| b - t.letra.tam * 0.3;
+    let sel: Vec<&(Tramo, f32)> = tramos
+        .iter()
+        .filter(|(t, b)| {
+            let cx = t.x + t.ancho.min(t.letra.tam * 2.0) / 2.0;
+            let cy = centro_y(t, *b);
+            cx > caja.x && cx < caja.derecha() && cy > caja.y && cy < caja.abajo()
+        })
+        .collect();
+    if sel.len() < 8 {
+        return;
+    }
+    let ncol0 = tc.xs.len() - 1;
+    let col_de = |x: f32, xs: &[f32]| xs.windows(2).position(|w| x >= w[0] && x < w[1]).unwrap_or(xs.len() - 2);
+    let cx_de = |t: &Tramo| t.x + t.ancho.min(t.letra.tam * 2.0) / 2.0;
+    // Los bordes de sombreado y las rayas que caen en un hueco: ahí va la línea nueva.
+    let preferida = |a: f32, b: f32, h: bool| -> Option<f32> {
+        let medio = (a + b) / 2.0;
+        let mut cand: Vec<f32> = Vec::new();
+        for (r, _) in fondos {
+            let (p, q) = if h { (r.y, r.abajo()) } else { (r.x, r.derecha()) };
+            cand.extend([p, q]);
+        }
+        cand.extend(segs.iter().filter(|s| s.h == h).map(|s| s.pos));
+        cand.into_iter().filter(|v| *v > a + 0.2 && *v < b - 0.2).min_by(|u, v| (u - medio).abs().total_cmp(&(v - medio).abs()))
+    };
+
+    // 1. Filas: las franjas entre rayas con varias filas de datos.
+    let mut nuevas_y: Vec<f32> = Vec::new();
+    let mut cuerpo: Vec<Vec<&(Tramo, f32)>> = Vec::new();
+    for w in tc.ys.windows(2) {
+        let (y0, y1) = (w[0], w[1]);
+        let mut en: Vec<&(Tramo, f32)> = sel.iter().copied().filter(|(t, b)| centro_y(t, *b) > y0 && centro_y(t, *b) < y1).collect();
+        if en.len() < 4 {
+            continue;
+        }
+        en.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let tam = {
+            let mut v: Vec<f32> = en.iter().map(|x| x.0.letra.tam).collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2].max(1.0)
+        };
+        let mut filas: Vec<Vec<&(Tramo, f32)>> = Vec::new();
+        for x in en {
+            match filas.last_mut() {
+                Some(f) if x.1 - f.iter().map(|y| y.1).fold(f32::MIN, f32::max) <= 0.45 * tam => f.push(x),
+                _ => filas.push(vec![x]),
+            }
+        }
+        if filas.len() < 2 {
+            continue;
+        }
+        // Renglones cortos (números, códigos), no prosa partida en renglones.
+        let n_tramos: usize = filas.iter().map(|f| f.len()).sum();
+        let cortos = filas.iter().flatten().filter(|(t, _)| t.texto.chars().count() <= 14).count();
+        if cortos * 10 < n_tramos * 8 {
+            continue;
+        }
+        // Cada fila con texto en casi todas las columnas de la rejilla que tienen texto aquí.
+        let cols_fila = |f: &Vec<&(Tramo, f32)>| {
+            let mut c: Vec<usize> = f.iter().map(|(t, _)| col_de(cx_de(t), &tc.xs)).collect();
+            c.sort();
+            c.dedup();
+            c
+        };
+        let mut todas: Vec<usize> = filas.iter().flat_map(&cols_fila).collect();
+        todas.sort();
+        todas.dedup();
+        if todas.len() < 2 && ncol0 >= 2 {
+            continue;
+        }
+        if !filas.iter().all(|f| cols_fila(f).len() * 4 >= todas.len() * 3) {
+            continue;
+        }
+        // A intervalos regulares.
+        let bases: Vec<f32> = filas.iter().map(|f| f.iter().map(|x| x.1).sum::<f32>() / f.len() as f32).collect();
+        let pasos: Vec<f32> = bases.windows(2).map(|w| w[1] - w[0]).collect();
+        let (pmin, pmax) = (pasos.iter().copied().fold(f32::MAX, f32::min), pasos.iter().copied().fold(f32::MIN, f32::max));
+        if pmax > 1.6 * pmin || pmin < 0.8 * tam {
+            continue;
+        }
+        let arriba = |f: &[&(Tramo, f32)]| f.iter().map(|(t, b)| b - t.letra.tam * 0.8).fold(f32::MAX, f32::min);
+        let abajo = |f: &[&(Tramo, f32)]| f.iter().map(|(t, b)| b + t.letra.tam * 0.2).fold(f32::MIN, f32::max);
+        for p in filas.windows(2) {
+            let (a, b) = (abajo(&p[0]), arriba(&p[1]));
+            let (a, b) = if b > a { (a, b) } else { ((a + b) / 2.0 - 0.01, (a + b) / 2.0 + 0.01) };
+            let y = preferida(a - 1.0, b + 1.0, true).unwrap_or((a + b) / 2.0);
+            if y > y0 + 0.5 && y < y1 - 0.5 {
+                nuevas_y.push(y);
+            }
+        }
+        cuerpo.extend(filas);
+    }
+    if cuerpo.len() < 3 {
+        return;
+    }
+
+    // 2. Columnas: en cada columna de la rejilla, los huecos que ninguna fila del cuerpo cruza.
+    let mut nuevas_x: Vec<f32> = Vec::new();
+    let paso = 0.5f32;
+    for c in 0..ncol0 {
+        let (x0, x1) = (tc.xs[c], tc.xs[c + 1]);
+        let n = (((x1 - x0) / paso).ceil() as usize).clamp(1, 20_000);
+        let mut cubre = vec![0u32; n];
+        let mut filas_aqui = 0u32;
+        let mut tam = 0.0f32;
+        for f in &cuerpo {
+            let en: Vec<&&(Tramo, f32)> = f.iter().filter(|(t, _)| col_de(cx_de(t), &tc.xs) == c).collect();
+            if en.is_empty() {
+                continue;
+            }
+            filas_aqui += 1;
+            let mut marca = vec![false; n];
+            for (t, _) in en {
+                tam = tam.max(t.letra.tam);
+                let a = (((t.x - x0) / paso).floor().max(0.0) as usize).min(n - 1);
+                let b = (((t.x + t.ancho - x0) / paso).ceil().max(0.0) as usize).min(n - 1);
+                for m in marca.iter_mut().take(b + 1).skip(a) {
+                    *m = true;
+                }
+            }
+            for (k, m) in cubre.iter_mut().zip(&marca) {
+                *k += u32::from(*m);
+            }
+        }
+        if filas_aqui < 3 {
+            continue;
+        }
+        let minimo = (0.6 * tam).max(4.0) / paso;
+        let (Some(primero), Some(ultimo)) = (cubre.iter().position(|k| *k > 0), cubre.iter().rposition(|k| *k > 0)) else { continue };
+        let mut k = primero;
+        let mut cortes: Vec<f32> = Vec::new();
+        while k < ultimo {
+            if cubre[k] > 0 {
+                k += 1;
+                continue;
+            }
+            let a = k;
+            while k < ultimo && cubre[k] == 0 {
+                k += 1;
+            }
+            if (k - a) as f32 >= minimo {
+                let (ga, gb) = (x0 + a as f32 * paso, x0 + k as f32 * paso);
+                cortes.push(preferida(ga, gb, false).unwrap_or((ga + gb) / 2.0));
+            }
+        }
+        // Cada columna nueva con texto en al menos un cuarto de las filas del cuerpo (si no,
+        // era un hueco de casualidad).
+        let mut lim = vec![x0];
+        lim.extend(cortes.iter().copied());
+        lim.push(x1);
+        let llenas = |a: f32, b: f32| cuerpo.iter().filter(|f| f.iter().any(|(t, _)| cx_de(t) >= a && cx_de(t) < b)).count() as u32;
+        if lim.windows(2).all(|w| llenas(w[0], w[1]) * 4 >= filas_aqui) {
+            nuevas_x.extend(cortes);
+        }
+    }
+    if nuevas_x.is_empty() && nuevas_y.is_empty() {
+        return;
+    }
+
+    // 3. La rejilla nueva y las celdas: cada celda vieja se parte por las líneas nuevas que su
+    //    texto no cruza.
+    let mut xs = tc.xs.clone();
+    xs.extend(nuevas_x.iter().copied().filter(|x| tc.xs.iter().all(|v| (v - x).abs() > 1.0)));
+    xs.sort_by(f32::total_cmp);
+    let mut ys = tc.ys.clone();
+    ys.extend(nuevas_y.iter().copied().filter(|y| tc.ys.iter().all(|v| (v - y).abs() > 1.0)));
+    ys.sort_by(f32::total_cmp);
+    let indice = |v: f32, en: &[f32]| en.iter().position(|w| (w - v).abs() < 0.01).unwrap_or(0);
+    let mut celdas = Vec::new();
+    for &(f, c, nf, nc) in &tc.celdas {
+        let (r0, r1) = (indice(tc.ys[f], &ys), indice(tc.ys[f + nf], &ys));
+        let (c0, c1) = (indice(tc.xs[c], &xs), indice(tc.xs[c + nc], &xs));
+        let dentro: Vec<&&(Tramo, f32)> = sel
+            .iter()
+            .filter(|(t, b)| {
+                let (cx, cy) = (cx_de(t), centro_y(t, *b));
+                cx >= xs[c0] && cx <= xs[c1] && cy >= ys[r0] && cy <= ys[r1]
+            })
+            .collect();
+        let mut cortes_c = vec![c0];
+        cortes_c.extend((c0 + 1..c1).filter(|&k| !dentro.iter().any(|(t, _)| t.x < xs[k] - 0.5 && t.x + t.ancho > xs[k] + 0.5)));
+        cortes_c.push(c1);
+        let mut cortes_f = vec![r0];
+        cortes_f.extend((r0 + 1..r1).filter(|&k| !dentro.iter().any(|(t, b)| b - t.letra.tam * 0.8 < ys[k] - 0.3 && b + t.letra.tam * 0.2 > ys[k] + 0.3)));
+        cortes_f.push(r1);
+        for wf in cortes_f.windows(2) {
+            for wc in cortes_c.windows(2) {
+                celdas.push((wf[0], wc[0], wf[1] - wf[0], wc[1] - wc[0]));
+            }
+        }
+    }
+    if std::env::var_os("UCX_DEPURAR").is_some() {
+        eprintln!("tabla afinada: {}×{} → {}×{}", tc.ys.len() - 1, tc.xs.len() - 1, ys.len() - 1, xs.len() - 1);
+    }
+    tc.xs = xs;
+    tc.ys = ys;
+    tc.celdas = celdas;
+}
+
 // ───────────────────────────── figuras ─────────────────────────────
 
 /// De dónde sale una pieza gráfica de la hoja.
@@ -2073,6 +2286,9 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         quitar(&mut r.tramos, &fuera.4);
         quitar(&mut r.textos, &fuera.4);
         quitar(&mut crudas, &fuera.5);
+    }
+    for tc in &mut crudas {
+        afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
     }
     let ocupado: Vec<Rect> = crudas.iter().map(|t| t.caja()).chain(dibujos_figura.iter().map(|d| d.caja)).collect();
     let sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado);

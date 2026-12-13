@@ -7,6 +7,7 @@ members = [
     "vendor/lector-project",
     "vendor/lector-cad",
     "vendor/lector-pdf",
+    "vendor/lector-ecw",
     "crates/ucx-fuentes",
     "crates/ucx-modelo",
     "crates/ucx-pdf",
@@ -39,6 +40,8 @@ lector-project = { path = "vendor/lector-project" }
 lector-cad = { path = "vendor/lector-cad" }
 # El lector de PDF propio de PinDesk (lib `pixpinpdf`): segunda opinión al leer PDF (ver ucx-pdf/src/consenso.rs).
 lector-pdf = { path = "vendor/lector-pdf", default-features = false }
+# El lector propio de ECW de PinDesk (ortofotos ráster, sin dependencias).
+lector-ecw = { path = "vendor/lector-ecw" }
 ucx-fuentes = { path = "crates/ucx-fuentes" }
 ucx-modelo = { path = "crates/ucx-modelo" }
 ucx-pdf = { path = "crates/ucx-pdf" }

@@ -1,0 +1,5 @@
+3918ecc523f88e93c7023c378779ab9a7554643f
+Copiado de PinDesk (pixpin_pro_android/librerias/lector-ecw), del mismo autor y con su permiso (código propio, ver
+PROCEDENCIA.md; el original no trae archivo LICENSE: «Propietaria, todos los derechos reservados»). Cambios al traerlo:
+sin `[workspace]` ni `[profile]` propios (es miembro del espacio de trabajo), sin `Cargo.lock` y sin el puente JNI de la
+app (src/jni.rs y la opción `jni`). El resto (src, tests, examples) es igual.

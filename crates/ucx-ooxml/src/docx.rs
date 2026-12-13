@@ -1314,6 +1314,25 @@ impl Escritor<'_> {
                 let mut previo = y0;
                 let mut total_antes = 0.0f32;
                 for p in &cel.parrafos {
+                    // Una celda de un solo párrafo en una fila más baja que su interlineado (las
+                    // tablas densas: letra de 8 pt a 8,5 pt entre filas): el interlineado se
+                    // ajusta a la fila, sin bajar del tamaño de la letra, para que la fila sea
+                    // exacta y no crezca.
+                    let ajustado;
+                    let p = if cel.parrafos.len() == 1 && linea_de(p) * p.renglones.len() as f32 > disponible + 0.05 {
+                        let t = p.renglones.iter().map(tam).fold(0.0, f32::max);
+                        let l = disponible / p.renglones.len() as f32;
+                        if l >= t && l < p.interlineado {
+                            let mut q = p.clone();
+                            q.interlineado = (l * 20.0).floor() / 20.0;
+                            ajustado = q;
+                            &ajustado
+                        } else {
+                            p
+                        }
+                    } else {
+                        p
+                    };
                     let linea = linea_de(p);
                     let tope = p.renglones[0].base - linea * 0.8;
                     let antes = (tope - previo).max(0.0);
@@ -1623,6 +1642,14 @@ fn pagina_de_formulario(h: &HojaFlujo) -> bool {
                 }
             }
             Bloque::Tabla(t) => {
+                // Una tabla de datos (muchas filas, casi todas las celdas llenas, como las de
+                // retenciones) no es la rejilla de un formulario (cuyas celdas son casillas
+                // vacías por rellenar): su texto cuenta como texto corriente.
+                let llenas = t.celdas.iter().filter(|c| !c.parrafos.is_empty()).count();
+                if t.filas() >= 8 && llenas * 10 >= t.celdas.len() * 7 {
+                    letras += t.celdas.iter().flat_map(|c| &c.parrafos).map(|p| p.texto().chars().count()).sum::<usize>();
+                    continue;
+                }
                 for c in &t.celdas {
                     celdas += 1;
                     for p in &c.parrafos {

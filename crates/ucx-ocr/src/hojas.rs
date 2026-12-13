@@ -21,11 +21,12 @@
 
 use std::sync::Arc;
 
-use image::GrayImage;
+use image::{GrayImage, RgbImage};
 use rayon::prelude::*;
-use ucx_modelo::{Color, Elemento, Hojas, Letra, Meta, Origen, Pagina, Rect, Recursos, Texto};
+use ucx_modelo::{Color, Elemento, Figura as FiguraTrayecto, Hojas, Letra, Meta, Origen, Pagina, Rect, Recursos, Relleno, Texto, TramoTrayecto, Trazo};
 
-use crate::reconocer::{LineaOcr, reconocer_gris_con};
+use crate::maqueta::{self, Maqueta, Tinta};
+use crate::reconocer::{LineaOcr, reconocer_pagina};
 
 /// Cómo se añade el texto reconocido. Ver el módulo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,11 +113,11 @@ fn cobertura_imagenes(els: &[Elemento], m: [f32; 6], p: &Pagina) -> f32 {
     mejor
 }
 
-/// La imagen de una hoja en grises y cómo pasar de sus píxeles a puntos: `(img, escala_x,
-/// escala_y, origen_x, origen_y)`, con `pt = origen + px · escala`.
-type Lienzo = (GrayImage, f32, f32, f32, f32);
+/// La imagen de una hoja en grises (y en color si se pide) y cómo pasar de sus píxeles a puntos:
+/// `(img, color, escala_x, escala_y, origen_x, origen_y)`, con `pt = origen + px · escala`.
+type Lienzo = (GrayImage, Option<RgbImage>, f32, f32, f32, f32);
 
-fn lienzo(p: &Arc<Pagina>, recursos: &Arc<Recursos>, ppp: f32) -> Result<Lienzo, String> {
+fn lienzo(p: &Arc<Pagina>, recursos: &Arc<Recursos>, ppp: f32, con_color: bool) -> Result<Lienzo, String> {
     // ¿La hoja es solo una imagen sin girar ni recortar? Entonces se lee la imagen tal cual.
     let solo: Vec<&Elemento> = p.elementos.iter().filter(|e| !matches!(e, Elemento::Texto(t) if t.texto.trim().is_empty())).collect();
     if let [Elemento::Imagen { id, rect, recorte, opacidad }] = solo.as_slice()
@@ -125,20 +126,24 @@ fn lienzo(p: &Arc<Pagina>, recursos: &Arc<Recursos>, ppp: f32) -> Result<Lienzo,
         && let Some(b) = recursos.bytes(id)
         && let Ok(img) = image::load_from_memory(&b)
     {
+        let mut c = con_color.then(|| img.to_rgb8());
         let mut g = img.into_luma8();
         let ppp_img = g.width() as f32 / (rect.ancho / 72.0).max(1e-3);
         if ppp_img > ppp * 1.3 {
             let f = ppp / ppp_img;
-            g = image::imageops::resize(&g, ((g.width() as f32 * f) as u32).max(1), ((g.height() as f32 * f) as u32).max(1), image::imageops::FilterType::Triangle);
+            let (nw, nh) = (((g.width() as f32 * f) as u32).max(1), ((g.height() as f32 * f) as u32).max(1));
+            g = image::imageops::resize(&g, nw, nh, image::imageops::FilterType::Triangle);
+            c = c.map(|c| image::imageops::resize(&c, nw, nh, image::imageops::FilterType::Triangle));
         }
         let (w, h) = g.dimensions();
-        return Ok((g, rect.ancho / w as f32, rect.alto / h as f32, rect.x, rect.y));
+        return Ok((g, c, rect.ancho / w as f32, rect.alto / h as f32, rect.x, rect.y));
     }
     let hoja = Hojas { paginas: vec![p.clone()], recursos: recursos.clone(), meta: Meta::default(), origen: Origen::Otro };
     let pdf = ucx_pdf::hojas_a_pdf(&hoja, ucx_fuentes::Libreria::global())?;
     let png = ucx_pdf::pdf_a_png(&pdf, &[0], ppp, false)?.into_iter().next().ok_or("La hoja no se pudo rasterizar")?;
-    let g = image::load_from_memory(&png).map_err(|e| e.to_string())?.into_luma8();
-    Ok((g, 72.0 / ppp, 72.0 / ppp, 0.0, 0.0))
+    let d = image::load_from_memory(&png).map_err(|e| e.to_string())?;
+    let c = con_color.then(|| d.to_rgb8());
+    Ok((d.into_luma8(), c, 72.0 / ppp, 72.0 / ppp, 0.0, 0.0))
 }
 
 /// La altura de la tinta (de la línea base a lo alto de mayúsculas, astas y tildes) respecto al
@@ -147,6 +152,12 @@ const TINTA_POR_CUERPO: f32 = 0.71;
 
 /// Los renglones reconocidos como textos de la hoja.
 pub fn lineas_a_textos(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32, f32), capa: Capa) -> Vec<Elemento> {
+    lineas_a_textos_con(lineas, escala, origen, capa, &[])
+}
+
+/// Como [`lineas_a_textos`], con la tinta medida de cada renglón (negrita y color; ver
+/// [`maqueta`]). `tintas` puede estar vacío.
+pub fn lineas_a_textos_con(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32, f32), capa: Capa, tintas: &[Tinta]) -> Vec<Elemento> {
     let tam = |l: &LineaOcr| l.altura_tinta * escala.1 / TINTA_POR_CUERPO;
     // El cuerpo del texto con un solo tamaño: los renglones a menos de un 12 % de la mediana la
     // toman (si no, cada renglón saldría con un tamaño distinto en Word).
@@ -160,14 +171,28 @@ pub fn lineas_a_textos(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32, f3
         ((t * 2.0).round() / 2.0).max(1.0)
     };
     let mut out = Vec::new();
-    for l in lineas {
+    for (k, l) in lineas.iter().enumerate() {
         let t = tam_final(l);
-        let familia = familia_por_ancho(l, escala.0, t);
+        let tinta = tintas.get(k);
+        let negrita = tinta.is_some_and(|t| t.negrita);
+        let familia = familia_por_ancho(l, escala.0, t, negrita);
+        let color = match tinta {
+            // Texto claro sobre un fondo oscuro: su gris (o blanco); el oscuro, negro salvo que
+            // sea un gris claramente más claro (texto gris).
+            Some(ti) if capa != Capa::Invisible && ti.claro_sobre_oscuro => {
+                let g = if ti.gris > 200 { 255 } else { ti.gris };
+                Color { r: g, g, b: g, a: 255 }
+            }
+            Some(ti) if capa != Capa::Invisible && ti.gris > 120 => Color { r: ti.gris, g: ti.gris, b: ti.gris, a: 255 },
+            _ => color,
+        };
+        let mut letra = Letra::nueva(familia, t);
+        letra.negrita = negrita;
         let texto = |x: f32, ancho: f32, texto: String| {
             Elemento::Texto(Texto {
                 x: origen.0 + x * escala.0,
                 y: origen.1 + l.base * escala.1,
-                letra: Letra::nueva(familia, t),
+                letra: letra.clone(),
                 color,
                 texto,
                 subrayado: None,
@@ -198,14 +223,18 @@ pub fn lineas_a_textos(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32, f3
 /// «Arial» o «Times New Roman»: la que, al tamaño medido, ocupa lo más parecido al ancho que
 /// ocupa el renglón en el escaneo (una letra de palo seco donde había una con remates sale un 15 %
 /// más ancha, y comprimirla tanto descoloca los glifos y el texto sale partido al copiarlo).
-fn familia_por_ancho(l: &LineaOcr, escala_x: f32, tam: f32) -> &'static str {
+fn familia_por_ancho(l: &LineaOcr, escala_x: f32, tam: f32, negrita: bool) -> &'static str {
     use ucx_fuentes::Medidor;
     let lib = ucx_fuentes::Libreria::global();
     let medido = l.caja.ancho * escala_x;
     if medido <= 0.0 {
         return "Arial";
     }
-    let error = |f: &str| (lib.ancho(&l.texto, &Letra::nueva(f, tam)) / medido).ln().abs();
+    let error = |f: &str| {
+        let mut letra = Letra::nueva(f, tam);
+        letra.negrita = negrita;
+        (lib.ancho(&l.texto, &letra) / medido).ln().abs()
+    };
     if error("Times New Roman") < error("Arial") { "Times New Roman" } else { "Arial" }
 }
 
@@ -223,11 +252,24 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
         let resultados: Vec<(usize, Result<Vec<Elemento>, String>)> = tanda
             .par_iter()
             .map(|&i| {
-                let r = lienzo(&h.paginas[i], &h.recursos, op.ppp).and_then(|(img, sx, sy, ox, oy)| {
-                    let mut lineas = reconocer_gris_con(&img, op.acentos)?;
-                    drop(img);
-                    lineas.retain(|l| l.confianza >= op.confianza_minima);
-                    Ok(lineas_a_textos(&lineas, (sx, sy), (ox, oy), op.capa))
+                let editable = op.capa == Capa::Visible;
+                let r = lienzo(&h.paginas[i], &h.recursos, op.ppp, editable).and_then(|(img, color, sx, sy, ox, oy)| {
+                    let (w, alto) = img.dimensions();
+                    let mut pag = reconocer_pagina(&img, op.acentos)?;
+                    pag.lineas.retain(|l| l.confianza >= op.confianza_minima);
+                    if !editable {
+                        drop(img);
+                        return Ok(lineas_a_textos(&pag.al_marco_original(w, alto), (sx, sy), (ox, oy), op.capa));
+                    }
+                    // Para lo editable todo va en el marco enderezado (la imagen se quita).
+                    let gris = pag.enderezada.take().unwrap_or(img);
+                    let color = color.map(|c| if pag.angulo != 0.0 { maqueta::girar_rgb(&c, pag.angulo) } else { c });
+                    let mut maq = maqueta::analizar(&gris, &pag.lineas);
+                    quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
+                    let color = color.unwrap_or_else(|| image::DynamicImage::ImageLuma8(gris).into_rgb8());
+                    let mut els = no_texto(&maq, &pag.lineas, &color, (sx, sy), (ox, oy), &h.recursos, i);
+                    els.extend(lineas_a_textos_con(&pag.lineas, (sx, sy), (ox, oy), op.capa, &maq.tintas));
+                    Ok(els)
                 });
                 (i, r)
             })
@@ -244,6 +286,86 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
         }
     }
     Ok(hechas)
+}
+
+/// Si el modelo leyó la viñeta como una letra suelta («e», «o», «.») al principio del renglón,
+/// esa palabra se quita (la viñeta va como figura).
+fn quitar_vinetas_leidas(lineas: &mut [LineaOcr], maq: &mut Maqueta) {
+    for v in &maq.vinetas {
+        let Some(l) = lineas.get_mut(v.linea) else { continue };
+        let Some(p) = l.palabras.first() else { continue };
+        let solapa = p.caja.x < v.caja.derecha() + 1.0 && p.caja.ancho < l.altura_tinta * 1.2;
+        if solapa && p.texto.chars().count() <= 2 && l.palabras.len() > 1 {
+            l.palabras.remove(0);
+            let x = l.palabras[0].caja.x;
+            l.caja.ancho -= x - l.caja.x;
+            l.caja.x = x;
+            l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+        }
+    }
+}
+
+/// Lo que no es texto (ver [`maqueta`]) como elementos de la hoja: figuras recortadas (o
+/// rectángulos de color si son lisas), rayas y viñetas.
+fn no_texto(maq: &Maqueta, lineas: &[LineaOcr], color: &RgbImage, escala: (f32, f32), origen: (f32, f32), recursos: &Arc<Recursos>, hoja: usize) -> Vec<Elemento> {
+    let pt = |x: f32, y: f32| (origen.0 + x * escala.0, origen.1 + y * escala.1);
+    let gris = |g: u8| Color { r: g, g, b: g, a: 255 };
+    let mut out = Vec::new();
+    for (k, f) in maq.figuras.iter().enumerate() {
+        let (recorte, liso) = maqueta::recortar(color, f.caja, lineas, &maq.vinetas);
+        let (x, y) = pt(f.caja.x, f.caja.y);
+        let rect = Rect::nuevo(x, y, recorte.width() as f32 * escala.0, recorte.height() as f32 * escala.1);
+        if let Some([r, g, b]) = liso {
+            out.push(Elemento::Rect { rect, relleno: Some(Relleno::Solido(Color { r, g, b, a: 255 })), borde: None });
+            continue;
+        }
+        let mut bytes = Vec::new();
+        // Las grandes en JPEG (fotos), las pequeñas en PNG (logotipos, firmas: bordes nítidos).
+        let grande = recorte.width() * recorte.height() > 250_000;
+        let fmt = if grande { image::ImageFormat::Jpeg } else { image::ImageFormat::Png };
+        if image::DynamicImage::ImageRgb8(recorte).write_to(&mut std::io::Cursor::new(&mut bytes), fmt).is_err() {
+            continue;
+        }
+        let id: Arc<str> = Arc::from(format!("ocr-h{}-f{}", hoja + 1, k + 1));
+        recursos.poner(id.clone(), Arc::from(bytes));
+        out.push(Elemento::Imagen { id, rect, recorte: None, opacidad: 1.0 });
+    }
+    for r in &maq.rayas {
+        let (desde, hasta) = if r.horizontal { (pt(r.desde, r.pos), pt(r.hasta, r.pos)) } else { (pt(r.pos, r.desde), pt(r.pos, r.hasta)) };
+        let grosor = r.grosor * if r.horizontal { escala.1 } else { escala.0 };
+        let g = if r.gris < 90 { 0 } else { r.gris };
+        out.push(Elemento::Linea { desde, hasta, trazo: Trazo::solido(gris(g), grosor.max(0.25)) });
+    }
+    for v in &maq.vinetas {
+        let (x0, y0) = pt(v.caja.x, v.caja.y);
+        let (x1, y1) = pt(v.caja.derecha(), v.caja.abajo());
+        let c = gris(if v.gris < 90 { 0 } else { v.gris });
+        if v.cuadrada {
+            out.push(Elemento::Rect { rect: Rect::nuevo(x0, y0, x1 - x0, y1 - y0), relleno: Some(Relleno::Solido(c)), borde: None });
+        } else {
+            out.push(Elemento::Trayecto { figuras: vec![elipse(x0, y0, x1, y1)], relleno: Some(Relleno::Solido(c)), borde: None });
+        }
+    }
+    out
+}
+
+/// Una elipse inscrita en la caja, con cuatro Bézier.
+fn elipse(x0: f32, y0: f32, x1: f32, y1: f32) -> FiguraTrayecto {
+    let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+    let k = 0.552_284_8;
+    FiguraTrayecto {
+        inicio: (cx + rx, cy),
+        tramos: vec![
+            TramoTrayecto::Bezier((cx + rx, cy + k * ry), (cx + k * rx, cy + ry), (cx, cy + ry)),
+            TramoTrayecto::Bezier((cx - k * rx, cy + ry), (cx - rx, cy + k * ry), (cx - rx, cy)),
+            TramoTrayecto::Bezier((cx - rx, cy - k * ry), (cx - k * rx, cy - ry), (cx, cy - ry)),
+            TramoTrayecto::Bezier((cx + k * rx, cy - ry), (cx + rx, cy - k * ry), (cx + rx, cy)),
+        ],
+        cerrada: true,
+        rellenar: true,
+        trazar: false,
+        ..Default::default()
+    }
 }
 
 /// Una imagen (PNG, JPEG, TIFF, BMP, GIF, WebP) como una hoja del tamaño de la imagen a su

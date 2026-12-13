@@ -58,6 +58,7 @@ pub fn destinos_de(f: Formato) -> Vec<Formato> {
         Dxf => vec![Pdf, Html, Svg, Png],
         Mpp | Mpx | Mspdi | Xer => vec![Pdf, Html, Xlsx, Csv, Png, Mspdi],
         Bc3 => vec![Pdf, Html, Xlsx, Csv, Png],
+        Ecw => vec![Png, Pdf, Html, Tiff],
         _ => vec![],
     }
 }
@@ -75,6 +76,7 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
         Formato::Mpp | Formato::Mpx | Formato::Mspdi | Formato::Xer => ucx_proyecto::a_hojas(&leer_cronograma(bytes, None)?),
         Formato::Png | Formato::Jpeg | Formato::Tiff | Formato::Bmp | Formato::Gif | Formato::Webp => ucx_ocr::imagen_a_hojas(bytes).map_err(Error::Lectura)?,
         Formato::Dwg | Formato::Dxf => ucx_cad::a_hojas(&ucx_cad::leer(bytes, None).map_err(Error::Lectura)?, &ucx_cad::OpcionesPlano::default()),
+        Formato::Ecw => crate::ecw::a_hojas(bytes, None)?,
         Formato::Bc3 => ucx_proyecto::bc3::obra_a_hojas(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?),
         Formato::Pdf => {
             let lo = ucx_pdf::OpcionesLectura {
@@ -262,6 +264,11 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         }
         (Dwg | Dxf, Html) => Ok(ucx_cad::a_html(&ucx_cad::leer(bytes, nombre).map_err(Error::Lectura)?).into_bytes()),
         (Dwg, Dxf) => ucx_cad::a_dxf(&ucx_cad::leer(bytes, nombre).map_err(Error::Lectura)?).map(String::into_bytes).map_err(Error::Escritura),
+        // ECW: la vista reducida de su pirámide (ver ecw.rs).
+        (Ecw, Png) => crate::ecw::a_imagen(bytes, image::ImageFormat::Png),
+        (Ecw, Tiff) => crate::ecw::a_imagen(bytes, image::ImageFormat::Tiff),
+        (Ecw, Html) => crate::ecw::a_html(bytes, &titulo(nombre, None)).map(String::into_bytes),
+        (Ecw, Pdf) => ucx_pdf::hojas_a_pdf(&crate::ecw::a_hojas(bytes, nombre)?, lib).map_err(Error::Escritura),
         (o, d) if o == d && o != Pdf => Ok(bytes.to_vec()),
         (_, Pdf) => {
             let h = hojas_ocr(bytes, origen, Pdf, op, lib)?;

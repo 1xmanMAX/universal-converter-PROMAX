@@ -18,10 +18,11 @@
 
 pub mod espanol;
 pub mod hojas;
+pub mod maqueta;
 pub mod medida;
 pub mod modelos;
 pub mod reconocer;
 
-pub use hojas::{Capa, OpcionesOcr, es_escaneo, hojas_escaneadas, imagen_a_hojas, lineas_a_textos, ocr_hojas, ocr_hojas_con, ppp_declarados};
+pub use hojas::{Capa, OpcionesOcr, es_escaneo, hojas_escaneadas, imagen_a_hojas, lineas_a_textos, lineas_a_textos_con, ocr_hojas, ocr_hojas_con, ppp_declarados};
 pub use modelos::{buscar_modelos, hay_modelos};
-pub use reconocer::{CajaPx, LineaOcr, PalabraOcr, reconocer_gris, reconocer_gris_con, reconocer_imagen};
+pub use reconocer::{CajaPx, LineaOcr, PaginaOcr, PalabraOcr, reconocer_gris, reconocer_gris_con, reconocer_imagen, reconocer_pagina};

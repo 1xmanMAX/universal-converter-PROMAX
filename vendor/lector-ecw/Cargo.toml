@@ -1,0 +1,14 @@
+[package]
+name = "lector-ecw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "LicenseRef-PinDesk-Propietaria"
+authors = ["Max Anthony Mamani Maquera"]
+publish = false
+description = "Lector propio del formato raster ECW (version 2): cabecera, piramide y ventanas a RGBA leyendo solo los bloques necesarios"
+
+# Sin dependencias: el núcleo de PinDesk tal cual, sin el puente JNI de la app (en universal-converter-PROMAX solo
+# como biblioteca de Rust).
+[dependencies]
+

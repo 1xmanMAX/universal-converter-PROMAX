@@ -51,6 +51,8 @@ pub enum Formato {
     Dwg,
     /// Intercambio de AutoCAD (texto o binario).
     Dxf,
+    /// Ráster ECW (ortofotos de ER Mapper / Hexagon).
+    Ecw,
 }
 
 impl Formato {
@@ -90,6 +92,7 @@ impl Formato {
             Rtf => "rtf",
             Dwg => "dwg",
             Dxf => "dxf",
+            Ecw => "ecw",
         }
     }
 
@@ -116,6 +119,7 @@ impl Formato {
             Webp => "image/webp",
             Bmp => "image/bmp",
             Tiff => "image/tiff",
+            Ecw => "image/x-ecw",
             Epub => "application/epub+zip",
             _ => "application/octet-stream",
         }
@@ -158,6 +162,7 @@ impl Formato {
             "rtf" => Rtf,
             "dwg" => Dwg,
             "dxf" => Dxf,
+            "ecw" => Ecw,
             _ => return None,
         })
     }
@@ -180,6 +185,9 @@ impl Formato {
         }
         if bytes.starts_with(b"AutoCAD Binary DXF") {
             return Some(Formato::Dxf);
+        }
+        if crate::ecw::es_ecw(bytes) {
+            return Some(Formato::Ecw);
         }
         let img = ucx_pdf::escribir::tipo_imagen(bytes);
         match img {
