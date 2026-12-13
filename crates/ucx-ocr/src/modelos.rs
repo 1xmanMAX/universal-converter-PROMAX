@@ -9,6 +9,9 @@
 //!    en un paquete de macOS).
 //!
 //! En cada carpeta valen `text-detection.onnx` + `text-recognition.onnx` (o `.rten`).
+//!
+//! Con la función `modelos-incrustados` los modelos van además dentro del binario y se usan cuando
+//! no se encuentra ninguna carpeta (la app de Android y el paquete de Windows).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -60,9 +63,15 @@ pub fn buscar_modelos() -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
-/// `true` si los modelos están disponibles (sin cargarlos).
+#[cfg(feature = "modelos-incrustados")]
+static INCRUSTADOS: Option<(&[u8], &[u8])> =
+    Some((include_bytes!(env!("UCX_OCR_DET_INCRUSTADO")), include_bytes!(env!("UCX_OCR_REC_INCRUSTADO"))));
+#[cfg(not(feature = "modelos-incrustados"))]
+static INCRUSTADOS: Option<(&[u8], &[u8])> = None;
+
+/// `true` si los modelos están disponibles (sin cargarlos): en una carpeta o dentro del binario.
 pub fn hay_modelos() -> bool {
-    buscar_modelos().is_ok()
+    INCRUSTADOS.is_some() || buscar_modelos().is_ok()
 }
 
 static MOTOR: OnceLock<Result<OcrEngine, String>> = OnceLock::new();
@@ -71,9 +80,18 @@ static MOTOR: OnceLock<Result<OcrEngine, String>> = OnceLock::new();
 pub fn motor() -> Result<&'static OcrEngine, String> {
     MOTOR
         .get_or_init(|| {
-            let (det, rec) = buscar_modelos()?;
-            let cargar = |p: &Path| rten::Model::load_file(p).map_err(|e| format!("No se pudo cargar el modelo de OCR {}: {e}", p.display()));
-            OcrEngine::new(OcrEngineParams { detection_model: Some(cargar(&det)?), recognition_model: Some(cargar(&rec)?), alphabet: Some(ALFABETO.into()), ..Default::default() })
+            let (det, rec) = match (buscar_modelos(), INCRUSTADOS) {
+                (Ok((det, rec)), _) => {
+                    let cargar = |p: &Path| rten::Model::load_file(p).map_err(|e| format!("No se pudo cargar el modelo de OCR {}: {e}", p.display()));
+                    (cargar(&det)?, cargar(&rec)?)
+                }
+                (Err(_), Some((det, rec))) => {
+                    let cargar = |b: &'static [u8]| rten::Model::load_static_slice(b).map_err(|e| format!("No se pudo cargar el modelo de OCR incrustado: {e}"));
+                    (cargar(det)?, cargar(rec)?)
+                }
+                (Err(e), None) => return Err(e),
+            };
+            OcrEngine::new(OcrEngineParams { detection_model: Some(det), recognition_model: Some(rec), alphabet: Some(ALFABETO.into()), ..Default::default() })
                 .map_err(|e| format!("No se pudo iniciar el motor de OCR: {e}"))
         })
         .as_ref()

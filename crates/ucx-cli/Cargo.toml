@@ -9,6 +9,9 @@ license.workspace = true
 name = "ucx"
 path = "src/main.rs"
 
+[features]
+ocr-incrustado = ["ucx/ocr-incrustado"]
+
 [dependencies]
 ucx.workspace = true
 rayon.workspace = true

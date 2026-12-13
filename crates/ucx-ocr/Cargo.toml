@@ -4,6 +4,12 @@ description = "OCR en Rust puro (ocrs + rten): escaneos e imágenes a texto colo
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[features]
+# Mete los dos modelos (~12 MB) dentro del binario: la app de Android/Windows no necesita archivos
+# aparte. Al compilar, los busca en $UCX_OCR_MODELOS o en tools/ocr/modelos.
+modelos-incrustados = []
 
 [dependencies]
 ucx-modelo.workspace = true
