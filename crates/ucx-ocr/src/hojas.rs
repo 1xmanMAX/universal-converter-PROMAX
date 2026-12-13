@@ -146,6 +146,20 @@ fn lienzo(p: &Arc<Pagina>, recursos: &Arc<Recursos>, ppp: f32, con_color: bool) 
     Ok((d.into_luma8(), c, 72.0 / ppp, 72.0 / ppp, 0.0, 0.0))
 }
 
+/// `true` si la hoja no tiene más que una imagen (y textos vacíos).
+fn solo_una_imagen(p: &Pagina) -> bool {
+    let mut n = 0;
+    for e in &p.elementos {
+        match e {
+            Elemento::Texto(t) if t.texto.trim().is_empty() => {}
+            Elemento::Imagen { .. } => n += 1,
+            Elemento::Grupo { elementos, .. } | Elemento::Efecto { elementos, .. } if elementos.iter().all(|e| matches!(e, Elemento::Imagen { .. })) => n += elementos.len(),
+            _ => return false,
+        }
+    }
+    n == 1
+}
+
 /// La altura de la tinta (de la línea base a lo alto de mayúsculas, astas y tildes) respecto al
 /// cuerpo de la letra: medida en Liberation Serif y Sans (cuerpos 11 y 16 a 150–300 ppp: 0,70–0,72).
 const TINTA_POR_CUERPO: f32 = 0.71;
@@ -238,9 +252,106 @@ fn familia_por_ancho(l: &LineaOcr, escala_x: f32, tam: f32, negrita: bool) -> &'
     if error("Times New Roman") < error("Arial") { "Times New Roman" } else { "Arial" }
 }
 
+/// Las hojas (desde 0) que son un escaneo **con su capa de OCR oculta** (la de otro programa):
+/// una imagen las cubre y casi todo su texto no se ve, porque es invisible (modo 3) o porque va
+/// debajo de la imagen (los escáneres que ponen el texto y luego la imagen opaca encima). El texto
+/// tiene que ir suelto en la hoja (no dentro de grupos girados).
+pub fn hojas_con_capa_invisible(h: &Hojas, op: &OpcionesOcr) -> Vec<usize> {
+    h.paginas.iter().enumerate().filter(|(_, p)| capa_oculta(p, op).is_some()).map(|(i, _)| i).collect()
+}
+
+/// Si la hoja es un escaneo con capa de texto oculta: el índice de la imagen que la cubre.
+fn capa_oculta(p: &Pagina, op: &OpcionesOcr) -> Option<usize> {
+    let area = (p.ancho * p.alto).max(1.0);
+    let fondo = p.elementos.iter().position(|e| matches!(e, Elemento::Imagen { rect, opacidad, .. } if *opacidad > 0.99 && rect.ancho * rect.alto >= area * op.cobertura))?;
+    let (mut vis, mut ocultas) = (0usize, 0usize);
+    for (k, e) in p.elementos.iter().enumerate() {
+        if let Elemento::Texto(t) = e {
+            let n = t.texto.chars().filter(|c| c.is_alphanumeric()).count();
+            if t.color.a == 0 || k < fondo { ocultas += n } else { vis += n }
+        }
+    }
+    let en_grupos = letras(&p.elementos) > vis + ocultas;
+    (ocultas >= op.min_letras && vis * 10 < ocultas && !en_grupos).then_some(fondo)
+}
+
+/// Para lo editable (Word, PowerPoint, HTML…): las hojas escaneadas que ya traen su capa de OCR
+/// invisible se tratan como si el OCR fuera nuestro: el texto pasa a verse (negro, o el color y la
+/// negrita medidos en la imagen), el escaneo de fondo se quita y lo que no es texto (fotos,
+/// logotipos, firmas, rayas de tablas, viñetas) sale recortado o como dibujo. Nunca queda el texto
+/// invisible pintado encima de la imagen. Devuelve cuántas hojas se cambiaron.
+pub fn capa_invisible_a_editable(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
+    let mut hechas = 0;
+    for i in 0..h.paginas.len() {
+        let Some(fondo) = capa_oculta(&h.paginas[i], op) else { continue };
+        // La imagen sola (sin el texto) para medir.
+        // Lo que va debajo de la imagen no se ve: fuera (el texto oculto se recoge aparte).
+        let mut sin_texto = (*h.paginas[i]).clone();
+        sin_texto.elementos = sin_texto.elementos.split_off(fondo);
+        sin_texto.elementos.retain(|e| !matches!(e, Elemento::Texto(t) if t.color.a == 0));
+        let (gris, color, sx, sy, ox, oy) = lienzo(&Arc::new(sin_texto), &h.recursos, op.ppp, true)?;
+        let lib = ucx_fuentes::Libreria::global();
+        let textos: Vec<Texto> = h.paginas[i]
+            .elementos
+            .iter()
+            .enumerate()
+            .filter_map(|(k, e)| if let Elemento::Texto(t) = e && (k < fondo || t.color.a == 0) { Some(t.clone()) } else { None })
+            .filter(|t| !t.texto.trim().is_empty())
+            .collect();
+        // Cada texto como un renglón en píxeles de la imagen.
+        let lineas: Vec<LineaOcr> = textos
+            .iter()
+            .map(|t| {
+                use ucx_fuentes::Medidor;
+                let ancho = if t.ancho > 0.0 { t.ancho } else { lib.ancho(&t.texto, &t.letra) };
+                let (x, base, tam) = ((t.x - ox) / sx, (t.y - oy) / sy, t.letra.tam / sy);
+                let caja = crate::reconocer::CajaPx { x, y: base - tam * 0.95, ancho: ancho / sx, alto: tam * 1.2 };
+                LineaOcr {
+                    texto: t.texto.clone(),
+                    caja,
+                    base,
+                    altura_tinta: tam * TINTA_POR_CUERPO,
+                    palabras: vec![crate::reconocer::PalabraOcr { texto: t.texto.clone(), caja, confianza: 1.0 }],
+                    confianza: 1.0,
+                    angulo: 0.0,
+                }
+            })
+            .collect();
+        let maq = maqueta::analizar(&gris, &lineas);
+        let color = color.unwrap_or_else(|| image::DynamicImage::ImageLuma8(gris).into_rgb8());
+        let mut nuevos = no_texto(&maq, &lineas, &color, (sx, sy), (ox, oy), &h.recursos, i);
+        for (t, ti) in textos.into_iter().zip(maq.tintas.iter().map(Some).chain(std::iter::repeat(None))) {
+            let mut t = t;
+            t.color = match ti {
+                Some(ti) if ti.claro_sobre_oscuro => {
+                    let g = if ti.gris > 200 { 255 } else { ti.gris };
+                    Color { r: g, g, b: g, a: 255 }
+                }
+                _ => Color::NEGRO,
+            };
+            t.letra.negrita |= ti.is_some_and(|ti| ti.negrita);
+            nuevos.push(Elemento::Texto(t));
+        }
+        let p = Arc::make_mut(&mut h.paginas[i]);
+        // Queda lo que se veía encima del escaneo (sin el escaneo ni el texto oculto).
+        let mut encima = p.elementos.split_off(fondo + 1);
+        encima.retain(|e| !matches!(e, Elemento::Texto(t) if t.color.a == 0));
+        p.elementos = nuevos;
+        p.elementos.extend(encima);
+        hechas += 1;
+    }
+    Ok(hechas)
+}
+
 /// OCR de las hojas escaneadas con las opciones dadas. Devuelve cuántas hojas se reconocieron.
 pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
-    let cuales = hojas_escaneadas(h, op);
+    let mut cuales = hojas_escaneadas(h, op);
+    // Para lo editable solo las hojas que son un escaneo y nada más: en una hoja compuesta (una
+    // diapositiva con fotos de documentos, un fondo con imágenes encima) quitar el fondo y poner el
+    // texto reconocido encima de las demás imágenes lo duplicaría; esas hojas se quedan como están.
+    if op.capa == Capa::Visible {
+        cuales.retain(|&i| solo_una_imagen(&h.paginas[i]));
+    }
     if cuales.is_empty() {
         return Ok(0);
     }
@@ -336,6 +447,16 @@ fn no_texto(maq: &Maqueta, lineas: &[LineaOcr], color: &RgbImage, escala: (f32, 
         let g = if r.gris < 90 { 0 } else { r.gris };
         out.push(Elemento::Linea { desde, hasta, trazo: Trazo::solido(gris(g), grosor.max(0.25)) });
     }
+    for r in &maq.recuadros {
+        let (x0, y0) = pt(r.caja.x, r.caja.y);
+        let (x1, y1) = pt(r.caja.derecha(), r.caja.abajo());
+        let borde = Some(Trazo::solido(gris(if r.gris < 90 { 0 } else { r.gris }), (r.grosor * escala.0).max(0.25)));
+        if r.radio > 0.0 {
+            out.push(Elemento::Trayecto { figuras: vec![rect_redondeado(x0, y0, x1, y1, r.radio * escala.0)], relleno: None, borde });
+        } else {
+            out.push(Elemento::Rect { rect: Rect::nuevo(x0, y0, x1 - x0, y1 - y0), relleno: None, borde });
+        }
+    }
     for v in &maq.vinetas {
         let (x0, y0) = pt(v.caja.x, v.caja.y);
         let (x1, y1) = pt(v.caja.derecha(), v.caja.abajo());
@@ -347,6 +468,30 @@ fn no_texto(maq: &Maqueta, lineas: &[LineaOcr], color: &RgbImage, escala: (f32, 
         }
     }
     out
+}
+
+/// Un rectángulo de esquinas redondeadas (radio `r`).
+fn rect_redondeado(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> FiguraTrayecto {
+    let r = r.min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
+    let k = r * (1.0 - 0.552_284_8);
+    use TramoTrayecto::{Bezier as B, Linea as L};
+    FiguraTrayecto {
+        inicio: (x0 + r, y0),
+        tramos: vec![
+            L(x1 - r, y0),
+            B((x1 - k, y0), (x1, y0 + k), (x1, y0 + r)),
+            L(x1, y1 - r),
+            B((x1, y1 - k), (x1 - k, y1), (x1 - r, y1)),
+            L(x0 + r, y1),
+            B((x0 + k, y1), (x0, y1 - k), (x0, y1 - r)),
+            L(x0, y0 + r),
+            B((x0, y0 + k), (x0 + k, y0), (x0 + r, y0)),
+        ],
+        cerrada: true,
+        rellenar: false,
+        trazar: true,
+        ..Default::default()
+    }
 }
 
 /// Una elipse inscrita en la caja, con cuatro Bézier.

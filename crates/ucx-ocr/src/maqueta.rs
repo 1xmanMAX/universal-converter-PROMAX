@@ -60,9 +60,20 @@ pub struct Figura {
     pub caja: CajaPx,
 }
 
+/// Un recuadro (cuatro rayas que cierran un rectángulo sin nada dentro que lo divida): un cuadro
+/// de texto o una forma. `radio` > 0 si tiene las esquinas redondeadas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Recuadro {
+    pub caja: CajaPx,
+    pub radio: f32,
+    pub grosor: f32,
+    pub gris: u8,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Maqueta {
     pub rayas: Vec<Raya>,
+    pub recuadros: Vec<Recuadro>,
     pub vinetas: Vec<Vineta>,
     pub figuras: Vec<Figura>,
     /// Una por renglón, en el orden de los renglones.
@@ -117,12 +128,14 @@ fn altura_tipica(lineas: &[LineaOcr], alto_img: u32) -> f32 {
 pub fn analizar(img: &GrayImage, lineas: &[LineaOcr]) -> Maqueta {
     let umbral = umbral_otsu(img);
     let alto = altura_tipica(lineas, img.height());
-    let rayas = rayas(img, lineas, umbral, alto);
+    let mut rayas = rayas(img, lineas, umbral, alto);
+    let recuadros = recuadros(img, &mut rayas, alto, umbral);
     let tintas = lineas.iter().map(|l| tinta(img, l)).collect::<Vec<_>>();
     let tintas = marcar_negritas(tintas, lineas);
-    let vinetas = vinetas(img, lineas, umbral);
-    let figuras = figuras(img, lineas, &tintas, &rayas, &vinetas, alto);
-    Maqueta { rayas, vinetas, figuras, tintas }
+    // Las viñetas pueden ser grises (más claras que el texto): umbral a medio camino del papel.
+    let vinetas = vinetas(img, lineas, ((umbral as u16 + gris_papel(img) as u16) / 2) as u8);
+    let figuras = figuras(img, lineas, &tintas, &rayas, &recuadros, &vinetas, alto);
+    Maqueta { rayas, recuadros, vinetas, figuras, tintas }
 }
 
 // ───────────────────────────── rayas ─────────────────────────────
@@ -204,7 +217,8 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
     let filas: Vec<Vec<(usize, usize)>> = (0..h.saturating_sub(1)).map(|y| tiradas((0..w).map(|x| osc(x, y) || osc(x, y + 1)), min_h, 2)).collect();
     for t in juntar(filas) {
         let grosor = (t.p1 - t.p0) as f32; // la OR de dos filas añade una
-        if grosor > grosor_max {
+        // Una horizontal puede ser un filete grueso (el de los títulos de los artículos).
+        if grosor > (alto * 0.8).max(grosor_max) {
             continue;
         }
         let pos = (t.p0 + t.p1 + 1) as f32 / 2.0;
@@ -232,7 +246,11 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
         // Un asta de una letra grande queda dentro de la altura de su renglón.
         let en_letras = lineas.iter().any(|l| pos >= l.caja.x && pos <= l.caja.derecha() && t.a as f32 >= l.caja.y - 2.0 && t.b as f32 <= l.caja.abajo() + 2.0);
         let suelta = (t.p0 >= 2 && flanco(t.a, t.b, |i| osc(t.p0 - 2, i))) && (t.p1 + 3 < w && flanco(t.a, t.b, |i| osc(t.p1 + 3, i)));
-        if !en_letras && suelta {
+        // Una vertical corta solo vale si toca una horizontal (borde de tabla o de recuadro).
+        let toca = |y: f32| out.iter().any(|r: &Raya| r.horizontal && (r.pos - y).abs() <= r.grosor / 2.0 + 4.0 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
+        let cruza = out.iter().any(|r: &Raya| r.horizontal && r.pos > t.a as f32 && r.pos < t.b as f32 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
+        let larga = (t.b - t.a) as f32 >= alto * 4.0;
+        if !en_letras && suelta && (larga || cruza || toca(t.a as f32) || toca(t.b as f32)) {
             out.push(Raya { horizontal: false, pos, desde: t.a as f32, hasta: t.b as f32, grosor: grosor.max(1.0), gris: gris_medio_v(img, t.a, t.b, t.p0, t.p1 + 1, umbral) });
         }
     }
@@ -243,6 +261,84 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
 fn flanco(a: usize, b: usize, osc: impl Fn(usize) -> bool) -> bool {
     let n = (a..b).filter(|&i| osc(i)).count();
     n * 10 < (b - a).max(1) * 4
+}
+
+/// Los recuadros: arriba y abajo dos horizontales de los mismos extremos, a los lados dos
+/// verticales que van de una a otra (con holgura para las esquinas redondeadas), y ninguna otra
+/// raya dentro (eso sería una tabla). Sus cuatro rayas salen de la lista.
+fn recuadros(img: &GrayImage, rayas: &mut Vec<Raya>, alto: f32, umbral: u8) -> Vec<Recuadro> {
+    let tol = alto * 1.5;
+    let mut out = Vec::new();
+    let mut usadas = vec![false; rayas.len()];
+    let hs: Vec<usize> = (0..rayas.len()).filter(|&i| rayas[i].horizontal).collect();
+    let vs: Vec<usize> = (0..rayas.len()).filter(|&i| !rayas[i].horizontal).collect();
+    for &t in &hs {
+        for &b in &hs {
+            if usadas[t] || usadas[b] || t == b {
+                continue;
+            }
+            let (rt, rb) = (rayas[t], rayas[b]);
+            if rb.pos < rt.pos + alto || (rt.desde - rb.desde).abs() > tol * 0.5 || (rt.hasta - rb.hasta).abs() > tol * 0.5 {
+                continue;
+            }
+            let lado = |x: f32| {
+                vs.iter().copied().find(|&v| {
+                    let r = rayas[v];
+                    !usadas[v] && (r.pos - x).abs() < tol && (r.desde - rt.pos).abs() < tol && (r.hasta - rb.pos).abs() < tol
+                })
+            };
+            let (Some(l), Some(r)) = (lado(rt.desde.min(rb.desde)), lado(rt.hasta.max(rb.hasta))) else { continue };
+            if l == r {
+                continue;
+            }
+            let caja = CajaPx { x: rayas[l].pos, y: rt.pos, ancho: rayas[r].pos - rayas[l].pos, alto: rb.pos - rt.pos };
+            if caja.ancho < alto {
+                continue;
+            }
+            let dentro = rayas.iter().enumerate().any(|(i, k)| {
+                ![t, b, l, r].contains(&i)
+                    && if k.horizontal { k.pos > caja.y + 2.0 && k.pos < caja.abajo() - 2.0 && k.hasta > caja.x + tol && k.desde < caja.derecha() - tol } else { k.pos > caja.x + 2.0 && k.pos < caja.derecha() - 2.0 && k.hasta > caja.y + tol && k.desde < caja.abajo() - tol }
+            });
+            if dentro {
+                continue;
+            }
+            let grosor = (rt.grosor + rb.grosor + rayas[l].grosor + rayas[r].grosor) / 4.0;
+            let radio = radio_esquinas(img, caja, grosor, umbral, tol);
+            let gris = ((rt.gris as u32 + rb.gris as u32 + rayas[l].gris as u32 + rayas[r].gris as u32) / 4) as u8;
+            for i in [t, b, l, r] {
+                usadas[i] = true;
+            }
+            out.push(Recuadro { caja, radio, grosor, gris });
+        }
+    }
+    let mut i = 0;
+    rayas.retain(|_| {
+        i += 1;
+        !usadas[i - 1]
+    });
+    out
+}
+
+/// El radio de las esquinas de un recuadro: desde cada esquina (en el centro del trazo) se avanza
+/// en diagonal hasta dar con tinta; en un arco de radio r eso son r·(1 − 1/√2) en cada eje.
+fn radio_esquinas(img: &GrayImage, k: CajaPx, grosor: f32, umbral: u8, tope: f32) -> f32 {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let mut pasos = Vec::new();
+    for (x, y, dx, dy) in [(k.x, k.y, 1.0, 1.0), (k.derecha(), k.y, -1.0, 1.0), (k.x, k.abajo(), 1.0, -1.0), (k.derecha(), k.abajo(), -1.0, -1.0)] {
+        let mut n = 0.0f32;
+        while n < tope {
+            let (px, py) = (x + dx * n, y + dy * n);
+            if px < 0.0 || py < 0.0 || px >= w || py >= h || img.get_pixel(px as u32, py as u32).0[0] <= umbral {
+                break;
+            }
+            n += 1.0;
+        }
+        pasos.push(n);
+    }
+    pasos.sort_by(f32::total_cmp);
+    // La mediana de las cuatro (una esquina puede tocar otra cosa).
+    let d = (pasos[1] + pasos[2]) / 2.0 - grosor / 2.0;
+    if d <= 1.5 { 0.0 } else { d / (1.0 - std::f32::consts::FRAC_1_SQRT_2) }
 }
 
 fn gris_medio(img: &GrayImage, x0: usize, x1: usize, y0: usize, y1: usize, umbral: u8) -> u8 {
@@ -344,8 +440,14 @@ fn marcar_negritas(mut tintas: Vec<Tinta>, lineas: &[LineaOcr]) -> Vec<Tinta> {
             break;
         }
     }
-    for t in &mut tintas {
-        t.negrita = t.trazo > mediana * RAZON_NEGRITA;
+    // La tinta clara (gris) también sale más gruesa en un escaneo borroso: la negrita tiene que ser
+    // al menos tan oscura como el texto corriente; y a menos de 14 px de altura no se juzga.
+    let mut grises: Vec<u8> = tintas.iter().filter(|t| t.trazo > 0.0 && !t.claro_sobre_oscuro).map(|t| t.gris).collect();
+    grises.sort_unstable();
+    let gris_med = grises.get(grises.len() / 2).copied().unwrap_or(0);
+    for (t, l) in tintas.iter_mut().zip(lineas) {
+        let oscura = t.claro_sobre_oscuro || t.gris <= gris_med.saturating_add(20);
+        t.negrita = l.altura_tinta >= 14.0 && oscura && t.trazo > mediana * RAZON_NEGRITA;
     }
     tintas
 }
@@ -418,23 +520,26 @@ fn vinetas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8) -> Vec<Vineta> {
         let lleno = c.4 as f32 / (cw * ch).max(1.0);
         let centro_y = y0 as f32 + (c.1 + c.3) as f32 / 2.0;
         let ok = !c.5
-            && (0.15 * a..=0.75 * a).contains(&cw)
-            && (0.15 * a..=0.75 * a).contains(&ch)
+            && (0.15 * a..=1.0 * a).contains(&cw)
+            && (0.15 * a..=1.0 * a).contains(&ch)
             && (0.6..=1.6).contains(&(cw / ch))
             && lleno >= 0.55
             && centro_y > l.base - a * 0.8
-            && centro_y < l.base - a * 0.1;
+            && centro_y < l.base - a * 0.1
+            // Separada del texto: una viñeta lleva su sangría (la primera letra no lo es).
+            && (limite - x0 as f32) - c.2 as f32 >= 0.6 * a;
         if ok {
             let caja = CajaPx { x: (x0 as usize + c.0) as f32, y: (y0 as usize + c.1) as f32, ancho: cw, alto: ch };
             let gris = gris_medio(img, caja.x as usize, caja.derecha() as usize, caja.y as usize, caja.abajo() as usize, umbral);
             out.push(Vineta { caja, cuadrada: lleno > 0.9, gris, linea: k });
         }
     }
-    // Una viñeta suelta no es una lista: tiene que haber al menos dos con el mismo tamaño.
-    let n = out.len();
-    if n < 2 {
-        out.clear();
-    }
+    // Una viñeta suelta no es una lista: tiene que haber al menos otra en la misma columna y del
+    // mismo tamaño.
+    let todas = out.clone();
+    out.retain(|v| {
+        todas.iter().filter(|o| (o.caja.x - v.caja.x).abs() <= v.caja.ancho.max(3.0) && (o.caja.ancho - v.caja.ancho).abs() <= v.caja.ancho * 0.3 + 1.0).count() >= 2
+    });
     out
 }
 
@@ -457,7 +562,7 @@ fn gris_papel(img: &GrayImage) -> u8 {
     255
 }
 
-fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya], vinetas: &[Vineta], alto: f32) -> Vec<Figura> {
+fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya], recuadros: &[Recuadro], vinetas: &[Vineta], alto: f32) -> Vec<Figura> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let b = ((alto / 4.0).round() as usize).max(4);
     let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
@@ -506,6 +611,15 @@ fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya
     }
     for v in vinetas {
         quitar(v.caja.x - 2.0, v.caja.y - 2.0, v.caja.derecha() + 2.0, v.caja.abajo() + 2.0);
+    }
+    // Los recuadros: su contorno, con las esquinas redondeadas.
+    for r in recuadros {
+        let g = r.radio + r.grosor + 3.0;
+        let k = r.caja;
+        quitar(k.x - g / 2.0, k.y - g / 2.0, k.derecha() + g / 2.0, k.y + g);
+        quitar(k.x - g / 2.0, k.abajo() - g, k.derecha() + g / 2.0, k.abajo() + g / 2.0);
+        quitar(k.x - g / 2.0, k.y - g / 2.0, k.x + g, k.abajo() + g / 2.0);
+        quitar(k.derecha() - g, k.y - g / 2.0, k.derecha() + g / 2.0, k.abajo() + g / 2.0);
     }
     // 3. Componentes conexas (con un bloque de holgura).
     let mut visto = vec![false; bw * bh];
@@ -611,20 +725,14 @@ pub fn recortar(img: &RgbImage, caja: CajaPx, lineas: &[LineaOcr], vinetas: &[Vi
         let k = CajaPx { x: v.caja.x - 2.0, y: v.caja.y - 2.0, ancho: v.caja.ancho + 4.0, alto: v.caja.alto + 4.0 };
         borrar(&mut r, k);
     }
-    // ¿Liso? Desviación típica pequeña en los tres canales.
-    let n = (rw * rh) as f64;
-    let mut s = [0f64; 3];
-    let mut s2 = [0f64; 3];
-    for p in r.pixels() {
-        for c in 0..3 {
-            let v = p.0[c] as f64;
-            s[c] += v;
-            s2[c] += v * v;
-        }
-    }
-    let media = s.map(|v| v / n);
-    let liso = (0..3).all(|c| (s2[c] / n - media[c] * media[c]).max(0.0).sqrt() < 14.0);
-    (r, liso.then(|| media.map(|v| v.round() as u8)))
+    // ¿Lisa? Casi todos sus píxeles (el 88 %) cerca de su color mediano: una banda o un fondo de
+    // color, con ruido de escáner y quizá las esquinas blancas que deja el enderezado.
+    let mut todos: Vec<[u8; 3]> = r.pixels().step_by(3).map(|p| p.0).collect();
+    let med = mediana_rgb(&mut todos);
+    let cerca = todos.iter().filter(|p| (0..3).all(|c| (p[c] as i16 - med[c] as i16).abs() <= 32)).count();
+    let papel = med.iter().all(|&c| c > 235);
+    let liso = !papel && cerca * 100 >= todos.len().max(1) * 88;
+    (r, liso.then_some(med))
 }
 
 fn mediana_rgb(v: &mut [[u8; 3]]) -> [u8; 3] {

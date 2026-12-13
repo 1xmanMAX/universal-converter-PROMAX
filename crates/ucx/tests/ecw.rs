@@ -57,10 +57,14 @@ fn la_vista_es_un_nivel_de_la_piramide_que_cabe() {
 fn a_pdf_con_una_pagina_de_imagen() {
     let pdf = ucx::convertir(&piramide(), Some("orto.ecw"), Formato::Pdf, &Opciones::default()).unwrap();
     assert!(pdf.starts_with(b"%PDF-"));
-    // Sin georreferencia útil: a 150 ppp (300 px = 144 pt).
-    let png = ucx_pdf::pdf_a_png(&pdf, &[0], 150.0, false).unwrap();
+    // La página mide lo que dice `tamano_de_pagina` (escala de mapa o 150 ppp), con la imagen entera.
+    let (w, h, escala) = ucx::ecw::tamano_de_pagina(&ucx::ecw::vista(&piramide(), ucx::ecw::MAX_LADO).unwrap());
+    // 300 px de 0,25 m (UTM 31 N) = 75 m: a 1:250 la imagen quedaría a 25 ppp; a 1:500, 15 cm de hoja a 51 ppp.
+    assert_eq!(escala, Some(500));
+    let png = ucx_pdf::pdf_a_png(&pdf, &[0], 72.0, false).unwrap();
     let img = image::load_from_memory(&png[0]).unwrap();
-    assert_eq!((img.width(), img.height()), (300, 200));
+    assert_eq!((img.width(), img.height()), (w.round() as u32, h.round() as u32));
+    assert!((w / h - 1.5).abs() < 0.01, "300 × 200 px: {w} × {h} pt");
     // Georreferenciado en metros: a una escala de mapa normalizada.
     let v = ucx::ecw::vista(&sintetico(), ucx::ecw::MAX_LADO).unwrap();
     let (_, _, escala) = ucx::ecw::tamano_de_pagina(&v);

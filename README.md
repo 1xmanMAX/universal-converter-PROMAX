@@ -31,6 +31,7 @@ ucx proyecto.pindesk -a html          # un proyecto de PixPin → una página we
 | Markdown, EPUB, CSV, texto, JSON | HTML | Página autocontenida, saneada, con modo oscuro. |
 | **PDF escaneados, fotos** (PNG, JPG, TIFF…) | Word · texto · PDF buscable · HTML | **OCR** en Rust puro (`ocrs`), con enderezado y acentos del español restaurados. |
 | **Planos CAD** (DWG, DXF) | PDF vectorial · visor HTML · SVG · PNG · DXF | Una hoja por presentación, capas, tipos y grosores de línea, textos SHX y TrueType, cotas, sombreados, sólidos ACIS en alambre. |
+| **Ortofotos ECW** (v1 y v2) | PNG · PDF · visor HTML · TIFF | Con el lector ECW propio de PinDesk: la vista de su pirámide que cabe en 4096 px; el PDF a escala de mapa (1:500, 1:1000…) si está georreferenciado; el visor con datum, proyección y EPSG. |
 | **Word 97, PowerPoint 97** (`.doc`, `.ppt`), **ODT/ODS/ODP**, **RTF**, HTML, Markdown | PDF · Word · Excel · PowerPoint · HTML · PNG | Se pasan primero a Office moderno fiel y siguen por su camino. |
 
 `ucx formatos` lista todos los caminos. El formato de entrada se reconoce **por el contenido**
@@ -178,7 +179,7 @@ crates/
   ucx-cli        la línea de órdenes `ucx`
   ucx-modelo     los dos modelos intermedios (hojas y documento)
   ucx-fuentes    medir y pintar con la misma letra; equivalentes métricos de Office
-  ucx-pdf        leer (hayro), analizar la maquetación, escribir (krilla), rasterizar
+  ucx-pdf        leer (hayro), analizar la maquetación, escribir (krilla), rasterizar (hayro y el de lector-pdf)
   ucx-ooxml      escribir Word, Excel y PowerPoint
   ucx-html       HTML exacto y que refluye, Markdown, PixPin, Excalidraw, EPUB, CSV, JSON
   ucx-proyecto   MS Project, Primavera, BC3: lectores, Gantt y presupuestos
@@ -186,7 +187,7 @@ crates/
   ucx-cad        DWG y DXF: lectura, hojas vectoriales, visor HTML, DXF
   ucx-legado     DOC, PPT, ODT/ODS/ODP, RTF, HTML y Markdown a OOXML
   ucx-ffi        ABI en C, JNI para Android
-vendor/          motores de PixPin (oficina, hojas, lector-project, lector-cad) y hayro-font parcheado
+vendor/          motores de PixPin (oficina, hojas, lector-project, lector-cad, lector-pdf, lector-ecw) y hayro-font parcheado
 app/             la app Tauri 2
 bindings/        envoltorios Kotlin y Swift
 pruebas/         generadores de documentos de prueba y comparador visual

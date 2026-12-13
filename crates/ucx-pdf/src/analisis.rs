@@ -1000,13 +1000,18 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
                 _ => filas.push(vec![x]),
             }
         }
-        if filas.len() < 2 {
-            continue;
-        }
         // Renglones cortos (números, códigos), no prosa partida en renglones.
         let n_tramos: usize = filas.iter().map(|f| f.len()).sum();
         let cortos = filas.iter().flatten().filter(|(t, _)| t.texto.chars().count() <= 14).count();
         if cortos * 10 < n_tramos * 8 {
+            continue;
+        }
+        // Una sola fila entre dos rayas: no hay filas que partir, pero sus piezas cuentan para
+        // buscar las columnas.
+        if filas.len() < 2 {
+            if filas[0].len() >= 2 {
+                cuerpo.extend(filas);
+            }
             continue;
         }
         // Cada fila con texto en casi todas las columnas de la rejilla que tienen texto aquí.
@@ -1023,6 +1028,12 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
             continue;
         }
         if !filas.iter().all(|f| cols_fila(f).len() * 4 >= todas.len() * 3) {
+            continue;
+        }
+        // Todas con (casi) las mismas piezas: una cabecera de rótulos partidos en renglones
+        // («Form W-4, Step 2, / Checkbox / withholding») tiene renglones con más y menos piezas.
+        let (pmin_n, pmax_n) = (filas.iter().map(|f| f.len()).min().unwrap_or(0), filas.iter().map(|f| f.len()).max().unwrap_or(0));
+        if pmin_n * 5 < pmax_n * 4 {
             continue;
         }
         // A intervalos regulares.
@@ -1076,20 +1087,26 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
                 *k += u32::from(*m);
             }
         }
+        if std::env::var_os("UCX_DEPURAR").is_some() {
+            eprintln!("columna {c} {x0:.1}..{x1:.1}: {filas_aqui} filas, huecos {:?}", cubre.iter().map(|k| if *k == 0 { '.' } else { '#' }).collect::<String>());
+        }
         if filas_aqui < 3 {
             continue;
         }
         let minimo = (0.6 * tam).max(4.0) / paso;
+        // (Lo que cruza un hueco en pocas filas, un rótulo que abarca dos columnas, queda en
+        // una celda combinada.)
+        let tolera = filas_aqui / 8;
         let (Some(primero), Some(ultimo)) = (cubre.iter().position(|k| *k > 0), cubre.iter().rposition(|k| *k > 0)) else { continue };
         let mut k = primero;
         let mut cortes: Vec<f32> = Vec::new();
         while k < ultimo {
-            if cubre[k] > 0 {
+            if cubre[k] > tolera {
                 k += 1;
                 continue;
             }
             let a = k;
-            while k < ultimo && cubre[k] == 0 {
+            while k < ultimo && cubre[k] <= tolera {
                 k += 1;
             }
             if (k - a) as f32 >= minimo {
@@ -1798,6 +1815,25 @@ fn bandas(mut bs: Vec<BloqueTexto>) -> Vec<Banda> {
     out
 }
 
+/// Si dos bloques que se solapan en la hoja van renglón a renglón a la par (una lista de dos
+/// columnas de números cuyo rótulo de arriba, «Avance %», pasa por encima de la segunda): al
+/// menos dos parejas de renglones con la misma base, sin que ningún renglón de uno pise a uno
+/// del otro.
+fn a_la_par(x: &BloqueTexto, y: &BloqueTexto) -> bool {
+    let mut parejas = 0;
+    for r in &x.renglones {
+        for q in &y.renglones {
+            if solapa(&r.caja, &q.caja) > 0.5 {
+                return false;
+            }
+            if (r.base - q.base).abs() < 2.0 {
+                parejas += 1;
+            }
+        }
+    }
+    parejas >= 2
+}
+
 /// Si una banda de varias columnas es en realidad una tabla sin líneas o un formulario (sus
 /// renglones comparten línea base de una columna a otra).
 fn es_tabular(b: &Banda) -> bool {
@@ -2291,18 +2327,23 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
     }
     let ocupado: Vec<Rect> = crudas.iter().map(|t| t.caja()).chain(dibujos_figura.iter().map(|d| d.caja)).collect();
-    let sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado);
+    let mut sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado);
+    for tc in &mut sin_rejilla {
+        afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
+    }
     // Los textos de una fila escritos de una vez por encima de varias columnas, partidos.
-    if !sin_rejilla.is_empty() {
+    // (También en las tablas con rejilla: un PDF hecho con una hoja de cálculo escribe «30
+    // 3,765.00» de una vez por encima de la raya entre dos celdas.)
+    if !sin_rejilla.is_empty() || !crudas.is_empty() {
         let mut partidos = Vec::with_capacity(r.tramos.len());
         for (t, b) in std::mem::take(&mut r.tramos) {
             let cy = b - t.letra.tam * 0.3;
             // Las líneas de columna de su fila que no quedan dentro de una celda combinada.
             let mut cortes: Vec<f32> = Vec::new();
-            for tc in sin_rejilla.iter().filter(|tc| cy > tc.ys[0] && cy < *tc.ys.last().unwrap()) {
+            for tc in sin_rejilla.iter().chain(crudas.iter()).filter(|tc| cy > tc.ys[0] && cy < *tc.ys.last().unwrap()) {
                 let fila = tc.ys.windows(2).position(|w| cy >= w[0] && cy < w[1]).unwrap_or(0);
                 for k in 1..tc.xs.len() - 1 {
-                    if !tc.celdas.iter().any(|&(f, c, _, nc)| f == fila && c < k && c + nc > k) {
+                    if !tc.celdas.iter().any(|&(f, c, nf, nc)| f <= fila && f + nf > fila && c < k && c + nc > k) {
                         cortes.push(tc.xs[k]);
                     }
                 }
@@ -2448,7 +2489,7 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         // membrete): renglones a la par con tabulaciones, para no apilarlos.
         let lado_a_lado = b.columnas.len() == 1
             && b.bloques.iter().enumerate().any(|(i, x)| {
-                b.bloques.iter().skip(i + 1).any(|y| x.y1().min(y.y1()) - x.y0().max(y.y0()) > 2.0 && (x.x1() < y.x0() || y.x1() < x.x0()))
+                b.bloques.iter().skip(i + 1).any(|y| x.y1().min(y.y1()) - x.y0().max(y.y0()) > 2.0 && (x.x1() < y.x0() || y.x1() < x.x0() || a_la_par(x, y)))
             });
         // Una «columna» muy estrecha (el número de una ecuación, un rótulo al margen) no es una
         // columna de texto: va en el renglón con tabulaciones.

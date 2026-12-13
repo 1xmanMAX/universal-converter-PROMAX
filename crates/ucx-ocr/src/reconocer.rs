@@ -199,6 +199,20 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
             l.altura_tinta = t;
         }
     }
+    // Letras sueltas enormes (texto vertical al margen, sellos, adornos leídos como «e», «a»): no
+    // son texto; quedan en la imagen y salen como figura.
+    let mut alturas: Vec<f32> = lineas.iter().map(|l| l.altura_tinta).collect();
+    alturas.sort_by(f32::total_cmp);
+    let mut altos: Vec<f32> = lineas.iter().map(|l| l.caja.alto).collect();
+    altos.sort_by(f32::total_cmp);
+    if let (Some(&med), Some(&med_alto)) = (alturas.get(alturas.len() / 2), altos.get(altos.len() / 2)) {
+        lineas.retain(|l| {
+            let letras = l.texto.chars().filter(|c| c.is_alphanumeric()).count();
+            let media_palabra = letras as f32 / l.palabras.len().max(1) as f32;
+            // Y renglones altísimos de «letras» sueltas: casillas y dibujos leídos como texto.
+            !(letras <= 3 && l.altura_tinta > med * 3.0) && !(l.caja.alto > med_alto * 2.5 && media_palabra <= 2.5)
+        });
+    }
     // 4. Las letras que el modelo no tiene (tildes, eñes, ¿¡, apóstrofos), con toda la página.
     if idioma && !lineas.is_empty() {
         let todo = lineas.iter().map(|l| l.texto.as_str()).collect::<Vec<_>>().join("\n");
@@ -520,7 +534,11 @@ fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
         return por_defecto;
     }
     let umbral = (min as u16 + max as u16) / 2;
-    let perfil: Vec<u32> = (y0..y1).map(|y| (x0..x1).filter(|&x| (img.get_pixel(x, y).0[0] as u16) < umbral).count() as u32).collect();
+    // La tinta es lo minoritario de la caja: texto claro sobre una banda oscura se mide igual.
+    let oscuros = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| (img.get_pixel(x, y).0[0] as u16) < umbral).count();
+    let claro = oscuros * 2 > ((x1 - x0) * (y1 - y0)) as usize;
+    let es_tinta = |p: u8| if claro { p as u16 >= umbral } else { (p as u16) < umbral };
+    let perfil: Vec<u32> = (y0..y1).map(|y| (x0..x1).filter(|&x| es_tinta(img.get_pixel(x, y).0[0])).count() as u32).collect();
     let pico = *perfil.iter().max().unwrap_or(&0);
     if pico == 0 {
         return por_defecto;
@@ -528,7 +546,18 @@ fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
     let denso = (pico as f32 * 0.35) as u32;
     let leve = (pico as f32 * 0.04).max(1.0) as u32;
     let Some(ult) = perfil.iter().rposition(|&n| n >= denso) else { return por_defecto };
-    let Some(pri) = perfil.iter().position(|&n| n >= leve) else { return por_defecto };
+    // La franja densa (la de las minúsculas) hacia arriba desde la base; luego las astas y
+    // mayúsculas hasta el primer hueco, sin pasar de 0,8 veces esa franja por encima (así no se
+    // cuentan los rabos del renglón de arriba cuando el interlineado es apretado).
+    let mut xtop = ult;
+    while xtop > 0 && perfil[xtop - 1] as f32 >= denso as f32 * 0.6 {
+        xtop -= 1;
+    }
+    let tope = xtop.saturating_sub(((ult + 1 - xtop) as f32 * 0.8).ceil() as usize);
+    let mut pri = xtop;
+    while pri > tope && perfil[pri - 1] >= leve {
+        pri -= 1;
+    }
     let base = (y0 as usize + ult + 1) as f32;
     let alto = base - (y0 as usize + pri) as f32;
     if alto < 3.0 { por_defecto } else { (base, alto) }

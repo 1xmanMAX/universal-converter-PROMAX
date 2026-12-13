@@ -1253,11 +1253,17 @@ impl Escritor<'_> {
                     ci += 1;
                 }
             }
-            let exacta = contenido <= alto + 0.3 && alto >= 2.0;
+            // Una tabla flotante (modo exacto, o junto a otro bloque) va siempre con las filas
+            // exactas: si algo de dentro mide más en Word, se recorta en vez de empujar la tabla
+            // (y lo que viene detrás) fuera de la hoja.
+            let exacta = (contenido <= alto + 0.3 || flotante.is_some()) && alto >= 2.0;
             if exacta {
                 let _ = write!(s, r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{}" w:hRule="exact"/></w:trPr>"#, tw(alto));
                 total += alto;
             } else {
+                if std::env::var_os("UCX_DEPURAR").is_some() {
+                    eprintln!("fila {f} de tabla: alto {alto:.1}, contenido {contenido:.1}");
+                }
                 let _ = write!(s, r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{}" w:hRule="atLeast"/></w:trPr>"#, tw(alto * 0.98));
                 total += contenido.max(alto);
             }

@@ -118,6 +118,11 @@ fn a_ooxml(bytes: &[u8], origen: Formato, destino: Formato) -> Option<Result<(Ve
 fn con_ocr(h: &mut Hojas, origen: Formato, destino: Formato) -> Result<(), Error> {
     let capa = if destino == Formato::Pdf { ucx_ocr::Capa::Invisible } else { ucx_ocr::Capa::Visible };
     let op = ucx_ocr::OpcionesOcr { capa, ..Default::default() };
+    // Un escaneo que ya trae su capa de OCR invisible: para lo editable, como si fuera nuestro OCR
+    // (texto visible, sin el escaneo de fondo); para PDF se queda como está.
+    if destino != Formato::Pdf {
+        ucx_ocr::capa_invisible_a_editable(h, &op).map_err(Error::Lectura)?;
+    }
     if ucx_ocr::hojas_escaneadas(h, &op).is_empty() {
         return Ok(());
     }
