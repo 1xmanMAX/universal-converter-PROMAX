@@ -409,8 +409,7 @@ impl Recolector {
                             // y sumando se iría comiendo los espacios entre palabras: «PARASER».
                             // Un acento o una marca estrecha que vuelve sobre su letra no lo
                             // retrasa.)
-                            let lim = std::env::var("UCX_T1").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.35);
-                            if g.ancho >= 0.25 * g.tam && avance < 0.0 && avance > -lim * g.tam {
+                            if g.ancho >= 0.25 * g.tam && avance < 0.0 {
                                 *fin += avance + g.ancho;
                             } else {
                                 *fin += avance.max(0.0) + g.ancho;

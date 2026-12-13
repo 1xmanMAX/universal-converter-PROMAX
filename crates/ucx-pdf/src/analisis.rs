@@ -2440,7 +2440,7 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     // 1b. Las casillas de un carácter de un formulario (el RUC, una fecha: una caja con
     //     marquitas «I» abajo, una por letra) se pintan en su sitio, como un dibujo: en el
     //     flujo, las marquitas acabarían sueltas y fuera de su caja.
-    let marcas = if std::env::var_os("UCX_T2").is_none() { marcas_de_casillas(&mut r, &segs) } else { Vec::new() };
+    let marcas = marcas_de_casillas(&mut r, &segs);
 
     // 2. Tablas con líneas y figuras (una gráfica con su rejilla y sus rótulos va entera como
     //    un dibujo; su rejilla no es una tabla), y el texto que cae en las celdas.
@@ -2502,13 +2502,19 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         quitar(&mut r.textos, &fuera.4);
         quitar(&mut crudas, &fuera.5);
     }
-    for tc in &mut crudas {
-        afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
-    }
     let ocupado: Vec<Rect> = crudas.iter().map(|t| t.caja()).chain(dibujos_figura.iter().map(|d| d.caja)).collect();
     let imagenes: Vec<Rect> = r.imagenes.iter().map(|im| im.caja).collect();
     let mut sin_rejilla = tablas_sin_rejilla(&r.tramos, &segs, &r.fondos, &ocupado, &imagenes);
-    for tc in &mut sin_rejilla {
+    for tc in crudas.iter_mut().chain(sin_rejilla.iter_mut()) {
+        if std::env::var_os("UCX_DEPURAR_REJILLA").is_some() {
+            let c = tc.caja();
+            eprintln!("cruda xs {:?} ys {:?}", tc.xs, tc.ys);
+            for (t, b) in &r.tramos {
+                if t.x >= c.x - 1.0 && t.x < c.derecha() && *b > c.y && *b < c.abajo() {
+                    eprintln!("   {:.1} {:.1}..{:.1} «{}»", b, t.x, t.x + t.ancho, t.texto);
+                }
+            }
+        }
         afinar_rejilla(tc, &r.tramos, &segs, &r.fondos);
     }
     // Los textos de una fila escritos de una vez por encima de varias columnas, partidos.

@@ -116,6 +116,10 @@ struct Escritor<'a> {
     proporciones: HashMap<(String, bool, bool), f32>,
     /// Factor del espacio antes de los párrafos del flujo (< 1 cuando la hoja no cabe).
     k_antes: f32,
+    /// Se está escribiendo el contenido de una celda (sus sangrías no pueden sacar el texto).
+    en_celda: bool,
+    /// Las cajas de los renglones de la hoja que se escribe (una imagen que pisan va detrás).
+    renglones_hoja: Vec<Rect>,
     /// Espacio antes que se ha quitado al comprimir (para el cálculo de dónde acaba la hoja).
     recorte: f32,
     /// Espacio antes total escrito en el flujo de la hoja (para saber cuánto se puede comprimir).
@@ -184,6 +188,8 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
         fuentes: HashMap::new(),
         proporciones: HashMap::new(),
         k_antes: 1.0,
+        en_celda: false,
+        renglones_hoja: Vec::new(),
         recorte: 0.0,
         antes_total: 0.0,
         riesgo: false,
@@ -233,6 +239,7 @@ impl Escritor<'_> {
     fn cuerpo(&mut self) -> String {
         let mut secciones: Vec<(String, Seccion)> = Vec::new();
         for (hi, h) in self.doc.hojas.iter().enumerate() {
+            self.renglones_hoja = renglones_de_hoja(h);
             self.anclas_de_hoja(h);
             if self.exacto || pagina_de_formulario(h) {
                 if std::env::var_os("UCX_DEPURAR").is_some() {
@@ -639,6 +646,9 @@ impl Escritor<'_> {
     }
 
     fn ancla(&mut self, rid: &str, caja: Rect, detras: bool) -> String {
+        // Una imagen con texto encima (un fondo, una banda de color de una tabla escaneada) va
+        // detrás: delante lo taparía.
+        let detras = detras || self.renglones_hoja.iter().any(|r| solape(r, &caja) > 0.5 * r.ancho * r.alto);
         format!("<w:r><w:drawing>{}</w:drawing></w:r>", self.ancla_imagen(rid, caja, detras))
     }
 
@@ -832,6 +842,30 @@ impl Escritor<'_> {
                 der = (-2.0 * d).max(0.0);
                 if rtl {
                     std::mem::swap(&mut izq, &mut der);
+                }
+            }
+        }
+        // En una celda, la sangría cuenta desde su borde y no puede llevar el texto más allá del
+        // otro: con la letra de Word (o un renglón que el OCR leyó corto) quedaría una tira
+        // estrecha en la que el texto se parte letra a letra.
+        let mut pri = pri;
+        if self.en_celda && !rtl && !es_lista {
+            let w = c.1 - c.0;
+            let ancho_r = |r: &Renglon| r.tramos.iter().map(|t| self.ancho_word(&t.texto, t, 0.0)).sum::<f32>().max(r.caja.ancho);
+            let resto = renglones.iter().skip(1).map(ancho_r).fold(0.0, f32::max);
+            let uno = renglones.first().map(ancho_r).unwrap_or(0.0);
+            let max_izq = (w - der - resto * 1.05 - 1.0).max(0.0);
+            if renglones.len() > 1 && izq > max_izq {
+                pri += izq - max_izq;
+                izq = max_izq;
+            }
+            let max_ini = (w - der - uno * 1.05 - 1.0).max(0.0);
+            if izq + pri > max_ini {
+                if renglones.len() == 1 {
+                    izq = max_ini;
+                    pri = 0.0;
+                } else {
+                    pri = max_ini - izq;
                 }
             }
         }
@@ -1417,7 +1451,9 @@ impl Escritor<'_> {
                     let tope = p.renglones[0].base - linea * 0.8;
                     let antes = (tope - previo).max(0.0);
                     total_antes += antes;
+                    self.en_celda = true;
                     let n = self.parrafo(p, caja, antes * k, None, &mut cuerpo);
+                    self.en_celda = false;
                     previo += antes + linea * n as f32;
                 }
                 let medido = previo - y0 - total_antes * (1.0 - k);
@@ -1554,6 +1590,9 @@ impl Escritor<'_> {
         let ajustes = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="708"/><w:characterSpacingControl w:val="doNotCompress"/></w:settings>"#;
         self.paquete.parte("word/settings.xml", Some("application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"), ajustes);
         self.rels.nueva("http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings", "settings.xml", false);
+        // Dos tablas seguidas sin un párrafo entre ellas son, para Word y LibreOffice, una sola:
+        // juntan sus rejillas y las columnas salen estrechas y desplazadas.
+        let documento = documento.replace("</w:tbl><w:tbl>", &format!("</w:tbl>{PARRAFO_MINIMO}<w:tbl>"));
         self.paquete.parte("word/document.xml", Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"), documento);
         self.paquete.parte("word/_rels/document.xml.rels", None, self.rels.xml());
         let mut raiz = Relaciones::default();
@@ -1578,6 +1617,40 @@ fn holgura(ancho: f32) -> f32 {
 }
 
 /// Un párrafo vacío de 1 pt (celdas vacías, anclas).
+/// Las cajas de todos los renglones de una hoja (en el flujo, en tablas y flotantes).
+fn renglones_de_hoja(h: &HojaFlujo) -> Vec<Rect> {
+    fn de_bloque(b: &Bloque, out: &mut Vec<Rect>) {
+        match b {
+            Bloque::Parrafo(p) => out.extend(p.renglones.iter().filter(|r| r.tramos.iter().any(|t| !t.texto.trim().is_empty())).map(|r| r.caja)),
+            Bloque::Tabla(t) => {
+                for c in &t.celdas {
+                    for p in &c.parrafos {
+                        de_bloque(&Bloque::Parrafo(p.clone()), out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for f in &h.franjas {
+        for b in f.bloques.iter().flatten() {
+            de_bloque(b, &mut out);
+        }
+    }
+    for b in &h.flotantes {
+        de_bloque(b, &mut out);
+    }
+    out
+}
+
+/// El área común de dos cajas.
+fn solape(a: &Rect, b: &Rect) -> f32 {
+    let w = a.derecha().min(b.derecha()) - a.x.max(b.x);
+    let h = a.abajo().min(b.abajo()) - a.y.max(b.y);
+    if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
+}
+
 const PARRAFO_MINIMO: &str = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#;
 
 /// En modo exacto, un párrafo cuyos renglones llevan piezas separadas (tabulaciones, piezas de
