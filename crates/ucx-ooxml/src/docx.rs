@@ -784,7 +784,10 @@ impl Escritor<'_> {
         if let Some(f) = p.fondo {
             let _ = write!(ppr, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, hex(f));
         }
-        let mut tabs: Vec<f32> = if es_lista { vec![sangria] } else { p.tabulaciones.clone() };
+        // De derecha a izquierda (árabe, hebreo): `w:bidi`; en un párrafo así, `left`/`right` de
+        // la sangría y la alineación son el comienzo (la derecha) y el final.
+        let rtl = ucx_modelo::bidi::parrafo_rtl(p);
+        let mut tabs: Vec<f32> = if es_lista { vec![sangria] } else if rtl { Vec::new() } else { p.tabulaciones.clone() };
         // En un marco las tabulaciones cuentan desde el marco, no desde la columna del original.
         if let Some(m) = marco
             && !tabs.is_empty()
@@ -800,13 +803,22 @@ impl Escritor<'_> {
             }
             ppr.push_str("</w:tabs>");
         }
+        if rtl {
+            ppr.push_str("<w:bidi/>");
+        }
         let linea = linea_de(p);
         let _ = write!(ppr, r#"<w:spacing w:before="{}" w:after="0" w:line="{}" w:lineRule="exact"/>"#, tw(antes), tw(linea));
         // Sangrías. En multilínea, la derecha hace que se parta donde se partía.
         let der = if marco.is_none() && p.renglones.len() > 1 && !matches!(p.alineacion, Alineacion::Centro) {
             // Con una holgura igual al margen con que se comprueba el corte (ver `piezas`).
-            let max_der = p.renglones.iter().map(|r| r.caja.derecha()).fold(f32::MIN, f32::max);
-            (c.1 - max_der - holgura(max_der - c.0)).max(0.0)
+            if rtl {
+                // (El final de un párrafo de derecha a izquierda es la izquierda.)
+                let min_izq = p.renglones.iter().map(|r| r.caja.x).fold(f32::MAX, f32::min);
+                (min_izq - c.0 - holgura(c.1 - min_izq)).max(0.0)
+            } else {
+                let max_der = p.renglones.iter().map(|r| r.caja.derecha()).fold(f32::MIN, f32::max);
+                (c.1 - max_der - holgura(max_der - c.0)).max(0.0)
+            }
         } else {
             0.0
         };
@@ -818,6 +830,9 @@ impl Escritor<'_> {
             if d.abs() > 1.0 {
                 izq = (2.0 * d).max(0.0);
                 der = (-2.0 * d).max(0.0);
+                if rtl {
+                    std::mem::swap(&mut izq, &mut der);
+                }
             }
         }
         let pri_xml = if pri > 0.05 {
@@ -832,6 +847,8 @@ impl Escritor<'_> {
         }
         let jc = match p.alineacion {
             Alineacion::Centro => "center",
+            Alineacion::Derecha if rtl => "left",
+            Alineacion::Izquierda if rtl => "right",
             Alineacion::Derecha => "right",
             Alineacion::Justificada => "both",
             Alineacion::Izquierda => "left",
@@ -884,6 +901,12 @@ impl Escritor<'_> {
             let ancho = (t.ancho * k).max(t.formula.as_deref().map_or(0.0, |f| crate::omml::ancho_en_linea(f, t.letra.tam.max(12.0))));
             return ancho * nucleo.chars().count() as f32 / total as f32 + self.lib.ancho(&" ".repeat(espacios), &letra_office(t));
         }
+        if ucx_modelo::bidi::tiene_rtl(texto) && t.ancho > 0.0 {
+            // Árabe o hebreo: la medida de la librería no une las letras (las mide sueltas, más
+            // anchas); vale lo que medía en el original, en proporción a sus letras.
+            let total = t.texto.chars().count().max(1);
+            return t.ancho * texto.chars().count() as f32 / total as f32;
+        }
         self.lib.ancho(texto, &letra_office(t)) + extra * texto.chars().count() as f32
     }
 
@@ -894,7 +917,8 @@ impl Escritor<'_> {
         use ucx_fuentes::Medidor;
         let base = t.texto.trim_end();
         let n = base.chars().count();
-        if n < 2 || t.ancho <= 0.0 || t.formula.is_some() {
+        // (Ni en la escritura árabe, cuyas letras van unidas, ni en la hebrea.)
+        if n < 2 || t.ancho <= 0.0 || t.formula.is_some() || ucx_modelo::bidi::tiene_rtl(base) {
             return 0.0;
         }
         let natural = self.lib.ancho(base, &letra_office(t));
@@ -999,7 +1023,10 @@ impl Escritor<'_> {
         }
         let bien = |c: &[(usize, bool)]| c.len() + 1 == n && c.iter().enumerate().all(|(i, &(ri, primera))| ri == i + 1 && primera);
         let tol = holgura(m.disp);
-        if [-0.5 * tol, tol].iter().all(|tol| bien(&self.cortes(renglones, &ps, &m.con(*tol)))) {
+        // Con árabe o hebreo no se sabe cuánto medirá en Word (une las letras, cambia su forma):
+        // los renglones van como en el original, con saltos de línea.
+        let rtl = renglones.iter().any(|r| r.tramos.iter().any(|t| ucx_modelo::bidi::tiene_rtl(&t.texto)));
+        if !rtl && [-0.5 * tol, tol].iter().all(|tol| bien(&self.cortes(renglones, &ps, &m.con(*tol)))) {
             return (ps, n);
         }
         // Saltos de línea donde acababa cada renglón.
@@ -1026,13 +1053,17 @@ impl Escritor<'_> {
                 let tope = -0.12 * tam(&renglones[ri]);
                 let delta = ((lim - ancho) / letras as f32 * 20.0).floor() / 20.0;
                 for p in ps.iter_mut().skip(desde) {
-                    if let Pieza::Texto { ri: r, extra, .. } = p
+                    if let Pieza::Texto { ri: r, extra, texto, .. } = p
                         && *r == ri
+                        && !ucx_modelo::bidi::tiene_rtl(texto)
                     {
                         *extra = (*extra + delta).max(tope.min(*extra));
                     }
                 }
             }
+        }
+        if rtl {
+            return (ps, n);
         }
         let lineas = self.cortes(renglones, &ps, m).len() + 1;
         (ps, lineas.max(n))
@@ -1229,6 +1260,11 @@ impl Escritor<'_> {
         if let Some(c) = t.resaltado {
             let _ = write!(rpr, r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#, hex(c));
         }
+        // Texto de derecha a izquierda: `w:rtl` y el idioma (para que Word le dé forma y escoja
+        // la letra de escritura compleja).
+        if let Some(lang) = idioma_rtl(texto) {
+            let _ = write!(rpr, r#"<w:rtl/><w:lang w:bidi="{lang}"/>"#);
+        }
         let _ = write!(s, r#"<w:r><w:rPr>{rpr}</w:rPr>"#);
         if !texto.is_empty() {
             let _ = write!(s, r#"<w:t xml:space="preserve">{}</w:t>"#, esc(texto));
@@ -1407,21 +1443,25 @@ impl Escritor<'_> {
             self.parrafo_vacio(s);
         }
         let mut imagenes = String::new();
+        // Los párrafos, en orden de lectura: de arriba abajo y, en cada renglón, de izquierda a
+        // derecha, con lo que comparte renglón en un solo marco (con tabulaciones). Así el texto
+        // se lee (y se copia) como en el original: el importe junto a su concepto en un recibo,
+        // no todos los importes al final.
+        let sueltos: Vec<Parrafo> = h.franjas.iter().flat_map(|f| f.bloques.iter().flatten()).filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).flat_map(piezas_exactas).collect();
+        for p in en_orden_de_lectura(sueltos) {
+            let alto_l = p.interlineado.max(tam(&p.renglones[0]));
+            let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
+            self.parrafo(&p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
+            // Word y LibreOffice juntan en un marco los párrafos seguidos con marco: uno vacío
+            // de 0,1 pt entre ellos los mantiene separados.
+            s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
+        }
         for f in &h.franjas {
             for (ci, col) in f.bloques.iter().enumerate() {
                 let c = f.columnas[ci];
                 for b in col {
                     match b {
-                        Bloque::Parrafo(p) => {
-                            for p in piezas_exactas(p) {
-                                let alto_l = p.interlineado.max(tam(&p.renglones[0]));
-                                let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
-                                self.parrafo(&p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
-                                // Word y LibreOffice juntan en un marco los párrafos seguidos con
-                                // marco: uno vacío de 0,1 pt entre ellos los mantiene separados.
-                                s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
-                            }
-                        }
+                        Bloque::Parrafo(_) => {}
                         Bloque::Tabla(t) => {
                             if !self.anclas.is_empty() {
                                 self.parrafo_vacio(s);
@@ -1526,6 +1566,13 @@ impl Escritor<'_> {
 
 /// El margen con que se comprueba si Word parte los renglones como el original (lo que pueden
 /// diferir sus medidas de las nuestras por redondeos).
+/// El idioma de un texto de derecha a izquierda (`he-IL` si lleva hebreo, `ar-SA` si árabe), o
+/// `None` si no lleva letras de esas escrituras.
+fn idioma_rtl(texto: &str) -> Option<&'static str> {
+    let c = texto.chars().find(|c| ucx_modelo::bidi::es_rtl(*c))?;
+    Some(if ('\u{0590}'..='\u{05FF}').contains(&c) || ('\u{FB1D}'..='\u{FB4F}').contains(&c) { "he-IL" } else { "ar-SA" })
+}
+
 fn holgura(ancho: f32) -> f32 {
     0.5 + 0.004 * ancho.max(0.0)
 }
@@ -1537,9 +1584,13 @@ const PARRAFO_MINIMO: &str = r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" 
 /// tamaños muy distintos como la cabecera de un formulario) va en un marco por pieza: así cada
 /// una queda en su sitio sin depender de cómo Word mida las tabulaciones ni del interlineado.
 fn piezas_exactas(p: &Parrafo) -> Vec<Parrafo> {
+    // (Los tramos de un párrafo de derecha a izquierda van en orden lógico: de derecha a
+    // izquierda en la hoja. El hueco entre dos es el que hay entre sus cajas.)
+    let rtl = ucx_modelo::bidi::parrafo_rtl(p);
+    let hueco = |a: &ucx_modelo::Tramo, b: &ucx_modelo::Tramo| if rtl { (b.x - (a.x + a.ancho)).max(a.x - (b.x + b.ancho)) } else { b.x - (a.x + a.ancho) };
     let separado = |r: &Renglon| {
         let t = tam(r);
-        r.tramos.windows(2).any(|w| (w[1].x - (w[0].x + w[0].ancho)).abs() > 1.5 * t)
+        r.tramos.windows(2).any(|w| hueco(&w[0], &w[1]).abs() > 1.5 * t)
     };
     let tams: Vec<f32> = p.renglones.iter().map(tam).collect();
     let mezcla = tams.iter().cloned().fold(0.0, f32::max) > 1.4 * tams.iter().cloned().fold(f32::MAX, f32::min);
@@ -1551,22 +1602,24 @@ fn piezas_exactas(p: &Parrafo) -> Vec<Parrafo> {
         let t = tam(r);
         let mut grupos: Vec<Vec<ucx_modelo::Tramo>> = Vec::new();
         let mut tramos = r.tramos.clone();
-        tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+        if !rtl {
+            tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+        }
         for tr in &tramos {
             match grupos.last_mut() {
-                Some(g) if tr.x - (g.last().unwrap().x + g.last().unwrap().ancho) <= 1.5 * t => g.push(tr.clone()),
+                Some(g) if hueco(g.last().unwrap(), tr) <= 1.5 * t => g.push(tr.clone()),
                 _ => grupos.push(vec![tr.clone()]),
             }
         }
         for g in grupos {
-            let x0 = g[0].x;
+            let x0 = g.iter().map(|t| t.x).fold(f32::MAX, f32::min);
             let x1 = g.iter().map(|t| t.x + t.ancho).fold(f32::MIN, f32::max);
             let tg = g.iter().map(|t| t.letra.tam).fold(0.0, f32::max).max(1.0);
             let ren = Renglon { base: r.base, caja: Rect::nuevo(x0, r.base - tg * 0.8, x1 - x0, tg), tramos: g };
             out.push(Parrafo {
                 caja: ren.caja,
                 renglones: vec![ren],
-                alineacion: Alineacion::Izquierda,
+                alineacion: if rtl { Alineacion::Derecha } else { Alineacion::Izquierda },
                 sangria: 0.0,
                 sangria_primera: 0.0,
                 sangria_derecha: 0.0,
@@ -1578,6 +1631,109 @@ fn piezas_exactas(p: &Parrafo) -> Vec<Parrafo> {
                 fondo: None,
             });
         }
+    }
+    out
+}
+
+/// Los párrafos de una hoja exacta en orden de lectura. Un párrafo de varios renglones que
+/// comparte línea base con otro (la columna de conceptos de un recibo junto a la de importes) se
+/// parte en renglones; los renglones sueltos de una misma línea base (y letra parecida, sin
+/// pisarse) van en un solo párrafo, con una tabulación donde empieza cada pieza; y todo se
+/// ordena de arriba abajo y de izquierda a derecha.
+fn en_orden_de_lectura(ps: Vec<Parrafo>) -> Vec<Parrafo> {
+    let bases: Vec<Vec<f32>> = ps.iter().map(|p| p.renglones.iter().map(|r| r.base).collect()).collect();
+    let comparte = |i: usize, b: f32| bases.iter().enumerate().any(|(j, v)| j != i && v.iter().any(|x| (x - b).abs() < 1.0));
+    // 1. Partir los párrafos de varios renglones que comparten renglón con otro.
+    let mut uno: Vec<Parrafo> = Vec::new();
+    for (i, p) in ps.into_iter().enumerate() {
+        let rtl = ucx_modelo::bidi::parrafo_rtl(&p);
+        if p.renglones.len() > 1 && !rtl && p.renglones.iter().any(|r| comparte(i, r.base)) {
+            for r in &p.renglones {
+                let tg = tam(r);
+                uno.push(Parrafo {
+                    caja: Rect::nuevo(r.caja.x, r.base - tg * 0.8, r.caja.ancho, tg),
+                    renglones: vec![r.clone()],
+                    alineacion: Alineacion::Izquierda,
+                    sangria: 0.0,
+                    sangria_primera: 0.0,
+                    sangria_derecha: 0.0,
+                    antes: 0.0,
+                    interlineado: p.interlineado,
+                    titulo: None,
+                    lista: None,
+                    tabulaciones: Vec::new(),
+                    fondo: None,
+                });
+            }
+        } else {
+            uno.push(p);
+        }
+    }
+    // 2. Juntar los de un renglón con la misma línea base.
+    let simple = |p: &Parrafo| p.renglones.len() == 1 && p.lista.is_none() && p.titulo.is_none() && p.fondo.is_none() && !ucx_modelo::bidi::parrafo_rtl(p);
+    uno.sort_by(|a, b| a.renglones[0].base.total_cmp(&b.renglones[0].base).then(a.caja.x.total_cmp(&b.caja.x)));
+    let mut out: Vec<Parrafo> = Vec::new();
+    let mut usado = vec![false; uno.len()];
+    for i in 0..uno.len() {
+        if usado[i] {
+            continue;
+        }
+        usado[i] = true;
+        let mut p = uno[i].clone();
+        if simple(&p) {
+            let base = p.renglones[0].base;
+            let t0 = tam(&p.renglones[0]);
+            let mut grupo: Vec<usize> = vec![i];
+            for j in i + 1..uno.len() {
+                let q = &uno[j];
+                if q.renglones[0].base - base > 1.0 {
+                    break;
+                }
+                let tq = tam(&q.renglones[0]);
+                // (Solo con un hueco grande entre piezas: con la letra de Word el texto de antes
+                // de una tabulación cercana podría pasarla y lo de después se iría lejos.)
+                let lejos = grupo.iter().all(|&k| (q.caja.x - uno[k].caja.derecha()).max(uno[k].caja.x - q.caja.derecha()) > 3.0 * t0.max(tq));
+                if !usado[j] && simple(q) && (q.renglones[0].base - base).abs() < 1.0 && t0.max(tq) < 1.3 * t0.min(tq) && lejos {
+                    grupo.push(j);
+                }
+            }
+            if grupo.len() > 1 {
+                grupo.sort_by(|&a, &b| uno[a].caja.x.total_cmp(&uno[b].caja.x));
+                let primero = &uno[grupo[0]];
+                let mut r = primero.renglones[0].clone();
+                let mut tabs = Vec::new();
+                let x0 = primero.caja.x;
+                for &k in &grupo[1..] {
+                    usado[k] = true;
+                    let q = &uno[k];
+                    let mut tramos = q.renglones[0].tramos.clone();
+                    // Con tabulación (relativa al marco: su sangría es cero).
+                    tabs.push(q.caja.x - x0);
+                    r.tramos.append(&mut tramos);
+                    let x1 = r.caja.derecha().max(q.caja.derecha());
+                    r.caja.ancho = x1 - r.caja.x;
+                    let y0 = r.caja.y.min(q.renglones[0].caja.y);
+                    r.caja.alto = r.caja.abajo().max(q.renglones[0].caja.abajo()) - y0;
+                    r.caja.y = y0;
+                }
+                let caja = Rect::nuevo(x0, p.caja.y.min(r.caja.y), r.caja.derecha() - x0, p.caja.alto.max(r.caja.alto));
+                p = Parrafo {
+                    caja,
+                    renglones: vec![r],
+                    alineacion: Alineacion::Izquierda,
+                    sangria: 0.0,
+                    sangria_primera: 0.0,
+                    sangria_derecha: 0.0,
+                    antes: 0.0,
+                    interlineado: p.interlineado,
+                    titulo: None,
+                    lista: None,
+                    tabulaciones: tabs,
+                    fondo: None,
+                };
+            }
+        }
+        out.push(p);
     }
     out
 }

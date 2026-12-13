@@ -568,6 +568,22 @@ fn tramos_de(l: &Linea, frags: &[Frag], lib: &Libreria) -> Vec<Run> {
     v
 }
 
+/// Los tramos de un renglón (en orden visual, como se leen del PDF) en orden lógico, si llevan
+/// texto de derecha a izquierda o el cuadro lo es.
+fn en_orden_logico(v: Vec<Run>, rtl: bool) -> Vec<Run> {
+    if !rtl && !v.iter().any(|r| ucx_modelo::bidi::tiene_rtl(&r.texto)) {
+        return v;
+    }
+    let piezas: Vec<&str> = v.iter().map(|r| r.texto.as_str()).collect();
+    ucx_modelo::bidi::visual_a_logico(&piezas, rtl)
+        .into_iter()
+        .map(|(i, texto)| {
+            let r = &v[i];
+            Run { f: r.f.clone(), texto, x0: r.x0, x1: r.x1 }
+        })
+        .collect()
+}
+
 /// Los trozos de un tramo con su interletrado. Si el tramo es más ancho de lo natural porque
 /// estaba justificado (sobra más de un punto, más de 0,05 pt por letra y más de 0,05 em por
 /// espacio), lo que sobra va solo a los
@@ -579,6 +595,10 @@ fn repartir(r: &Run, lib: &Libreria) -> Vec<(String, i32)> {
     let espacios = r.texto.trim_end().chars().filter(|c| *c == ' ').count();
     let natural = lib.ancho(&r.texto, &r.f.letra());
     let sobra = (r.x1 - r.x0) - natural;
+    // (Un trozo de derecha a izquierda no se estira: sus letras van unidas.)
+    if ucx_modelo::bidi::tiene_rtl(&r.texto) {
+        return vec![(r.texto.clone(), 0)];
+    }
     if n == 0 || espacios == 0 || sobra < 1.0 || sobra / (n as f32) < 0.05 || sobra / (espacios as f32) < 0.05 * r.f.tam {
         return vec![(r.texto.clone(), interletrado(r, lib))];
     }
@@ -741,7 +761,12 @@ impl<'a> Diapositiva<'a> {
         // Alineación: todas las izquierdas iguales → izquierda; si no, centros iguales → centro;
         // derechas iguales → derecha; si no, izquierda con sangrías.
         let igual = |f: &dyn Fn(&Linea) -> f32, tol: f32| ls.iter().all(|l| (f(l) - f(ls[0])).abs() < tol);
-        let alin = if n == 1 || igual(&|l| l.x0, 1.5) {
+        // De derecha a izquierda (árabe, hebreo): párrafos con `rtl="1"`, pegados a la derecha.
+        let texto_cuadro: String = ls.iter().flat_map(|l| l.frags.iter().map(|&f| frags[f].t.texto.as_str())).collect();
+        let rtl = ucx_modelo::bidi::es_texto_rtl(&texto_cuadro);
+        let alin = if rtl && (n == 1 || igual(&|l| l.x1, 1.5)) {
+            Alineacion::Derecha
+        } else if n == 1 || igual(&|l| l.x0, 1.5) {
             Alineacion::Izquierda
         } else if igual(&|l| (l.x0 + l.x1) / 2.0, 2.0) {
             Alineacion::Centro
@@ -842,6 +867,9 @@ impl<'a> Diapositiva<'a> {
             } else {
                 cuerpo.push_str(r#" marL="0" indent="0""#);
             }
+            if rtl {
+                cuerpo.push_str(r#" rtl="1""#);
+            }
             let _ = write!(cuerpo, r#" algn="{algn}"><a:lnSpc><a:spcPts val="{}"/></a:lnSpc>"#, spc_pts(pasos[k]));
             let antes = if k > 0 {
                 let dy = ls[p.desde].base - ls[p.desde - 1].base;
@@ -858,7 +886,7 @@ impl<'a> Diapositiva<'a> {
                     let rpr = self.rpr(&Formato { enlace: None, ..f }, 0, "a:rPr");
                     let _ = write!(cuerpo, "<a:br>{rpr}</a:br>");
                 }
-                for r in tramos_de(ls[i], frags, self.lib) {
+                for r in en_orden_logico(tramos_de(ls[i], frags, self.lib), rtl) {
                     for (texto, spc) in repartir(&r, self.lib) {
                         let rpr = self.rpr(&r.f, spc, "a:rPr");
                         let _ = write!(cuerpo, "<a:r>{rpr}<a:t>{}</a:t></a:r>", esc(&texto));

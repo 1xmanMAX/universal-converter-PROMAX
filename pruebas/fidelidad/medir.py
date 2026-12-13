@@ -16,7 +16,7 @@ Opciones de medición:
 
 Ver LEEME.md para la definición de cada métrica.
 """
-import argparse, html, json, os, re, shutil, statistics, subprocess, sys, time, unicodedata, zipfile
+import argparse, datetime, html, json, os, re, shutil, statistics, subprocess, sys, time, unicodedata, zipfile
 from collections import Counter
 from multiprocessing import Pool
 
@@ -279,9 +279,74 @@ def estructura_pptx(ruta):
     return {"diapositivas": len(p), "imagenes": c(r"<p:pic>"), "formas": c(r"<p:sp>"), "tablas": c(r"<a:tbl>"), "graficos": c(r"chart")}
 
 
+FORMATOS_INTEGRADOS = {1: "0", 2: "0.00", 3: "#,##0", 4: "#,##0.00", 9: "0%", 10: "0.00%", 11: "0.00E+00", 14: "mm-dd-yy",
+                       15: "d-mmm-yy", 16: "d-mmm", 17: "mmm-yy", 20: "h:mm", 21: "h:mm:ss", 22: "m/d/yy h:mm",
+                       37: "#,##0 ;(#,##0)", 38: "#,##0 ;(#,##0)", 39: "#,##0.00;(#,##0.00)", 40: "#,##0.00;(#,##0.00)", 49: "@"}
+
+
+def formatos_xlsx(ruta):
+    """El código de formato de número de cada estilo de celda (índice de `cellXfs`)."""
+    est = leer_zip(ruta, r"xl/styles\.xml").get("xl/styles.xml", "")
+    propios = {int(m.group(1)): html.unescape(m.group(2)) for m in re.finditer(r'<numFmt\b[^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)"', est)}
+    xfs = re.search(r"<cellXfs\b[^>]*>(.*?)</cellXfs>", est, re.S)
+    out = []
+    for m in re.finditer(r"<xf\b([^>]*)", xfs.group(1) if xfs else ""):
+        n = re.search(r'numFmtId="(\d+)"', m.group(1))
+        i = int(n.group(1)) if n else 0
+        out.append(propios.get(i) or FORMATOS_INTEGRADOS.get(i) or "General")
+    return out
+
+
+def numero_con_formato(v, codigo):
+    """El texto que muestra Excel para el número `v` con el formato `codigo` (lo más común:
+    miles, decimales, porcentaje, moneda entre comillas, negativos entre paréntesis, fechas)."""
+    if not codigo or codigo in ("General", "@"):
+        return ("%.10g" % v) if abs(v) < 1e15 else repr(v)
+    secciones = re.split(r";(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", codigo)
+    sec = secciones[1] if v < 0 and len(secciones) > 1 else secciones[0]
+    signo = "-" if v < 0 and len(secciones) == 1 else ""
+    sec = re.sub(r"\[\$([^\]-]*)(?:-[^\]]*)?\]", lambda m: '"' + m.group(1) + '"', sec)
+    sec = re.sub(r"\[[^\]]*\]", "", sec)
+    sin_lit = re.sub(r'"[^"]*"|\\.', "", sec)
+    if re.search(r"[dmyhs]", sin_lit, re.I) and not re.search(r"[0#]", sin_lit):
+        try:
+            f = datetime.datetime(1899, 12, 30) + datetime.timedelta(days=float(v))
+        except Exception:
+            return str(v)
+        trad = [("yyyy", "%Y"), ("yy", "%y"), ("mmmm", "%B"), ("mmm", "%b"), ("mm", "%m"), ("m", "%-m"), ("dddd", "%A"),
+                ("ddd", "%a"), ("dd", "%d"), ("d", "%-d"), ("hh", "%H"), ("h", "%-H"), ("ss", "%S")]
+        out, i, t = "", 0, sec.replace('"', "")
+        while i < len(t):
+            for k, pf in trad:
+                if t[i:i + len(k)].lower() == k:
+                    out += f.strftime(pf)
+                    i += len(k)
+                    break
+            else:
+                out += t[i]
+                i += 1
+        return out
+    m = re.search(r"[#0?][#0?,]*(?:\.[0?#]+)?%?", sin_lit)
+    if not m:
+        return str(v)
+    patron = m.group(0)
+    x = abs(v) * (100 if "%" in sec else 1)
+    dec = len(patron.split(".")[1].rstrip("%")) if "." in patron else 0
+    num = f"{x:,.{dec}f}" if "," in patron else f"{x:.{dec}f}"
+    # El patrón en el código original (con sus literales alrededor).
+    lit = lambda t: re.sub(r'"([^"]*)"|\\(.)', lambda q: q.group(1) if q.group(1) is not None else q.group(2), t)
+    m2 = re.search(r"[#0?][#0?,]*(?:\.[0?#]+)?", sec)
+    a, b = (m2.start(), m2.end()) if m2 else (0, 0)
+    return signo + lit(sec[:a]) + num + lit(sec[b:])
+
+
 def texto_xlsx(ruta):
     z = leer_zip(ruta, r"xl/(sharedStrings|worksheets/sheet\d+)\.xml")
     comp = re.findall(r"<t[^>]*>([^<]*)</t>", z.get("xl/sharedStrings.xml", ""))
+    try:
+        formatos = formatos_xlsx(ruta)
+    except Exception:
+        formatos = []
     hojas = [v for k, v in z.items() if "worksheets" in k]
     celdas, txt = 0, []
     for h in hojas:
@@ -298,7 +363,14 @@ def texto_xlsx(ruta):
             elif t:
                 txt += t
             elif v:
-                txt.append(v.group(1))
+                # Un número se compara como se ve (con su formato: «3,765.00», «12%»), no como
+                # se guarda («3765»).
+                est = re.search(r'\bs="(\d+)"', m.group(1))
+                codigo = formatos[int(est.group(1))] if est and int(est.group(1)) < len(formatos) else "General"
+                try:
+                    txt.append(numero_con_formato(float(v.group(1)), codigo) if not tipo or tipo.group(1) == "n" else v.group(1))
+                except (ValueError, OverflowError):
+                    txt.append(v.group(1))
             else:
                 continue
             celdas += 1

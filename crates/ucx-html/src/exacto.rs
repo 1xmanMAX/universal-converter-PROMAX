@@ -341,12 +341,20 @@ impl<'l> Escritor<'l> {
     }
 
     fn texto(&mut self, o: &mut String, t: &Texto) {
-        let contenido: std::borrow::Cow<str> = match t.campo {
+        let mut contenido: std::borrow::Cow<str> = match t.campo {
             Some(Campo::TotalPaginas) => self.total.to_string().into(),
             _ => ucx_fuentes::sin_pua(&t.texto),
         };
         if contenido.trim().is_empty() && t.subrayado.is_none() {
             return;
+        }
+        // Árabe o hebreo: el texto del PDF viene en orden visual; el navegador lo pinta con el
+        // algoritmo bidireccional, así que va en orden lógico (con base de izquierda a derecha:
+        // pintado desde `x`, queda como en el original) y sin partir por caras (las letras van
+        // unidas; el navegador escoge una letra que las tenga).
+        let rtl = ucx_modelo::bidi::tiene_rtl(&contenido);
+        if rtl {
+            contenido = ucx_modelo::bidi::texto_a_logico(&contenido, false).into();
         }
         let tam = t.letra.tam.max(0.1);
         let eleccion = self.lib.elegir(&t.letra);
@@ -384,7 +392,7 @@ impl<'l> Escritor<'l> {
         } else {
             String::new()
         };
-        let trozos = if eleccion.cara == usize::MAX { vec![(usize::MAX, 0, contenido.len())] } else { self.lib.trozos(&contenido, &t.letra) };
+        let trozos = if eleccion.cara == usize::MAX || rtl { vec![(usize::MAX, 0, contenido.len())] } else { self.lib.trozos(&contenido, &t.letra) };
         let mut x = t.x;
         for (cara, desde, hasta) in trozos {
             let i0 = chars.partition_point(|(b, _)| *b < desde);

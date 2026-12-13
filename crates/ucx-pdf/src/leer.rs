@@ -403,7 +403,18 @@ impl Recolector {
                         }
                         if seguir {
                             t.texto.push_str(&g.c);
-                            *fin += avance.max(0.0) + g.ancho;
+                            // El final: donde acaba este glifo. (No se acumulan los avances: con
+                            // un espaciado entre letras negativo, `Tc`, que no se ve aquí, cada
+                            // glifo empieza algo antes de donde acaba el anterior según su ancho,
+                            // y sumando se iría comiendo los espacios entre palabras: «PARASER».
+                            // Un acento o una marca estrecha que vuelve sobre su letra no lo
+                            // retrasa.)
+                            let lim = std::env::var("UCX_T1").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.35);
+                            if g.ancho >= 0.25 * g.tam && avance < 0.0 && avance > -lim * g.tam {
+                                *fin += avance + g.ancho;
+                            } else {
+                                *fin += avance.max(0.0) + g.ancho;
+                            }
                             if !g.c.trim().is_empty() {
                                 *util = *fin;
                             }
@@ -779,8 +790,21 @@ fn normalizar(s: &str) -> String {
             '\u{F020}'..='\u{F0FF}' => o.push(ucx_fuentes::simbolo(c)),
             '\u{F8E5}'..='\u{F8FF}' => o.push(pieza_adobe(c)),
             '\u{0000}'..='\u{0008}' => {}
+            // Formas de presentación árabes (la letra ya en su forma inicial, media, final o
+            // ligada): a sus letras de base, para que Word, LibreOffice o el navegador les den
+            // forma (y se busquen).
+            '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}' => {
+                use unicode_normalization::UnicodeNormalization;
+                o.extend(std::iter::once(c).nfkc());
+            }
             c => o.push(c),
         }
+    }
+    // Un glifo de varias letras de derecha a izquierda (la ligadura لا) va con ellas en orden
+    // lógico, pero el texto del PDF se lee en orden visual: se invierten (el análisis lo pone
+    // todo en orden lógico al final).
+    if o.chars().count() > 1 && ucx_modelo::bidi::tiene_rtl(&o) {
+        return ucx_modelo::bidi::invertir_grupos(&o);
     }
     o
 }

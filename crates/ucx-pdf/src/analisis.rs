@@ -38,6 +38,10 @@ pub fn analizar(h: &Hojas) -> Documento {
     let cuerpo = tam_del_cuerpo(&h.paginas);
     let mut hojas: Vec<HojaFlujo> = h.paginas.iter().map(|p| analizar_hoja(p, cuerpo)).collect();
     titulos(&mut hojas, cuerpo);
+    // El texto de derecha a izquierda, que se lee del PDF en orden visual, al orden lógico.
+    for h in &mut hojas {
+        ucx_modelo::bidi::hoja_a_logico(h);
+    }
     Documento { hojas, recursos: h.recursos.clone(), meta: h.meta.clone(), origen: h.origen }
 }
 
@@ -1451,6 +1455,63 @@ fn figuras(r: &Recogido, segs: &[Seg], crudas: &[TablaCruda], hoja: (f32, f32), 
     out
 }
 
+/// Las marquitas de las casillas de un carácter: renglones hechos solo de «I» (o «|») sueltos y
+/// separados (cuatro o más), sobre una raya horizontal (el fondo de la caja) que los abarca. Salen
+/// de los tramos y van, con su texto tal cual, como dibujos en su sitio.
+fn marcas_de_casillas(r: &mut Recogido, segs: &[Seg]) -> Vec<Dibujo> {
+    let es_marca = |t: &Tramo| {
+        let s = t.texto.trim();
+        !s.is_empty() && s.chars().all(|c| matches!(c, 'I' | '|' | '¦' | ' '))
+    };
+    if r.textos.len() != r.tramos.len() {
+        return Vec::new();
+    }
+    let candidatos: Vec<usize> = (0..r.tramos.len()).filter(|&i| es_marca(&r.tramos[i].0)).collect();
+    let mut fuera = vec![false; r.tramos.len()];
+    let mut out = Vec::new();
+    let mut hecho = vec![false; r.tramos.len()];
+    for &i in &candidatos {
+        if hecho[i] {
+            continue;
+        }
+        let (t, base) = (&r.tramos[i].0, r.tramos[i].1);
+        let tam = t.letra.tam.max(1.0);
+        let grupo: Vec<usize> = candidatos.iter().copied().filter(|&j| !hecho[j] && (r.tramos[j].1 - base).abs() < 1.0).collect();
+        for &j in &grupo {
+            hecho[j] = true;
+        }
+        let marcas: usize = grupo.iter().map(|&j| r.tramos[j].0.texto.chars().filter(|c| !c.is_whitespace()).count()).sum();
+        let x0 = grupo.iter().map(|&j| r.tramos[j].0.x).fold(f32::MAX, f32::min);
+        let x1 = grupo.iter().map(|&j| r.tramos[j].0.x + r.tramos[j].0.ancho).fold(f32::MIN, f32::max);
+        // Separadas: de media más de una letra entre marca y marca.
+        let separadas = marcas >= 4 && (x1 - x0) / (marcas as f32) > 0.8 * tam;
+        // Sobre (o casi) una raya horizontal que las abarca: el fondo de la caja.
+        let con_caja = segs.iter().any(|s| s.h && s.pos > base - 0.5 * tam && s.pos < base + 0.6 * tam && s.a <= x0 + 1.0 && s.b >= x1 - 1.0);
+        if !(separadas && con_caja) {
+            continue;
+        }
+        let els: Vec<Elemento> = grupo.iter().map(|&j| Elemento::Texto(r.textos[j].clone())).collect();
+        let caja = Rect::nuevo(x0, base - tam, x1 - x0, tam * 1.2);
+        for &j in &grupo {
+            fuera[j] = true;
+        }
+        out.push(Dibujo { caja, elementos: els });
+    }
+    if !out.is_empty() {
+        let mut k = 0;
+        r.tramos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
+        let mut k = 0;
+        r.textos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
+    }
+    out
+}
+
 fn union(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
@@ -1486,6 +1547,17 @@ fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
             j += 1;
         }
         let mut marca = vec![false; n];
+        // Un renglón centrado en la hoja de una sola pieza (el título, los autores, el correo
+        // de la primera hoja de un artículo) cruza el canal sin ser de ninguna columna: no lo
+        // tapa. (Sin esto, en la primera hoja de BERT el canal no se ve y los renglones de las
+        // dos columnas se juntan.)
+        let (g0, g1) = (bases[i..j].iter().map(|b| b.1).fold(f32::MAX, f32::min), bases[i..j].iter().map(|b| b.2).fold(f32::MIN, f32::max));
+        let ocupado: f32 = bases[i..j].iter().map(|b| b.2 - b.1).sum();
+        let centrado = ((g0 + g1) / 2.0 - ancho / 2.0).abs() < 0.05 * ancho && ocupado > 0.9 * (g1 - g0) && g0 > 0.1 * ancho && g1 < 0.9 * ancho;
+        if centrado {
+            i = j;
+            continue;
+        }
         for &(_, x0, x1) in &bases[i..j] {
             let (a, b) = (x0.max(0.0) as usize, (x1.max(0.0) as usize).min(n - 1));
             for m in marca.iter_mut().take(b + 1).skip(a) {
@@ -1503,6 +1575,11 @@ fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
     }
     let vacio = (lineas / 20).max(2);
     let lleno = lineas * 3 / 10;
+    if std::env::var_os("UCX_DEPURAR_CANALES").is_some() {
+        let (a, b) = ((ancho * 0.25) as usize, ((ancho * 0.75) as usize).min(n - 1));
+        let min = (a..b).min_by_key(|&x| cubre[x]).unwrap_or(a);
+        eprintln!("canales: {lineas} renglones, vacío ≤ {vacio}, lleno ≥ {lleno}; mínimo {} en x={min}", cubre[min]);
+    }
     let mut out = Vec::new();
     let mut x = (ancho * 0.25) as usize;
     let fin = ((ancho * 0.75) as usize).min(n - 1);
@@ -1940,6 +2017,56 @@ fn rotulo_de_lista(texto: &str) -> Option<(String, bool)> {
 
 /// Parte un bloque en párrafos y mide cada uno respecto a su columna `(izq, der)`.
 fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
+    // Un bloque de derecha a izquierda (árabe, hebreo) se parte y se mide como su imagen en el
+    // espejo: allí sus renglones empiezan a la izquierda y acaban en bandera a la derecha.
+    if renglones_rtl(&b.renglones) {
+        let espejo = BloqueTexto { renglones: b.renglones.iter().map(renglon_en_espejo).collect(), objeto: None };
+        return parrafos_ltr(&espejo, (-col.1, -col.0), true).into_iter().map(parrafo_en_espejo).collect();
+    }
+    parrafos_ltr(b, col, false)
+}
+
+/// ¿Es de derecha a izquierda un grupo de renglones? (La mayoría de sus letras fuertes.)
+fn renglones_rtl<'a>(rs: impl IntoIterator<Item = &'a Renglon>) -> bool {
+    let (mut r, mut l) = (0usize, 0usize);
+    for t in rs.into_iter().flat_map(|x| &x.tramos) {
+        for c in t.texto.chars() {
+            if ucx_modelo::bidi::es_rtl(c) {
+                r += 1;
+            } else if ucx_modelo::bidi::es_ltr(c) {
+                l += 1;
+            }
+        }
+    }
+    r > l
+}
+
+/// Un renglón reflejado en el espejo (x → −x). Sus tramos siguen en el mismo orden (el visual).
+fn renglon_en_espejo(r: &Renglon) -> Renglon {
+    let mut r = r.clone();
+    r.caja.x = -(r.caja.x + r.caja.ancho);
+    for t in &mut r.tramos {
+        t.x = -(t.x + t.ancho);
+    }
+    r
+}
+
+/// Un párrafo medido en el espejo, de vuelta a la hoja: la alineación izquierda (el comienzo) es
+/// la derecha. Las sangrías quedan contadas desde el comienzo del renglón (la derecha):
+/// `sangria` y `sangria_primera` desde la derecha, `sangria_derecha` es la de la izquierda.
+fn parrafo_en_espejo(mut p: Parrafo) -> Parrafo {
+    p.caja.x = -(p.caja.x + p.caja.ancho);
+    p.renglones = p.renglones.iter().map(renglon_en_espejo).collect();
+    p.alineacion = match p.alineacion {
+        Alineacion::Izquierda => Alineacion::Derecha,
+        Alineacion::Derecha => Alineacion::Izquierda,
+        a => a,
+    };
+    p.tabulaciones.clear();
+    p
+}
+
+fn parrafos_ltr(b: &BloqueTexto, col: (f32, f32), rtl: bool) -> Vec<Parrafo> {
     let rs = &b.renglones;
     if rs.is_empty() {
         return Vec::new();
@@ -1962,9 +2089,9 @@ fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
             let cambia_letra = (tam_renglon(p) - tam).abs() > 0.12 * tam || negrita_toda(p) != negrita_toda(r) && (negrita_toda(p) || negrita_toda(r)) && r.texto().len() < 120;
             // El renglón anterior es corto si la primera palabra de este cabía tras él: ahí
             // acababa un párrafo (vale para texto justificado y para el que va en bandera).
-            let corto = p.caja.derecha() + ancho_primera_palabra(r) + 0.25 * tam < der_b - 1.0;
+            let corto = p.caja.derecha() + ancho_primera_palabra(r, rtl) + 0.25 * tam < der_b - 1.0;
             let sangrado = r.caja.x > izq_b + 0.8 * tam && (i + 1 >= rs.len() || (rs[i + 1].caja.x - izq_b).abs() < 2.0);
-            let lista = rotulo_de_lista(&r.texto()).is_some();
+            let lista = !rtl && rotulo_de_lista(&r.texto()).is_some();
             hueco || cambia_letra || lista || sangrado && corto || corto && (r.caja.x - izq_b).abs() < 2.0 && rotulo_de_lista(&p.texto()).is_none() && (p.caja.x - izq_b).abs() < 2.0
         };
         if nuevo {
@@ -1974,15 +2101,17 @@ fn parrafos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
     }
     // Un renglón que sigue a uno de lista con la misma sangría que el texto de la lista es su
     // continuación (ya quedó junto: «corto» no lo separa si el anterior era de lista).
-    grupos.into_iter().map(|g| medir_parrafo(&g, col, tipico)).collect()
+    grupos.into_iter().map(|g| medir_parrafo_ltr(&g, col, tipico, rtl)).collect()
 }
 
-/// Lo que mide la primera palabra de un renglón (en proporción a las letras de su tramo).
-fn ancho_primera_palabra(r: &Renglon) -> f32 {
-    let Some(t) = r.tramos.first() else { return 0.0 };
-    let texto = t.texto.trim_start();
+/// Lo que mide la primera palabra de un renglón (en proporción a las letras de su tramo). En uno
+/// de derecha a izquierda (en orden visual) la primera palabra es la de más a la derecha.
+fn ancho_primera_palabra(r: &Renglon, rtl: bool) -> f32 {
+    let t = if rtl { r.tramos.last() } else { r.tramos.first() };
+    let Some(t) = t else { return 0.0 };
+    let texto = if rtl { t.texto.trim_end() } else { t.texto.trim_start() };
     let n = texto.chars().count().max(1);
-    let palabra = texto.split(' ').next().unwrap_or("").chars().count();
+    let palabra = if rtl { texto.rsplit(' ').next() } else { texto.split(' ').next() }.unwrap_or("").chars().count();
     t.ancho * palabra as f32 / n as f32
 }
 
@@ -1991,6 +2120,14 @@ fn negrita_toda(r: &Renglon) -> bool {
 }
 
 fn medir_parrafo(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>) -> Parrafo {
+    if renglones_rtl(g.iter().copied()) {
+        let espejo: Vec<Renglon> = g.iter().map(|r| renglon_en_espejo(r)).collect();
+        return parrafo_en_espejo(medir_parrafo_ltr(&espejo.iter().collect::<Vec<_>>(), (-col.1, -col.0), tipico, true));
+    }
+    medir_parrafo_ltr(g, col, tipico, false)
+}
+
+fn medir_parrafo_ltr(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>, rtl: bool) -> Parrafo {
     let tam = g.iter().map(|r| tam_renglon(r)).fold(0.0, f32::max);
     let x0s: Vec<f32> = g.iter().map(|r| r.caja.x).collect();
     let x1s: Vec<f32> = g.iter().map(|r| r.caja.derecha()).collect();
@@ -2008,6 +2145,10 @@ fn medir_parrafo(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>) -> Parraf
         } else if disp(&centros) < 3.0 && !izq_igual {
             Alineacion::Centro
         } else if disp(&x1s) < 2.0 && !izq_igual {
+            Alineacion::Derecha
+        } else if rtl && g.len() == 2 && disp(&x1s) < 2.0 && x0s[1] > x0s[0] + 2.0 * tam {
+            // (De derecha a izquierda, en el espejo: dos renglones que acaban igual y el segundo
+            // más corto van alineados al final, no con sangría francesa.)
             Alineacion::Derecha
         } else {
             Alineacion::Izquierda
@@ -2032,7 +2173,7 @@ fn medir_parrafo(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>) -> Parraf
     let mut renglones: Vec<Renglon> = g.iter().map(|r| (*r).clone()).collect();
     let mut lista = None;
     let primero = renglones[0].texto();
-    if let Some((rotulo, numerada)) = rotulo_de_lista(&primero) {
+    if let Some((rotulo, numerada)) = rotulo_de_lista(&primero).filter(|_| !rtl) {
         // El color del rótulo: el de su tramo (una viñeta dibujada de color lo conserva).
         let color = renglones[0].tramos.iter().find(|t| !t.texto.trim().is_empty()).filter(|t| t.texto.trim_start().starts_with(rotulo.as_str())).map(|t| t.color);
         lista = Some(Lista { numerada, nivel: 0, rotulo: rotulo.clone(), color, tam: None, sube: 0.0 });
@@ -2296,11 +2437,16 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     }
     let mut segs: Vec<Seg> = segs.into_iter().zip(usados).filter(|(_, u)| !u).map(|(s, _)| s).collect();
 
+    // 1b. Las casillas de un carácter de un formulario (el RUC, una fecha: una caja con
+    //     marquitas «I» abajo, una por letra) se pintan en su sitio, como un dibujo: en el
+    //     flujo, las marquitas acabarían sueltas y fuera de su caja.
+    let marcas = if std::env::var_os("UCX_T2").is_none() { marcas_de_casillas(&mut r, &segs) } else { Vec::new() };
+
     // 2. Tablas con líneas y figuras (una gráfica con su rejilla y sus rótulos va entera como
     //    un dibujo; su rejilla no es una tabla), y el texto que cae en las celdas.
     let mut crudas = tablas_con_lineas(&segs);
     let figs = figuras(&r, &segs, &crudas, (p.ancho, p.alto), cuerpo);
-    let mut dibujos_figura: Vec<Dibujo> = Vec::new();
+    let mut dibujos_figura: Vec<Dibujo> = marcas;
     if !figs.is_empty() {
         let mut fuera = (vec![false; r.dibujos.len()], vec![false; segs.len()], vec![false; r.fondos.len()], vec![false; r.imagenes.len()], vec![false; r.tramos.len()], vec![false; crudas.len()]);
         for f in &figs {
@@ -2693,8 +2839,14 @@ fn parrafos_sueltos(b: &BloqueTexto, col: (f32, f32)) -> Vec<Parrafo> {
     let mut anterior: Option<f32> = None;
     for r in &b.renglones {
         let mut p = medir_parrafo(&[r], col, anterior.map(|a| r.base - a));
-        p.alineacion = Alineacion::Izquierda;
-        p.sangria = (r.caja.x - col.0).max(0.0);
+        if renglones_rtl([r]) {
+            // De derecha a izquierda: va pegado a la derecha (su comienzo), con su sangría.
+            p.alineacion = Alineacion::Derecha;
+            p.sangria = (col.1 - r.caja.derecha()).max(0.0);
+        } else {
+            p.alineacion = Alineacion::Izquierda;
+            p.sangria = (r.caja.x - col.0).max(0.0);
+        }
         p.sangria_primera = 0.0;
         anterior = Some(r.base);
         out.push(p);

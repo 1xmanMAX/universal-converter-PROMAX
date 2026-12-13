@@ -58,6 +58,8 @@ queda como `ok: false` con su `error` y cuenta en la columna `fallos`.
 - **pptx** solo en `diapositivas` (renderizado igual que docx).
 - **xlsx** solo en `hoja_calculo`, `estructura` y documentos cuyas notas mencionan tablas: solo
   texto de celdas (F1) y estructura (hojas, celdas, combinadas). `--todos-los-formatos` lo amplía.
+  Los números se comparan como se ven, con su formato (`3765` con `#,##0.00` es «3,765.00»; `0.12`
+  con `0%`, «12%»; las fechas, con su código), no como se guardan.
 - **html** en todos: texto (sin etiquetas) contra el original; no se mide lo visual.
 
 ## Métricas

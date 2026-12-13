@@ -20,6 +20,8 @@
 //!   partir de las hojas y conserva las medidas exactas (márgenes, sangrías, espacios, tabulaciones)
 //!   para que el resultado editable se vea igual que el original.
 
+pub mod bidi;
+
 use std::sync::Arc;
 
 pub use pixpin_office::pagina::{

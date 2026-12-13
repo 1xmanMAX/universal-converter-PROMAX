@@ -29,6 +29,8 @@ done
 python3 pruebas/corpus/hacer_formas.py "$dest/formas_vectoriales.pdf"
 # Una tabla de datos densa (rayas cada 5 filas, columnas sombreadas): tabla de Word en flujo.
 python3 pruebas/corpus/hacer_tabla_densa.py "$dest/tabla_densa.pdf"
+# Árabe y hebreo (orden visual de LibreOffice): orden lógico y w:bidi.
+python3 pruebas/corpus/hacer_rtl.py "$dest/rtl_arabe_hebreo.pdf"
 # Sin la contraseña: debe dar Err, no pánico.
 cp "$dest/cifrado_aes256_usuario_qa.pdf" "$dest/cifrado_aes256_sin_contrasena.pdf"
 find "$dest" -size +200k -print -delete

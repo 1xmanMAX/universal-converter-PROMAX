@@ -187,14 +187,18 @@ impl Html<'_> {
 
     fn estilo_parrafo(p: &Parrafo) -> String {
         let mut s = String::new();
+        // (En un párrafo de derecha a izquierda, `dir="rtl"`, la sangría es la de la derecha.)
+        let rtl = ucx_modelo::bidi::parrafo_rtl(p);
         match p.alineacion {
             Alineacion::Centro => s.push_str("text-align:center;"),
+            Alineacion::Derecha if rtl => {}
             Alineacion::Derecha => s.push_str("text-align:right;"),
             Alineacion::Justificada => s.push_str("text-align:justify;"),
+            Alineacion::Izquierda if rtl => s.push_str("text-align:left;"),
             Alineacion::Izquierda => {}
         }
         if p.lista.is_none() && p.sangria > 8.0 && p.titulo.is_none() {
-            let _ = write!(s, "margin-left:{}em;", num((p.sangria / 12.0).min(8.0)));
+            let _ = write!(s, "margin-{}:{}em;", if rtl { "right" } else { "left" }, num((p.sangria / 12.0).min(8.0)));
         }
         if p.lista.is_none() && p.sangria_primera > 6.0 {
             let _ = write!(s, "text-indent:{}em;", num((p.sangria_primera / 12.0).min(6.0)));
@@ -215,6 +219,7 @@ impl Html<'_> {
         }
         let estilo = Self::estilo_parrafo(p);
         let estilo = if estilo.is_empty() { String::new() } else { format!(" style=\"{estilo}\"") };
+        let estilo = if ucx_modelo::bidi::parrafo_rtl(p) { format!(" dir=\"rtl\"{estilo}") } else { estilo };
         if let Some(n) = p.titulo {
             let n = n.clamp(1, 6);
             let texto = p.texto();
@@ -363,10 +368,16 @@ impl Html<'_> {
                         let _ = write!(estilo, "border-{lado}:{}px solid {};", num((b.grosor * 96.0 / 72.0).clamp(0.5, 6.0)), color_css(b.color));
                     }
                 }
+                let rtl = celda.parrafos.first().is_some_and(ucx_modelo::bidi::parrafo_rtl);
+                if rtl {
+                    self.o.push_str(" dir=\"rtl\"");
+                }
                 if let Some(a) = celda.parrafos.first().map(|p| p.alineacion) {
                     match a {
                         Alineacion::Centro => estilo.push_str("text-align:center;"),
+                        Alineacion::Derecha if rtl => {}
                         Alineacion::Derecha => estilo.push_str("text-align:right;"),
+                        Alineacion::Izquierda if rtl => estilo.push_str("text-align:left;"),
                         _ => {}
                     }
                 }

@@ -44,6 +44,8 @@ pub struct HojaXlsx {
     pub combinadas: Vec<(u32, u32, u32, u32)>,
     /// Hoja oculta.
     pub oculta: bool,
+    /// Hoja de derecha a izquierda (la columna A a la derecha: árabe, hebreo).
+    pub derecha_a_izquierda: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -725,7 +727,12 @@ fn hoja_xml(h: &HojaXlsx, estilos: &mut Estilos, textos: &mut Textos, activa: bo
     } else {
         let _ = write!(s, r#"<dimension ref="{}:{}"/>"#, referencia(min_f, min_c), referencia(max_f, max_c));
     }
-    let _ = write!(s, r#"<sheetViews><sheetView{} workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>"#, if activa { r#" tabSelected="1""# } else { "" });
+    let _ = write!(
+        s,
+        r#"<sheetViews><sheetView{}{} workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>"#,
+        if h.derecha_a_izquierda { r#" rightToLeft="1""# } else { "" },
+        if activa { r#" tabSelected="1""# } else { "" }
+    );
     // Columnas: ordenadas, sin repetir, y las seguidas con el mismo ancho en un solo `<col>`.
     let mut anchos: Vec<(u32, f32)> = h.anchos.iter().copied().filter(|(c, a)| *c <= MAX_COL && a.is_finite() && *a >= 0.0).collect();
     anchos.sort_by_key(|x| x.0);
@@ -1050,12 +1057,59 @@ pub fn documento_a_libro(d: &Documento) -> Libro {
                 Bloque::Imagen(_) | Bloque::Dibujo(_) => {}
             }
         }
+        if hoja_rtl(h) {
+            en_espejo(&mut hoja);
+        }
         hojas.push(hoja);
     }
     if hojas.is_empty() {
         hojas.push(HojaXlsx { nombre: "Página 1".into(), ..Default::default() });
     }
     Libro { hojas }
+}
+
+/// ¿Es de derecha a izquierda una hoja? (La mayoría de las letras fuertes de sus párrafos y
+/// celdas lo son.)
+fn hoja_rtl(h: &ucx_modelo::HojaFlujo) -> bool {
+    let mut texto = String::new();
+    for b in h.bloques() {
+        match b {
+            Bloque::Parrafo(p) => texto.push_str(&p.texto()),
+            Bloque::Tabla(t) => {
+                for c in &t.celdas {
+                    texto.push_str(&c.texto());
+                }
+            }
+            _ => {}
+        }
+    }
+    ucx_modelo::bidi::es_texto_rtl(&texto)
+}
+
+/// Una hoja de derecha a izquierda: las columnas en el espejo (la de más a la derecha en el
+/// original pasa a ser la A, que Excel pinta a la derecha).
+fn en_espejo(h: &mut HojaXlsx) {
+    let max = h.celdas.iter().map(|c| c.col).chain(h.combinadas.iter().map(|m| m.3)).chain(h.anchos.iter().map(|a| a.0)).max().unwrap_or(0);
+    for c in &mut h.celdas {
+        c.col = max - c.col;
+    }
+    // Una combinada empieza (arriba a la izquierda) en la que era su última columna.
+    let mut inicio: HashMap<(u32, u32), u32> = HashMap::new();
+    for m in &mut h.combinadas {
+        let (c0, c1) = (max - m.3, max - m.1);
+        inicio.insert((m.0, max - m.1), c0);
+        m.1 = c0;
+        m.3 = c1;
+    }
+    for c in &mut h.celdas {
+        if let Some(&c0) = inicio.get(&(c.fila, c.col)) {
+            c.col = c0;
+        }
+    }
+    for a in &mut h.anchos {
+        a.0 = max - a.0;
+    }
+    h.derecha_a_izquierda = true;
 }
 
 /// Las columnas de todas las tablas de una hoja, unidas: cada x de cada tabla cae en una
