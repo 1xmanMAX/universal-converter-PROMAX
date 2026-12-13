@@ -266,15 +266,36 @@ fn dentro_de_ole(bytes: &[u8]) -> Option<Formato> {
         let n = u16s(s);
         bytes.windows(n.len()).any(|w| w == n.as_slice())
     };
-    if tiene("WordDocument") {
+    // Primero MS Project: un .mpp con vínculos de datos lleva dentro el nombre «Workbook» de Excel.
+    if tiene("TBkndTask") {
+        Some(Formato::Mpp)
+    } else if tiene("WordDocument") {
         Some(Formato::Doc)
     } else if tiene("Workbook") || tiene("Book") {
         Some(Formato::Xls)
     } else if tiene("PowerPoint Document") {
         Some(Formato::Ppt)
-    } else if tiene("TBkndTask") || tiene("Props") && tiene("CompObj") && tiene("114") {
+    } else if tiene("Props") && tiene("CompObj") && tiene("114") {
         Some(Formato::Mpp)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// Un `.mpp` con vínculos de datos a Excel lleva también el nombre «Workbook»: sigue siendo un `.mpp`.
+    #[test]
+    fn un_mpp_con_un_libro_dentro_es_mpp() {
+        let u16s = |s: &str| s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+        let mut b = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        b.extend(u16s("Workbook"));
+        b.extend(u16s("TBkndTask"));
+        assert_eq!(Formato::detectar(&b, Some("obra.mpp")), Some(Formato::Mpp));
+        let mut x = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        x.extend(u16s("Workbook"));
+        assert_eq!(Formato::detectar(&x, None), Some(Formato::Xls));
     }
 }

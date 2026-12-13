@@ -1,12 +1,14 @@
 //! **El `.mpp` original de MS Project** (y el `.mpt`): un **archivo compuesto de OLE** (Compound File
 //! Binary) con tablas propias de cada versión de Project (`   114/TBkndTask/…`), cerradas y sin publicar.
-//! Quien las descifró es **MPXJ** (Jon Iles, LGPL-2.1, github.com/joniles/mpxj), que es Java. Así que:
 //!
-//! 1. **El puente a MPXJ**: si hay Java (`UCX_JAVA`, `JAVA_HOME` o `java` en el `PATH`) y MPXJ
+//! 0. **Primero, `lector-project`** ([`crate::lector`], el lector propio de PinDesk): MPP8 (Project 98),
+//!    MPP9 (2000–2003), MPP12 (2007) y MPP14 (2010–2024), en Rust, sin Java, en Windows, Android, iOS…
+//!    Lo de abajo solo entra si ese lector no puede con el archivo.
+//! 1. **El puente a MPXJ** (Jon Iles, LGPL-2.1, github.com/joniles/mpxj, que es Java): si hay Java (`UCX_JAVA`, `JAVA_HOME` o `java` en el `PATH`) y MPXJ
 //!    (`UCX_MPXJ_JAR` o `tools/mpxj/lib/`), se ejecuta `tools/mpxj/ConvertirMpp.java` (Java 11+ lo corre sin
 //!    compilar), que lo lee con `UniversalProjectReader` y lo escribe en MSPDI con `MSPDIWriter`, y eso lo
 //!    lee el lector propio ([`crate::mspdi`]). Sirve también para todo lo demás que lee MPXJ.
-//! 2. **Sin Java**: se lee lo estándar del OLE (la ficha `SummaryInformation`: título, autor, fechas, y la
+//! 2. **Sin Java** (y si `lector-project` no pudo): se lee lo estándar del OLE (la ficha `SummaryInformation`: título, autor, fechas, y la
 //!    versión del formato por la carpeta `   114`, `   112`, `   19`…) y se explica cómo activarlo.
 
 use std::path::{Path, PathBuf};
@@ -450,20 +452,33 @@ pub fn leer(bytes: &[u8], nombre: Option<&str>) -> Result<Proyecto, String> {
             if f.aplicacion.is_empty() { "OLE".to_string() } else { f.aplicacion.clone() }
         ));
     }
-    match con_mpxj(bytes, nombre, Formato::Mpp) {
-        Ok(mut p) => {
-            if (p.titulo.is_empty() || p.titulo == crate::base(nombre)) && !f.titulo.is_empty() {
-                p.titulo = f.titulo.clone();
-            }
-            if p.autor.is_empty() {
-                p.autor = f.autor.clone();
-            }
-            Ok(p)
+    let completar = |mut p: Proyecto| {
+        if (p.titulo.is_empty() || p.titulo == crate::base(nombre)) && !f.titulo.is_empty() {
+            p.titulo = f.titulo.clone();
         }
+        if p.autor.is_empty() {
+            p.autor = f.autor.clone();
+        }
+        p
+    };
+    // Primero el lector propio (sin Java, en todas las plataformas); MPXJ solo si ese no puede y está.
+    let propio = match crate::lector::leer(bytes, nombre) {
+        Ok(p) => return Ok(completar(p)),
+        Err(e) => e,
+    };
+    if puente().is_err() {
+        let quien = f.describir();
+        return Err(format!(
+            "Este .mpp{} no se pudo leer: {propio}",
+            if quien.is_empty() { String::new() } else { format!(" ({quien})") }
+        ));
+    }
+    match con_mpxj(bytes, nombre, Formato::Mpp) {
+        Ok(p) => Ok(completar(p)),
         Err(e) => {
             let quien = f.describir();
             Err(format!(
-                "Este .mpp{} es el formato cerrado de MS Project, que solo sabe leer MPXJ. {e}",
+                "Este .mpp{} no se pudo leer: {propio} (MPXJ tampoco pudo: {e})",
                 if quien.is_empty() { String::new() } else { format!(" ({quien})") }
             ))
         }

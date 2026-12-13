@@ -1,5 +1,6 @@
 //! `cargo run -p ucx-cad --example plano -- plano.dxf salida/ [--mono] [--shx-texto]`: el plano a
-//! PDF (con el camino del conversor), a la página web y a DXF, con lo que tardó cada cosa.
+//! PDF (con el camino del conversor), a la página web y a DXF, con lo que tardó cada cosa. Con
+//! `--lector-cad`, todo el plano con `lector-cad` (para comparar con el camino de `acadrust`).
 use std::path::Path;
 use std::time::Instant;
 
@@ -13,10 +14,12 @@ fn main() {
     let t = Instant::now();
     let op_l = ucx_cad::OpcionesLectura {
         shx_como_texto: a.iter().any(|x| x == "--shx-texto"),
+        forzar: a.iter().any(|x| x == "--lector-cad").then_some(ucx_cad::Lector::LectorCad),
     };
     let d = ucx_cad::leer_con(&bytes, entrada.file_name().and_then(|n| n.to_str()), &op_l).unwrap();
     println!(
-        "leído en {:?}: {} primitivas, {} capas, {} presentaciones, sin dibujar {:?}",
+        "leído con {:?} en {:?}: {} primitivas, {} capas, {} presentaciones, sin dibujar {:?}",
+        d.lector,
         t.elapsed(),
         d.modelo.prims.len(),
         d.capas.len(),

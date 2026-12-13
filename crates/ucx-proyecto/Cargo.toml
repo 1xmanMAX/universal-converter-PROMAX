@@ -10,6 +10,8 @@ ucx-modelo.workspace = true
 ucx-fuentes.workspace = true
 roxmltree = "0.21"
 encoding_rs = "0.8"
+# El lector propio de PinDesk: .mpp/.mpt (Project 98 a 2024) sin Java, y el cálculo de resúmenes y ruta crítica.
+lector-project.workspace = true
 
 [dev-dependencies]
 ucx-pdf.workspace = true

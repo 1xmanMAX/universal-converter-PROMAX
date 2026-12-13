@@ -3,7 +3,8 @@
 //! y el presupuesto se pasan a PDF.
 //!
 //! Con `UCX_PRUEBAS_SALIDA=<carpeta>` se dejan ahí los PDF y HTML para mirarlos; con `UCX_PRUEBAS_MPP=<carpeta>`
-//! se leen además los `.mpp` de esa carpeta (con Java y MPXJ).
+//! se leen además los `.mpp` de esa carpeta (con `lector-project`, sin Java; p. ej. el juego de pruebas
+//! público de MPXJ, `junit/data`, que no se sube al repositorio).
 
 use std::path::PathBuf;
 
@@ -155,13 +156,25 @@ fn el_presupuesto_a_pdf() {
     }
 }
 
-/// Los `.mpp` de verdad (con Java y MPXJ): los de `UCX_PRUEBAS_MPP`. Sin ella, se salta.
+/// Todos los archivos de una carpeta, con sus subcarpetas.
+fn recorrer(dir: &std::path::Path, v: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
+        let r = e.path();
+        if r.is_dir() { recorrer(&r, v) } else { v.push(r) }
+    }
+}
+
+/// Los `.mpp` de verdad (con `lector-project`, sin Java): los de `UCX_PRUEBAS_MPP` y sus subcarpetas.
+/// Sin ella, se salta. Los que no traen tareas (muestras de solo calendarios o recursos) o tienen
+/// contraseña dan error, como debe ser; los demás tienen que leerse y pasar a PDF y a MSPDI.
 #[test]
 fn los_mpp_de_verdad() {
     let Some(dir) = std::env::var_os("UCX_PRUEBAS_MPP").map(PathBuf::from) else { return };
     let mut leidos = 0;
-    for e in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
-        let ruta = e.path();
+    let mut todos = Vec::new();
+    recorrer(&dir, &mut todos);
+    todos.sort();
+    for ruta in todos {
         let ext = ruta.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !matches!(ext.as_str(), "mpp" | "mpt") {
             continue;
@@ -169,7 +182,17 @@ fn los_mpp_de_verdad() {
         let bytes = std::fs::read(&ruta).unwrap();
         let ficha = ucx_proyecto::mpp::ficha(&bytes).unwrap();
         let nombre = ruta.file_name().unwrap().to_string_lossy().to_string();
-        let p = leer(&bytes, Some(&nombre)).unwrap_or_else(|e| panic!("{nombre}: {e}"));
+        let p = match leer(&bytes, Some(&nombre)) {
+            Ok(p) => p,
+            Err(e) if e.contains("no trae tareas") || e.contains("contraseña") => {
+                println!("{nombre}: {e}");
+                continue;
+            }
+            Err(e) => panic!("{nombre}: {e}"),
+        };
+        let xml = ucx_proyecto::a_mspdi(&bytes, Some(&nombre)).unwrap();
+        let de_vuelta = leer(&xml, Some("x.xml")).unwrap();
+        assert_eq!(de_vuelta.tareas.len(), p.tareas.len(), "{nombre}");
         println!("{nombre}: «{}» [{}], {} tareas, {:?} → {:?}, críticas {}", p.titulo, ficha.describir(), p.tareas.len(), p.inicio, p.fin, p.criticas());
         assert!(!p.tareas.is_empty());
         if let Some(d) = salida() {
@@ -179,4 +202,58 @@ fn los_mpp_de_verdad() {
         leidos += 1;
     }
     assert!(leidos > 0);
+}
+
+/// El MSPDI que se escribe (sin Java) se vuelve a leer igual, con los dos lectores de MSPDI: el de
+/// `lector-project` y el propio. Desde un MSPDI y desde un MPX.
+#[test]
+fn a_mspdi_sin_java() {
+    for n in ["los_alamos.xml", "los_alamos.mpx", "los_alamos_es.mpx"] {
+        let original = leer(&datos(n), Some(n)).unwrap();
+        let xml = ucx_proyecto::a_mspdi(&datos(n), Some(n)).unwrap();
+        let texto = String::from_utf8(xml.clone()).unwrap();
+        assert!(texto.starts_with("<?xml") && texto.contains("<Calendars>") && texto.contains("<Assignments>"), "{n}");
+        let lp = leer(&xml, Some("x.xml")).unwrap();
+        let mut propio = ucx_proyecto::mspdi::leer(&xml, Some("x.xml")).unwrap();
+        propio.completar();
+        for q in [&lp, &propio] {
+            assert_eq!(q.titulo, original.titulo, "{n}");
+            assert_eq!(q.tareas.len(), original.tareas.len(), "{n}");
+            for (a, b) in original.tareas.iter().zip(q.tareas.iter()) {
+                assert_eq!(a.nombre, b.nombre, "{n}");
+                assert_eq!((a.nivel, a.resumen, a.hito, a.critica), (b.nivel, b.resumen, b.hito, b.critica), "{n} {}", a.nombre);
+                assert_eq!((a.inicio, a.fin), (b.inicio, b.fin), "{n} {}", a.nombre);
+                assert_eq!(a.avance, b.avance, "{n} {}", a.nombre);
+                assert_eq!(a.recursos, b.recursos, "{n} {}", a.nombre);
+                assert_eq!(original.texto_predecesoras(a), q.texto_predecesoras(b), "{n} {}", a.nombre);
+                assert!((a.duracion_dias.unwrap_or(0.0) - b.duracion_dias.unwrap_or(0.0)).abs() < 1e-6, "{n} {}", a.nombre);
+            }
+        }
+    }
+    // Sin tareas: error, no un XML vacío.
+    assert!(ucx_proyecto::a_mspdi(b"MPX,Microsoft Project for Windows,4.0,ANSI\r\n30,Nada\r\n", Some("v.mpx")).is_err());
+}
+
+/// Qué lector lee cada formato: MSPDI y MPX con `lector-project` (que corrige lo que el propio leía mal:
+/// las duraciones transcurridas, las fechas con día de la semana), XER con el propio (hitos y códigos de
+/// actividad como en P6).
+#[test]
+fn el_lector_de_cada_formato() {
+    // Una duración transcurrida: 24 horas de reloj son 1 día («1 dt»), no 3 días laborables de 8 h.
+    let xml = r#"<?xml version="1.0"?><Project xmlns="http://schemas.microsoft.com/project"><MinutesPerDay>480</MinutesPerDay><Tasks>
+      <Task><UID>1</UID><ID>1</ID><Name>Curado</Name><OutlineLevel>1</OutlineLevel><Start>2026-03-02T08:00:00</Start><Finish>2026-03-03T08:00:00</Finish><Duration>PT24H0M0S</Duration><DurationFormat>8</DurationFormat></Task>
+      </Tasks></Project>"#;
+    let p = leer(xml.as_bytes(), Some("c.xml")).unwrap();
+    assert!((p.tareas[0].duracion_dias.unwrap() - 1.0).abs() < 1e-9);
+    // MPX con el día de la semana en las fechas y orden día/mes (registro 12).
+    let mpx = "MPX,Microsoft Project for Windows,4.0,ANSI\r\n10,$,1,2,\",\",.\r\n11,2,0,1,8.00,40.00,$0.00/h,$0.00/h,1,1\r\n12,1,1,480,/,:,am,pm,20,20\r\n30,Obra\r\n61,1,40,50,51,90,98,3\r\n70,Excavación,5d,Tue 03/02/26,Mon 09/02/26,1,1,1\r\n";
+    let p = leer(mpx.as_bytes(), Some("o.mpx")).unwrap();
+    assert_eq!(p.tareas.len(), 1);
+    assert_eq!(p.tareas[0].inicio, Fecha::nueva(2026, 2, 3, 8, 0));
+    assert_eq!(p.tareas[0].fin, Fecha::nueva(2026, 2, 9, 17, 0));
+    // XER: el propio, con el hito y el código de actividad.
+    let xer = leer(&datos("los_alamos.xer"), Some("los_alamos.xer")).unwrap();
+    let inicio = xer.tareas.iter().find(|t| t.nombre == "Inicio de obra").unwrap();
+    assert!(inicio.hito);
+    assert_eq!(inicio.wbs, "1.1.1");
 }

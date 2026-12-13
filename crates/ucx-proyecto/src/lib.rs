@@ -4,10 +4,10 @@
 //!
 //! | Formato | Programa | Cómo |
 //! |---|---|---|
-//! | `.xml` (MSPDI) | MS Project, ProjectLibre, GanttProject | lector propio ([`mspdi`]) |
-//! | `.xer` | Primavera P6 | lector propio ([`xer`]) |
-//! | `.mpx` | MS Project 4–98 (texto) | lector propio ([`mpx`]); si falla, MPXJ |
-//! | `.mpp` / `.mpt` | MS Project 98–2024 | puente a MPXJ con Java ([`mpp`]); sin Java, solo la ficha OLE |
+//! | `.xml` (MSPDI) | MS Project, ProjectLibre, GanttProject | `lector-project` ([`lector`]); si falla, el propio ([`mspdi`]) |
+//! | `.xer` | Primavera P6 | lector propio ([`xer`]); si falla, `lector-project` |
+//! | `.mpx` | MS Project 4–98 (texto) | `lector-project` ([`lector`]); si falla, el propio ([`mpx`]) y MPXJ |
+//! | `.mpp` / `.mpt` | MS Project 98–2024 | `lector-project` ([`lector`]), sin Java; si falla, MPXJ con Java ([`mpp`]) |
 //! | `.bc3` | Presto, Arquímedes, TCQ, S10… (FIEBDC-3) | lector propio ([`bc3`]) |
 //!
 //! ```text
@@ -17,9 +17,11 @@
 //! ```
 
 pub mod bc3;
+pub mod escribir_mspdi;
 pub mod fecha;
 mod gantt;
 mod html;
+pub mod lector;
 pub mod mpp;
 pub mod mpx;
 pub mod mspdi;
@@ -375,16 +377,24 @@ pub(crate) fn base(nombre: Option<&str>) -> String {
     n.rsplit_once('.').map(|(a, _)| a).unwrap_or(n).to_string()
 }
 
-/// **Lee un cronograma** en cualquiera de sus formatos, mirando qué es por dentro: MSPDI, XER, MPX y
-/// (con Java y MPXJ) MPP / MPT y lo demás que sabe leer MPXJ.
+/// **Lee un cronograma** en cualquiera de sus formatos, mirando qué es por dentro. Qué lector va primero
+/// en cada formato (comparados con las muestras de `tests/datos`, `pruebas/corpus` y el juego de pruebas
+/// público de MPXJ; ver `docs/formatos-de-pixpin.md`):
+///
+/// | Formato | Primero | Si falla |
+/// |---|---|---|
+/// | `.mpp` / `.mpt` | `lector-project` ([`lector`]): sin Java, Project 98 a 2024 | MPXJ con Java, si está |
+/// | MSPDI | `lector-project`: duraciones transcurridas bien, resúmenes por la jerarquía, ruta crítica calculada | el propio ([`mspdi`]) |
+/// | MPX | `lector-project`: fechas con día de la semana, orden de fecha y nueve idiomas | el propio ([`mpx`]), luego MPXJ |
+/// | XER | el propio ([`xer`]): hitos, código de actividad, la EDT como la enseña P6 | `lector-project` |
 pub fn leer(bytes: &[u8], nombre: Option<&str>) -> Result<Proyecto, String> {
     let mut p = match tipo(bytes, nombre) {
-        Tipo::Mspdi => mspdi::leer(bytes, nombre)?,
-        Tipo::Xer => xer::leer(bytes, nombre)?,
-        Tipo::Mpx => match mpx::leer(bytes, nombre) {
+        Tipo::Mspdi => lector::leer(bytes, nombre).or_else(|e| mspdi::leer(bytes, nombre).map_err(|e2| format!("{e2} ({e})")))?,
+        Tipo::Xer => xer::leer(bytes, nombre).or_else(|e| lector::leer(bytes, nombre).map_err(|_| e))?,
+        Tipo::Mpx => match lector::leer(bytes, nombre).or_else(|_| mpx::leer(bytes, nombre)) {
             Ok(p) => p,
-            // El MPX es de muchos dialectos (idiomas, separadores): si el propio no puede, MPXJ.
-            // MPXJ solo como segunda opción, y solo si está: si no, el error es del archivo.
+            // El MPX es de muchos dialectos (idiomas, separadores): si los propios no pueden, MPXJ.
+            // MPXJ solo como tercera opción, y solo si está: si no, el error es del archivo.
             Err(e) if mpp::puente().is_ok() => mpp::con_mpxj(bytes, nombre, Formato::Mpx).map_err(|e2| format!("{e} (MPXJ tampoco pudo: {e2})"))?,
             Err(e) => return Err(e),
         },
@@ -392,12 +402,19 @@ pub fn leer(bytes: &[u8], nombre: Option<&str>) -> Result<Proyecto, String> {
         Tipo::Bc3 => return Err("Es un presupuesto BC3 (FIEBDC-3), no un cronograma: se lee con bc3::leer_bc3".into()),
         Tipo::OtroXml => mpp::con_mpxj(bytes, nombre, Formato::Mspdi)
             .map_err(|e| format!("El XML no es de MS Project (MSPDI); para otros cronogramas en XML hace falta MPXJ: {e}"))?,
-        Tipo::Desconocido => {
-            mpp::con_mpxj(bytes, nombre, Formato::Mpp).map_err(|e| format!("No es un cronograma que se sepa leer ({e})"))?
-        }
+        Tipo::Desconocido => match lector::leer(bytes, nombre) {
+            Ok(p) => p,
+            Err(_) => mpp::con_mpxj(bytes, nombre, Formato::Mpp).map_err(|e| format!("No es un cronograma que se sepa leer ({e})"))?,
+        },
     };
     p.completar();
     Ok(p)
+}
+
+/// **El cronograma en MSPDI** (el XML de MS Project) desde sus bytes (`.mpp`, `.mpx`, `.xer`…): con
+/// `lector-project`, sin Java; MPXJ solo si ese no puede ([`escribir_mspdi`]).
+pub fn a_mspdi(bytes: &[u8], nombre: Option<&str>) -> Result<Vec<u8>, String> {
+    escribir_mspdi::convertir(bytes, nombre)
 }
 
 /// **La tabla** del cronograma para hojas de cálculo o CSV: la cabecera y una fila por tarea.

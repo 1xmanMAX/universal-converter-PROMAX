@@ -15,11 +15,14 @@
 //! curvas de Bézier, sombreados lisos como rellenos con sus islas y con patrón como rayas
 //! recortadas, tipos de línea con sus rayas y grosores de línea en puntos.
 //!
-//! La lectura es de `acadrust` (crates.io), el mismo código que el `opencadcodec` que usa PixPin.
+//! La lectura es de `acadrust` (crates.io), el mismo código que el `opencadcodec` que usa PixPin, y de
+//! `lector-cad` (vendor/lector-cad, el lector propio de PinDesk) para los sólidos ACIS y para los planos
+//! que `acadrust` no abre ([`lcad`]).
 
 pub mod escena;
 pub mod geom;
 mod hojas;
+pub mod lcad;
 mod leer;
 mod proxy;
 pub mod shx;
@@ -28,6 +31,7 @@ pub mod texto;
 mod visor;
 
 pub use acadrust;
+pub use lector_cad;
 pub use escena::{CapaCad, ColorCad, Escena, Forma, Presentacion, Primitiva, TextoCad, Ventana};
 pub use hojas::a_hojas;
 pub use leer::{es_dwg, es_dxf};
@@ -35,9 +39,23 @@ pub use visor::a_html;
 
 use acadrust::CadDocument;
 
+/// Qué lector abrió el plano.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lector {
+    #[default]
+    /// `acadrust` (y, si el plano tiene sólidos ACIS, estos de `lector-cad`).
+    Acadrust,
+    /// `lector-cad` entero (lo que `acadrust` no pudo abrir).
+    LectorCad,
+}
+
 /// Un plano leído: el documento (para volver a escribirlo) y lo que se pinta de él.
 pub struct Dibujo {
-    pub doc: CadDocument,
+    /// El documento de `acadrust`, si lo abrió él.
+    pub doc: Option<CadDocument>,
+    /// El plano de `lector-cad`, si se leyó con él (todo el plano, o solo para los sólidos ACIS).
+    pub lc: Option<lector_cad::Dibujo>,
+    pub lector: Lector,
     /// El nombre del fichero (sin carpeta), si se sabe.
     pub nombre: Option<String>,
     pub capas: Vec<CapaCad>,
@@ -128,6 +146,8 @@ impl Default for OpcionesPlano {
 pub struct OpcionesLectura {
     /// Los textos SHX como texto TrueType en vez de trazos.
     pub shx_como_texto: bool,
+    /// Leer con un lector en concreto (para comparar); `None` = el orden de [`leer_con`].
+    pub forzar: Option<Lector>,
 }
 
 /// **Lee un DWG o un DXF** (ASCII o binario; se reconoce por el contenido).
@@ -136,22 +156,115 @@ pub fn leer(bytes: &[u8], nombre: Option<&str>) -> Result<Dibujo, String> {
 }
 
 /// [`leer`] con opciones.
+///
+/// Primero `acadrust` (su escena tiene curvas de verdad, MTEXT con su formato, tipos de línea y
+/// sombreados como en AutoCAD); si el plano tiene sólidos o superficies ACIS, que `acadrust` no
+/// dibuja, se añaden desde `lector-cad` ([`lcad::acis`]). Si `acadrust` no lo abre o se cae, el plano
+/// entero sale de `lector-cad` ([`lcad::dibujo`]). Ver la comparación en `docs/formatos-de-pixpin.md`.
 pub fn leer_con(
     bytes: &[u8],
     nombre: Option<&str>,
     op: &OpcionesLectura,
 ) -> Result<Dibujo, String> {
-    let doc = leer::documento(bytes)?;
     let nombre = nombre.map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_string());
-    // Que un plano roto no tumbe al que llama: el recorrido va protegido.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| construir(doc, nombre, op))).map_err(
-        |e| {
+    if op.forzar == Some(Lector::LectorCad) {
+        return Ok(desde_lector_cad(lcad::abrir(bytes)?, nombre, op));
+    }
+    let por_acadrust = leer::documento(bytes).and_then(|doc| {
+        // Que un plano roto no tumbe al que llama: el recorrido va protegido.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            construir(doc, nombre.clone(), op)
+        }))
+        .map_err(|e| {
             e.downcast_ref::<String>()
                 .cloned()
                 .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_else(|| "el plano no se pudo recorrer".into())
-        },
-    )
+        })
+    });
+    match por_acadrust {
+        Ok(mut d) => {
+            // Abierto pero vacío (algún DXF R14 que `acadrust` no entiende): si `lector-cad` ve algo, ese.
+            if op.forzar.is_none()
+                && d.modelo.prims.is_empty()
+                && d.presentaciones.is_empty()
+                && let Ok(lc) = lcad::abrir(bytes)
+                && !lc.modelo().is_empty()
+            {
+                return Ok(desde_lector_cad(lc, nombre, op));
+            }
+            if op.forzar.is_none() && d.sin_dibujar.keys().any(|k| es_acis(k)) {
+                anadir_acis(&mut d, bytes);
+            }
+            Ok(d)
+        }
+        Err(e) => {
+            let lc = lcad::abrir(bytes).map_err(|e2| {
+                if es_dwg(bytes) || es_dxf(bytes) {
+                    format!("{e2} (acadrust tampoco: {e})")
+                } else {
+                    e
+                }
+            })?;
+            Ok(desde_lector_cad(lc, nombre, op))
+        }
+    }
+}
+
+/// Los tipos de entidad con un modelo ACIS (que `acadrust` no dibuja).
+fn es_acis(tipo: &str) -> bool {
+    let t = tipo.to_ascii_uppercase();
+    matches!(t.as_str(), "3DSOLID" | "REGION" | "BODY" | "SOLID3D") || t.ends_with("SURFACE")
+}
+
+/// Añade al modelo los sólidos ACIS de `lector-cad` (en alambre) y los quita de «sin dibujar».
+fn anadir_acis(d: &mut Dibujo, bytes: &[u8]) {
+    let Ok(lc) = lcad::abrir(bytes) else { return };
+    let mut indice: std::collections::HashMap<String, u32> =
+        d.capas.iter().enumerate().map(|(i, c)| (c.nombre.to_lowercase(), i as u32)).collect();
+    let capas_lc = lcad::capas(&lc);
+    let mut nuevas = Vec::new();
+    let base = d.capas.len() as u32;
+    let mut capa = |n: &str| -> u32 {
+        if let Some(i) = indice.get(&n.to_lowercase()) {
+            return *i;
+        }
+        let i = base + nuevas.len() as u32;
+        if let Some(c) = capas_lc.iter().find(|c| c.nombre == n) {
+            nuevas.push(c.clone());
+        }
+        indice.insert(n.to_lowercase(), i);
+        i
+    };
+    let prims = lcad::acis(&lc, &mut capa);
+    d.capas.extend(nuevas);
+    if prims.is_empty() {
+        return;
+    }
+    for p in &prims {
+        d.modelo.caja = Some(geom::unir(d.modelo.caja, p.caja));
+    }
+    d.modelo.prims.extend(prims);
+    d.sin_dibujar.retain(|k, _| !es_acis(k));
+    d.lc = Some(lc);
+}
+
+/// El plano entero con `lector-cad`.
+fn desde_lector_cad(lc: lector_cad::Dibujo, nombre: Option<String>, op: &OpcionesLectura) -> Dibujo {
+    let mut fuentes = texto::Fuentes::nuevo();
+    fuentes.shx_como_texto = op.shx_como_texto;
+    let (capas, modelo, presentaciones, sin_dibujar) = lcad::dibujo(&lc, &mut fuentes);
+    Dibujo {
+        doc: None,
+        unidades: lc.cabecera.insunits,
+        lc: Some(lc),
+        lector: Lector::LectorCad,
+        nombre,
+        capas,
+        modelo,
+        presentaciones,
+        sin_dibujar,
+    }
 }
 
 fn construir(doc: CadDocument, nombre: Option<String>, op: &OpcionesLectura) -> Dibujo {
@@ -205,7 +318,9 @@ fn construir(doc: CadDocument, nombre: Option<String>, op: &OpcionesLectura) -> 
     };
     let unidades = doc.header.insertion_units;
     Dibujo {
-        doc,
+        doc: Some(doc),
+        lc: None,
+        lector: Lector::Acadrust,
         nombre,
         capas,
         modelo,
@@ -216,10 +331,16 @@ fn construir(doc: CadDocument, nombre: Option<String>, op: &OpcionesLectura) -> 
 }
 
 /// **El plano como DXF ASCII** (R2013 o la versión del plano si es más nueva): sirve para pasar un
-/// DWG a algo que abre cualquier programa de CAD. Lo escribe `acadrust`, como en PixPin.
+/// DWG a algo que abre cualquier programa de CAD. Lo escribe `acadrust`, como en PixPin; si el plano
+/// lo abrió `lector-cad`, sale en DXF R12 (`lector_cad::escribir`).
 pub fn a_dxf(d: &Dibujo) -> Result<String, String> {
+    let Some(doc) = &d.doc else {
+        let lc = d.lc.as_ref().ok_or("el plano no tiene documento")?;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lector_cad::escribir::a_dxf_r12(lc)))
+            .map_err(|_| "el escritor de DXF se cayó".to_string());
+    };
     let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        acadrust::DxfWriter::new(&d.doc).write_to_vec()
+        acadrust::DxfWriter::new(doc).write_to_vec()
     }))
     .map_err(|_| "el escritor de DXF se cayó".to_string())?
     .map_err(|e| e.to_string())?;

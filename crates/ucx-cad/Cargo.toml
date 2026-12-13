@@ -11,6 +11,8 @@ ucx-fuentes.workspace = true
 # Lectura de DWG y DXF (ASCII y binario) en Rust puro: el mismo código que el `opencadcodec` que usa
 # PixPin (mismo autor y misma API), publicado en crates.io (MPL-2.0).
 acadrust = "0.6.8"
+# El lector propio de PinDesk: DWG R13 a 2018+ y DXF, con los sólidos ACIS teselados.
+lector-cad.workspace = true
 base64.workspace = true
 flate2.workspace = true
 

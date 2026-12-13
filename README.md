@@ -25,12 +25,12 @@ ucx proyecto.pindesk -a html          # un proyecto de PixPin → una página we
 | **Word**, **PowerPoint** | **PDF** · PNG · SVG · HTML | Maquetados página a página con el motor de PixPin, como los imprime Office. |
 | Word, PowerPoint | Excel, PowerPoint, Word, Markdown, texto | Pasando por el mismo análisis que un PDF. |
 | **Excel** (`.xlsx`, `.xls`) | PDF · HTML · CSV · XLSX · PNG | Impresión como Excel (orden de página, ajuste, saltos), HTML con pestañas, XLS → XLSX. |
-| **MS Project** (`.mpp`, `.mpx`, `.xml`), **Primavera** (`.xer`) | PDF · HTML · Excel · CSV · MSPDI | Gantt en A3 con ruta crítica, hitos, resúmenes y vínculos; `.mpp` con MPXJ (ver abajo). |
+| **MS Project** (`.mpp`, `.mpx`, `.xml`), **Primavera** (`.xer`) | PDF · HTML · Excel · CSV · MSPDI | Gantt en A3 con ruta crítica, hitos, resúmenes y vínculos; `.mpp` de Project 98 a 2024 **sin Java** (ver abajo). |
 | **Presupuestos BC3** (FIEBDC-3) | PDF · HTML · Excel · CSV | Capítulos, partidas, mediciones, porcentajes y certificaciones. |
 | **PixPin** (`.pixpin`, `.pindesk`), Excalidraw | HTML · SVG | Lienzos, notas, tablas con fórmulas, chat y PDF del proyecto en una sola página. |
 | Markdown, EPUB, CSV, texto, JSON | HTML | Página autocontenida, saneada, con modo oscuro. |
 | **PDF escaneados, fotos** (PNG, JPG, TIFF…) | Word · texto · PDF buscable · HTML | **OCR** en Rust puro (`ocrs`), con enderezado y acentos del español restaurados. |
-| **Planos CAD** (DWG, DXF) | PDF vectorial · visor HTML · SVG · PNG · DXF | Una hoja por presentación, capas, tipos y grosores de línea, textos SHX y TrueType, cotas, sombreados. |
+| **Planos CAD** (DWG, DXF) | PDF vectorial · visor HTML · SVG · PNG · DXF | Una hoja por presentación, capas, tipos y grosores de línea, textos SHX y TrueType, cotas, sombreados, sólidos ACIS en alambre. |
 | **Word 97, PowerPoint 97** (`.doc`, `.ppt`), **ODT/ODS/ODP**, **RTF**, HTML, Markdown | PDF · Word · Excel · PowerPoint · HTML · PNG | Se pasan primero a Office moderno fiel y siguen por su camino. |
 
 `ucx formatos` lista todos los caminos. El formato de entrada se reconoce **por el contenido**
@@ -146,11 +146,29 @@ Android/iOS y la app para cada sistema).
 
 ### MS Project `.mpp`
 
-El `.mpp` es un formato cerrado; el único lector libre que lo entiende de verdad es
-[MPXJ](https://github.com/joniles/mpxj) (Java, LGPL). El conversor lo usa como proceso aparte si hay
-Java: `tools/mpxj/obtener.sh` lo descarga en `tools/mpxj/lib` (o se indica con `UCX_MPXJ_JAR`).
-Sin Java, un `.mpp` da un mensaje claro con su título, autor y versión, y los `.xml` (MSPDI), `.mpx`
-y `.xer` se leen sin nada más.
+El `.mpp` / `.mpt` (Project 98, 2000–2003, 2007 y 2010–2024) se lee con **`lector-project`**, el lector
+propio de PinDesk (`vendor/lector-project`, Rust sin `unsafe` ni dependencias): **sin Java**, igual en
+Windows, Linux, macOS, Android e iOS. Da tareas, EDT, fechas, duraciones, avance, hitos, resúmenes,
+ruta crítica, predecesoras con tipo y posposición, recursos, asignaciones y calendarios; lo que Project
+no guarda (resúmenes, holgura total, tareas críticas) lo calcula con las reglas de Project. Con el juego
+de pruebas público de MPXJ (609 `.mpp`): se leen los 454 que traen tareas (los demás son de solo
+calendarios o recursos, o tienen contraseña) y, comparados con el MSPDI del mismo proyecto, dan las
+mismas tareas, fechas, duraciones, avance y predecesoras. `ucx obra.mpp -a mspdi` escribe el XML de
+Project también sin Java.
+
+[MPXJ](https://github.com/joniles/mpxj) (Java, LGPL) queda solo de reserva, si `lector-project` no
+pudiera con un archivo y hay Java: `tools/mpxj/obtener.sh` lo descarga en `tools/mpxj/lib` (o se indica
+con `UCX_MPXJ_JAR`). MSPDI (`.xml`) y MPX también van con `lector-project` (el lector propio de antes
+queda de reserva) y XER con el lector propio (con `lector-project` de reserva); el porqué, en
+[docs/formatos-de-pixpin.md](docs/formatos-de-pixpin.md#cronogramas-qué-lector-va-primero).
+
+### Planos (DWG, DXF)
+
+Se abren con `acadrust` y su escena (curvas de verdad, MTEXT con formato, tipos de línea, sombreados).
+Lo que a `acadrust` le falta lo pone **`lector-cad`**, el lector propio de PinDesk (`vendor/lector-cad`):
+los **sólidos y superficies ACIS** (3DSOLID, REGION, BODY, *SURFACE) salen en alambre, y si `acadrust`
+no abre un plano (o lo abre vacío), el plano entero sale de `lector-cad`. Detalles y números en
+[docs/formatos-de-pixpin.md](docs/formatos-de-pixpin.md#planos-acadrust-y-lector-cad).
 
 ## Estructura
 
@@ -168,7 +186,7 @@ crates/
   ucx-cad        DWG y DXF: lectura, hojas vectoriales, visor HTML, DXF
   ucx-legado     DOC, PPT, ODT/ODS/ODP, RTF, HTML y Markdown a OOXML
   ucx-ffi        ABI en C, JNI para Android
-vendor/          motores de PixPin y hayro-font parcheado
+vendor/          motores de PixPin (oficina, hojas, lector-project, lector-cad) y hayro-font parcheado
 app/             la app Tauri 2
 bindings/        envoltorios Kotlin y Swift
 pruebas/         generadores de documentos de prueba y comparador visual
@@ -200,12 +218,14 @@ Los modelos de `ocrs` (CC-BY-SA 4.0, 12 MB) no van en el repositorio: `tools/ocr
   guiones opcionales, interletrado, marcos), pero no se ha abierto en Microsoft Word.
 * OCR: solo alfabeto latino (sin CJK ni cirílico), sin negrita/cursiva; ~0,1 s por renglón.
 * PowerPoint 97 y ODP: los gráficos incrustados (objetos OLE) se pierden.
-* CAD: sin imágenes raster ni sólidos ACIS; el lector de DWG (`acadrust`) es MPL-2.0.
-* `.mpp` necesita Java + MPXJ (en el PC; en el teléfono, guárdalo como XML desde Project).
+* CAD: sin imágenes raster; los sólidos ACIS salen en alambre (sin caras ocultas ni sombreado);
+  los DWG anteriores a R13 se leen solo en parte. El lector de DWG (`acadrust`) es MPL-2.0.
+* `.mpp` con contraseña de lectura no se abre (con contraseña solo de escritura, sí).
 
 ## Licencia
 
 MIT. Incluye código de PixPin (MIT), hayro-font (MIT/Apache-2.0) y las letras Carlito, Caladea y
 Liberation (SIL OFL 1.1, ver `assets/fuentes/LICENCIA-*`), las letras SHX Hershey de PixPin y
-`acadrust` (MPL-2.0) para leer DWG; los modelos de OCR (CC-BY-SA 4.0) se descargan aparte. MPXJ (LGPL-2.1) no se incluye: se
+`acadrust` (MPL-2.0) para leer DWG, y `lector-project` y `lector-cad` de PinDesk (propietarios, del mismo
+autor, ver `vendor/lector-*/LICENSE`); los modelos de OCR (CC-BY-SA 4.0) se descargan aparte. MPXJ (LGPL-2.1) no se incluye: se
 descarga aparte y se ejecuta como proceso independiente.

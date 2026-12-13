@@ -238,7 +238,7 @@ pub fn convertir(bytes: &[u8], nombre: Option<&str>, destino: Formato, op: &Opci
         (Mpp | Mpx | Mspdi | Xer, Html) => Ok(ucx_proyecto::a_html(&leer_cronograma(bytes, nombre)?).into_bytes()),
         (Mpp | Mpx | Mspdi | Xer, Xlsx) => tabla_a_xlsx(&ucx_proyecto::a_tabla(&leer_cronograma(bytes, nombre)?), "Cronograma"),
         (Mpp | Mpx | Mspdi | Xer, Csv) => Ok(tabla_a_csv(&ucx_proyecto::a_tabla(&leer_cronograma(bytes, nombre)?))),
-        (Mpp | Mpx | Xer, Mspdi) => ucx_proyecto::mpp::a_mspdi_con_mpxj(bytes, nombre).map_err(Error::Falta),
+        (Mpp | Mpx | Xer, Mspdi) => ucx_proyecto::a_mspdi(bytes, nombre).map_err(|e| if e.contains("MPXJ") { Error::Falta(e) } else { Error::Lectura(e) }),
         (Bc3, Html) => Ok(ucx_proyecto::bc3::obra_a_html(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?).into_bytes()),
         (Bc3, Xlsx) => tabla_a_xlsx(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?), "Presupuesto"),
         (Bc3, Csv) => Ok(tabla_a_csv(&ucx_proyecto::bc3::obra_a_tabla(&ucx_proyecto::bc3::leer_bc3(bytes).map_err(Error::Lectura)?))),
