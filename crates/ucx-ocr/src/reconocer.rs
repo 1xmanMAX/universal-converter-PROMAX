@@ -132,6 +132,12 @@ const GIRO_MINIMO: f32 = 0.2;
 
 /// Reconoce una página y la devuelve en su marco enderezado (ver [`PaginaOcr`]).
 pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, String> {
+    reconocer_pagina_ruido(img, idioma, CONFIANZA_RUIDO)
+}
+
+/// Como [`reconocer_pagina`], descartando como ruido los renglones con menos confianza que `ruido`
+/// (para releer un recorte pequeño donde se sabe que hay algo: una cifra suelta da poca confianza).
+pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) -> Result<PaginaOcr, String> {
     let m = motor()?;
     let (w, h) = img.dimensions();
     if w < 8 || h < 8 {
@@ -175,7 +181,13 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
     };
     let mut lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
     drop(actual);
-    lineas.retain(|l| l.confianza >= CONFIANZA_RUIDO);
+    lineas.retain(|l| {
+        let ok = l.confianza >= ruido;
+        if !ok {
+            depurar(|| format!("ruido ({:.2}) en {:.0},{:.0} {:.0}x{:.0}: «{}»", l.confianza, l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.texto));
+        }
+        ok
+    });
     unir_renglones(&mut lineas);
     partir_renglones(&mut lineas);
     // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
@@ -242,7 +254,7 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
 }
 
 /// Con `UCX_OCR_DEPURAR` puesta, escribe por stderr los pasos y sus tiempos.
-fn depurar(f: impl FnOnce() -> String) {
+pub(crate) fn depurar(f: impl FnOnce() -> String) {
     static SI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SI.get_or_init(|| std::env::var_os("UCX_OCR_DEPURAR").is_some()) {
         eprintln!("ocr: {}", f());
@@ -391,22 +403,30 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
         let kc = linea.bounding_rect();
         k.x = k.x.max(kc.left() as f32 - 2.0).min(k.x + k.ancho);
         k.ancho = (kc.right() as f32 + 2.0).min(k.derecha()) - k.x;
+        let segmentos = palabras_del_renglon(linea.chars(), rects, k.alto);
+        // A lo ancho, la caja va de la primera palabra a la última.
+        if let (Some(p), Some(u)) = (segmentos.first(), segmentos.last()) {
+            k.x = p.1;
+            k.ancho = (u.2 - p.1).max(1.0);
+        }
         let (base, tinta) = medir_tinta(img, k);
         let mut pal = Vec::new();
-        for wd in linea.words() {
-            let r = wd.bounding_rect();
-            let kw = CajaPx { x: r.left() as f32, y: k.y, ancho: (r.right() - r.left()) as f32, alto: k.alto };
+        for (t, x0, x1) in segmentos {
+            let kw = CajaPx { x: x0, y: k.y, ancho: (x1 - x0).max(1.0), alto: k.alto };
             let prob = probabilidad(palabras, kw);
-            let t = wd.to_string();
             let conf = (prob * verosimilitud(&t)).clamp(0.0, 1.0);
             pal.push(PalabraOcr { texto: t, caja: kw, confianza: conf });
+        }
+        if pal.is_empty() {
+            continue;
         }
         let letras: usize = pal.iter().map(|p| p.texto.chars().count()).sum::<usize>().max(1);
         let confianza = pal.iter().map(|p| p.confianza * p.texto.chars().count() as f32).sum::<f32>() / letras as f32;
         let (dx, dy) = al_original(k);
         let mover = |b: CajaPx| CajaPx { x: b.x + dx, y: b.y + dy, ..b };
+        let texto = pal.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
         out.push(LineaOcr {
-            texto: texto.to_string(),
+            texto,
             caja: mover(k),
             base: base + dy,
             altura_tinta: tinta,
@@ -416,6 +436,125 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
         });
     }
     Ok(out)
+}
+
+/// Las palabras de un renglón reconocido, con su extensión en x: `(texto, x0, x1)`.
+///
+/// `ocrs` da a cada carácter la caja que va desde donde lo emitió el modelo hasta donde emitió el
+/// siguiente, así que la última letra de una palabra seguida de un hueco grande (las celdas de una
+/// fila de tabla) se estira hasta la palabra siguiente; y si el modelo no puso espacio en el hueco,
+/// las dos palabras salen pegadas («20456789123Moneda:»). Con las palabras que vio el detector
+/// (`rects`, separadas por tinta) se arreglan las dos cosas: una palabra cuyos caracteres caen en
+/// dos palabras detectadas separadas por un hueco claro se parte ahí, y cada palabra se recorta a
+/// las palabras detectadas que ocupa.
+fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f32) -> Vec<(String, f32, f32)> {
+    // Las palabras detectadas, de izquierda a derecha (sin los 3 px que se les añadieron por lado).
+    let mut det: Vec<(f32, f32)> = rects
+        .iter()
+        .map(|r| {
+            let b = r.bounding_rect();
+            (b.left() + 2.0, (b.right() - 2.0).max(b.left() + 2.0))
+        })
+        .collect();
+    det.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // La palabra detectada de un carácter: la que más se solapa con el principio de su caja (donde
+    // lo emitió el modelo y un poco más), o la más cercana.
+    let cual = |l: f32, r: f32| -> Option<usize> {
+        if det.is_empty() {
+            return None;
+        }
+        let (a, b) = (l, l + (r - l).clamp(1.0, alto * 0.4));
+        let solape = det.iter().enumerate().map(|(i, d)| (i, b.min(d.1) - a.max(d.0))).max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, s)) = solape
+            && s > 0.0
+        {
+            return Some(i);
+        }
+        let x = l + 1.0;
+        det.iter()
+            .enumerate()
+            .map(|(i, d)| (i, if x < d.0 { d.0 - x } else if x > d.1 { x - d.1 } else { 0.0 }))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    };
+    // Hueco mínimo entre dos palabras detectadas para partir lo que el modelo leyó junto.
+    let hueco_min = (alto * 0.35).max(3.0);
+    let mut out: Vec<(String, f32, f32)> = Vec::new();
+    let mut actual: Vec<(char, f32, f32, Option<usize>)> = Vec::new();
+    let cerrar = |actual: &mut Vec<(char, f32, f32, Option<usize>)>, out: &mut Vec<(String, f32, f32)>| {
+        if actual.is_empty() {
+            return;
+        }
+        let t: String = actual.iter().map(|c| c.0).collect();
+        let mut x0 = actual[0].1;
+        let mut x1 = actual.last().map_or(x0, |c| c.2);
+        if let Some(i) = actual[0].3 {
+            x0 = x0.max(det[i].0 - 2.0).min(x1 - 1.0);
+        }
+        if let Some(j) = actual.last().and_then(|c| c.3) {
+            // La caja no pasa del final de la palabra detectada en la que acaba (ni se queda antes
+            // de la última letra, si el detector no la vio entera).
+            let ultima = actual.last().map_or(x0, |c| c.1);
+            let tope = if ultima > det[j].1 - 2.0 { ultima + alto * 0.6 } else { det[j].1 + 2.0 };
+            x1 = x1.min(tope).max(x0 + 1.0);
+        }
+        out.push((t, x0, x1));
+        actual.clear();
+    };
+    for c in chars {
+        let (l, r) = (c.rect.left() as f32, c.rect.right() as f32);
+        if c.char == ' ' {
+            cerrar(&mut actual, &mut out);
+            continue;
+        }
+        // Dónde emitió el modelo el carácter: el principio de su caja.
+        let i = cual(l, r);
+        if let (Some(prev), Some(i)) = (actual.last().and_then(|p| p.3), i)
+            && i > prev
+            && det[i].0 - det[prev].1 >= hueco_min
+        {
+            cerrar(&mut actual, &mut out);
+        }
+        actual.push((c.char, l, r, i));
+    }
+    cerrar(&mut actual, &mut out);
+    // Un espacio que el modelo puso dentro de una cifra, sin hueco claro: «4.395 .60», «190. 92».
+    let cifra = |t: &str| !t.is_empty() && t.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',') && t.chars().any(|ch| ch.is_ascii_digit());
+    let mut k = 1;
+    while k < out.len() {
+        let (a, b) = (&out[k - 1], &out[k]);
+        let hueco = b.1 - a.2;
+        let decimales = |t: &str| {
+            let mut cs = t.chars();
+            matches!(cs.next(), Some('.' | ',')) && (1..=3).contains(&cs.clone().count()) && cs.all(|ch| ch.is_ascii_digit())
+        };
+        let pegar = cifra(&a.0)
+            && cifra(&b.0)
+            && ((decimales(&b.0) && hueco < alto * 0.5)
+                || (a.0.ends_with(['.', ',']) && a.0.chars().filter(|ch| ch.is_ascii_digit()).count() >= 3 && b.0.len() == 2 && b.0.chars().all(|ch| ch.is_ascii_digit()) && hueco < alto * 0.4));
+        if pegar {
+            let b = out.remove(k);
+            let a = &mut out[k - 1];
+            a.0.push_str(&b.0);
+            a.2 = b.2;
+        } else {
+            k += 1;
+        }
+    }
+    // Dos signos seguidos en una cifra («2,.545.74»): el modelo leyó dos veces el mismo; queda uno.
+    for p in &mut out {
+        if cifra(&p.0) && p.0.contains([',', '.']) {
+            let mut t = String::with_capacity(p.0.len());
+            for ch in p.0.chars() {
+                if matches!(ch, '.' | ',') && t.ends_with(['.', ',']) {
+                    continue;
+                }
+                t.push(ch);
+            }
+            p.0 = t;
+        }
+    }
+    out
 }
 
 /// Junta los trozos de un mismo renglón que `ocrs` dio por separado (pasa con ruido o con la
@@ -526,12 +665,12 @@ pub fn es_casilla(img: &GrayImage, k: CajaPx, base: f32, alto: f32) -> bool {
     arriba && abajo && izq && der && dentro / area < 0.06
 }
 
-/// Parte los renglones por los huecos muy grandes entre palabras (más de 5 veces la altura de la
-/// tinta): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
+/// Parte los renglones por los huecos muy grandes entre palabras (más de 2,5 veces la altura de la
+/// tinta: el espacio más ancho de un renglón justificado no llega a 1,5): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
 /// cabecera a varias columnas, y así cada trozo queda en su sitio (y el detector de tablas ve las
 /// celdas por separado).
 fn partir_renglones(lineas: &mut Vec<LineaOcr>) {
-    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 5.0);
+    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 2.5);
 }
 
 /// Parte cada renglón antes de la palabra `k` cuando `cortar(renglón, k)`.
