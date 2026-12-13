@@ -1514,6 +1514,56 @@ fn marcas_de_casillas(r: &mut Recogido, segs: &[Seg]) -> Vec<Dibujo> {
     out
 }
 
+/// Los textos enormes que tienen dentro otros renglones (una marca de agua detrás del texto).
+/// Salen de los tramos y van, tal cual, como dibujos en su sitio.
+fn marcas_de_agua(r: &mut Recogido, cuerpo: f32) -> Vec<Dibujo> {
+    if r.textos.len() != r.tramos.len() {
+        return Vec::new();
+    }
+    let caja = |t: &Tramo, base: f32| Rect::nuevo(t.x, base - 0.75 * t.letra.tam, t.ancho, 0.75 * t.letra.tam);
+    let mut fuera = vec![false; r.tramos.len()];
+    let mut out = Vec::new();
+    for i in 0..r.tramos.len() {
+        let (t, base) = (&r.tramos[i].0, r.tramos[i].1);
+        let tam = t.letra.tam;
+        if tam < 20.0 || tam < 2.5 * cuerpo || t.texto.trim().chars().count() < 3 {
+            continue;
+        }
+        let c = caja(t, base);
+        // Renglones de letra normal que caen dentro (el centro de su tramo): dos o más bases.
+        let mut bases: Vec<f32> = r
+            .tramos
+            .iter()
+            .enumerate()
+            .filter(|&(j, (o, b))| {
+                let (cx, cy) = (o.x + o.ancho / 2.0, b - 0.3 * o.letra.tam);
+                j != i && o.letra.tam < 0.5 * tam && cx > c.x && cx < c.derecha() && cy > c.y && cy < c.abajo()
+            })
+            .map(|(_, (_, b))| *b)
+            .collect();
+        bases.sort_by(f32::total_cmp);
+        bases.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        if bases.len() < 2 {
+            continue;
+        }
+        fuera[i] = true;
+        out.push(Dibujo { caja: Rect::nuevo(c.x, c.y, c.ancho, tam), elementos: vec![Elemento::Texto(r.textos[i].clone())] });
+    }
+    if !out.is_empty() {
+        let mut k = 0;
+        r.tramos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
+        let mut k = 0;
+        r.textos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
+    }
+    out
+}
+
 fn union(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
@@ -1800,6 +1850,32 @@ fn juntar_superpuestos(mut rs: Vec<Renglon>) -> Vec<Renglon> {
         }
     }
     rs
+}
+
+/// En una celda, las piezas de una misma línea base (dos cifras separadas por un hueco, en una
+/// celda que abarca dos columnas) son un renglón con una tabulación, no dos renglones: escritas
+/// una debajo de otra la fila crece y las cifras quedan en otra altura que las de al lado.
+fn juntar_misma_linea(mut rs: Vec<Renglon>) -> Vec<Renglon> {
+    rs.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.caja.x.total_cmp(&b.caja.x)));
+    let mut out: Vec<Renglon> = Vec::with_capacity(rs.len());
+    for r in rs {
+        if let Some(q) = out.last_mut() {
+            let tam = tam_renglon(q).min(tam_renglon(&r));
+            let ratio = tam_renglon(q).max(tam_renglon(&r)) / tam;
+            if (q.base - r.base).abs() < 0.2 * tam && ratio < 1.3 && (r.caja.x >= q.caja.derecha() || r.caja.derecha() <= q.caja.x) {
+                q.tramos.extend(r.tramos);
+                q.tramos.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let x0 = q.caja.x.min(r.caja.x);
+                let x1 = q.caja.derecha().max(r.caja.derecha());
+                let y0 = q.caja.y.min(r.caja.y);
+                let y1 = q.caja.abajo().max(r.caja.abajo());
+                q.caja = Rect::nuevo(x0, y0, x1 - x0, y1 - y0);
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
 }
 
 fn mismo_formato(a: &Tramo, b: &Tramo) -> bool {
@@ -2465,7 +2541,10 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     // 1b. Las casillas de un carácter de un formulario (el RUC, una fecha: una caja con
     //     marquitas «I» abajo, una por letra) se pintan en su sitio, como un dibujo: en el
     //     flujo, las marquitas acabarían sueltas y fuera de su caja.
-    let marcas = marcas_de_casillas(&mut r, &segs);
+    let mut marcas = marcas_de_casillas(&mut r, &segs);
+    // 1c. Las marcas de agua (un «Contents» enorme y claro detrás del índice): no son un
+    //     párrafo del flujo, que empujaría lo de debajo; se pintan en su sitio.
+    marcas.extend(marcas_de_agua(&mut r, cuerpo));
 
     // 2. Tablas con líneas y figuras (una gráfica con su rejilla y sus rótulos va entera como
     //    un dibujo; su rejilla no es una tabla), y el texto que cae en las celdas.
@@ -2584,7 +2663,7 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
         for (ci, &(f, c, nf, nc)) in tc.celdas.iter().enumerate() {
             let col = (tc.xs[c], tc.xs[c + nc]);
             let crudos = std::mem::take(&mut en_tabla[ti][ci]);
-            let rs = juntar_superpuestos(renglones(crudos));
+            let rs = juntar_misma_linea(juntar_superpuestos(renglones(crudos)));
             let b = BloqueTexto::de(rs);
             let mut ps = if b.renglones.is_empty() { Vec::new() } else { parrafos(&b, col) };
             // En una celda, «8.» es el número de la fila, no una lista de Word (que lo
@@ -2926,7 +3005,7 @@ fn tabla_de_renglones(b: &Banda) -> Option<Tabla> {
     let mut celdas = Vec::new();
     for (ci, &(f, c, nf, nc)) in tc.celdas.iter().enumerate() {
         let col = (tc.xs[c], tc.xs[c + nc]);
-        let rs = juntar_superpuestos(renglones(std::mem::take(&mut en[ci])));
+        let rs = juntar_misma_linea(juntar_superpuestos(renglones(std::mem::take(&mut en[ci]))));
         let bl = BloqueTexto::de(rs);
         let mut ps = if bl.renglones.is_empty() { Vec::new() } else { parrafos(&bl, col) };
         for p in &mut ps {
@@ -2965,7 +3044,7 @@ fn tabla_sin_lineas(b: &Banda) -> Option<Tabla> {
     let mut celdas: Vec<Celda> = Vec::new();
     for (fi, &base) in bases.iter().enumerate() {
         for (ci, c) in cols.iter().enumerate() {
-            let en: Vec<Renglon> = rs.iter().filter(|r| (r.base - base).abs() <= 2.0 && r.caja.x >= c.0 - 1.0 && r.caja.x <= c.1 + 1.0).map(|r| (*r).clone()).collect();
+            let en: Vec<Renglon> = juntar_misma_linea(rs.iter().filter(|r| (r.base - base).abs() <= 2.0 && r.caja.x >= c.0 - 1.0 && r.caja.x <= c.1 + 1.0).map(|r| (*r).clone()).collect());
             let ps = if en.is_empty() {
                 Vec::new()
             } else {
