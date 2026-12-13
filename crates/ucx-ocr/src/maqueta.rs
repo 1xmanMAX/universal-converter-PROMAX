@@ -128,8 +128,11 @@ fn altura_tipica(lineas: &[LineaOcr], alto_img: u32) -> f32 {
 pub fn analizar(img: &GrayImage, lineas: &[LineaOcr]) -> Maqueta {
     let umbral = umbral_otsu(img);
     let alto = altura_tipica(lineas, img.height());
-    let mut rayas = rayas(img, lineas, umbral, alto);
-    let recuadros = recuadros(img, &mut rayas, alto, umbral);
+    // Las rayas finas de las tablas suelen ser grises (y el JPEG las aclara): umbral a medio camino
+    // entre la tinta y el papel.
+    let umbral_rayas = ((umbral as u16 + gris_papel(img) as u16) / 2) as u8;
+    let mut rayas = rayas(img, lineas, umbral_rayas, alto);
+    let recuadros = recuadros(img, &mut rayas, alto, umbral_rayas);
     let tintas = lineas.iter().map(|l| tinta(img, l)).collect::<Vec<_>>();
     let tintas = marcar_negritas(tintas, lineas);
     // Las viñetas pueden ser grises (más claras que el texto): umbral a medio camino del papel.
@@ -186,7 +189,9 @@ fn juntar(por_fila: Vec<Vec<(usize, usize)>>) -> Vec<Tramo> {
         for (a, b) in ts {
             let k = vivos.iter().position(|t| {
                 let s = t.b.min(b) as isize - t.a.max(a) as isize;
-                s > 0 && s as usize * 2 >= (t.b - t.a).min(b - a)
+                // Solape de al menos la mitad de la más larga: una raya no se junta con el borde de
+                // una zona oscura que la toca.
+                s > 0 && s as usize * 2 >= (t.b - t.a).max(b - a)
             });
             match k {
                 Some(k) => {
@@ -250,6 +255,9 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
         let toca = |y: f32| out.iter().any(|r: &Raya| r.horizontal && (r.pos - y).abs() <= r.grosor / 2.0 + 4.0 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
         let cruza = out.iter().any(|r: &Raya| r.horizontal && r.pos > t.a as f32 && r.pos < t.b as f32 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
         let larga = (t.b - t.a) as f32 >= alto * 4.0;
+        if std::env::var_os("UCX_OCR_DEPURAR").is_some() {
+            eprintln!("ocr: vertical x {pos:.0} y {}..{} grosor {grosor} letras {en_letras} suelta {suelta} larga {larga} cruza {cruza}", t.a, t.b);
+        }
         if !en_letras && suelta && (larga || cruza || toca(t.a as f32) || toca(t.b as f32)) {
             out.push(Raya { horizontal: false, pos, desde: t.a as f32, hasta: t.b as f32, grosor: grosor.max(1.0), gris: gris_medio_v(img, t.a, t.b, t.p0, t.p1 + 1, umbral) });
         }
@@ -337,8 +345,9 @@ fn radio_esquinas(img: &GrayImage, k: CajaPx, grosor: f32, umbral: u8, tope: f32
     }
     pasos.sort_by(f32::total_cmp);
     // La mediana de las cuatro (una esquina puede tocar otra cosa).
-    let d = (pasos[1] + pasos[2]) / 2.0 - grosor / 2.0;
-    if d <= 1.5 { 0.0 } else { d / (1.0 - std::f32::consts::FRAC_1_SQRT_2) }
+    // Primera tinta en n = r·(1 − 1/√2) − g/(2√2) (el borde interior del trazo).
+    let n = (pasos[1] + pasos[2]) / 2.0;
+    if n <= 1.5 { 0.0 } else { (n + grosor * std::f32::consts::FRAC_1_SQRT_2 / 2.0) / (1.0 - std::f32::consts::FRAC_1_SQRT_2) }
 }
 
 fn gris_medio(img: &GrayImage, x0: usize, x1: usize, y0: usize, y1: usize, umbral: u8) -> u8 {
@@ -865,6 +874,54 @@ mod pruebas {
         let v = vinetas(&img, &lineas, umbral_otsu(&img));
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(!v[0].cuadrada && (v[0].caja.x - 64.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn una_casilla_es_un_cuadrado_hueco() {
+        let mut img = GrayImage::from_pixel(200, 100, image::Luma([250]));
+        for i in 0..30u32 {
+            for g in 0..3 {
+                img.put_pixel(20 + i, 40 + g, image::Luma([20]));
+                img.put_pixel(20 + i, 67 + g, image::Luma([20]));
+                img.put_pixel(20 + g, 40 + i, image::Luma([20]));
+                img.put_pixel(47 + g, 40 + i, image::Luma([20]));
+            }
+        }
+        // Una «O» rellena no es una casilla.
+        for y in 40..70u32 {
+            for x in 120..150u32 {
+                if ((x as f32 - 135.0).powi(2) + (y as f32 - 55.0).powi(2)).sqrt() <= 15.0 {
+                    img.put_pixel(x, y, image::Luma([20]));
+                }
+            }
+        }
+        let k = |x: f32| CajaPx { x, y: 38.0, ancho: 32.0, alto: 34.0 };
+        assert!(crate::reconocer::es_casilla(&img, k(19.0), 70.0, 30.0));
+        assert!(!crate::reconocer::es_casilla(&img, k(119.0), 70.0, 30.0));
+    }
+
+    #[test]
+    fn un_recuadro_redondeado() {
+        let mut img = GrayImage::from_pixel(600, 300, image::Luma([250]));
+        // Rectángulo 100..500 × 80..220 con esquinas de radio 20 y trazo de 3 px.
+        for y in 0..300u32 {
+            for x in 0..600u32 {
+                let (fx, fy) = (x as f32, y as f32);
+                let (cx, cy) = (fx.clamp(120.0, 480.0), fy.clamp(100.0, 200.0));
+                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                if (18.5..=21.5).contains(&d) {
+                    img.put_pixel(x, y, image::Luma([30]));
+                }
+            }
+        }
+        let lineas = vec![linea(260.0, 160.0, 80.0, 30.0)];
+        let m = analizar(&img, &lineas);
+        assert_eq!(m.recuadros.len(), 1, "{m:?}");
+        assert!(m.rayas.is_empty(), "{:?}", m.rayas);
+        let r = m.recuadros[0];
+        assert!((r.caja.x - 100.0).abs() < 3.0 && (r.caja.ancho - 400.0).abs() < 5.0, "{r:?}");
+        assert!((r.radio - 20.0).abs() < 6.0, "{r:?}");
+        assert!(m.figuras.is_empty(), "{:?}", m.figuras);
     }
 
     #[test]

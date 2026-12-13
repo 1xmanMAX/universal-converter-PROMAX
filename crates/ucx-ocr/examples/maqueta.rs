@@ -4,11 +4,12 @@ fn main() {
     for ruta in std::env::args().skip(1) {
         let img = image::open(&ruta).expect("leer").into_luma8();
         let t = std::time::Instant::now();
-        let pag = ucx_ocr::reconocer_pagina(&img, true).expect("ocr");
-        let base = pag.enderezada.as_ref().unwrap_or(&img);
-        let t2 = std::time::Instant::now();
-        let m = ucx_ocr::maqueta::analizar(base, &pag.lineas);
-        eprintln!("{ruta}: {} renglones en {:?}, ángulo {:.2}°, maqueta en {:?}", pag.lineas.len(), t2 - t, pag.angulo, t2.elapsed());
+        let (pag, m) = ucx_ocr::reconocer_editable(img, true, 0.0).expect("ocr");
+        let base = pag.enderezada.as_ref().expect("imagen");
+        if let Ok(d) = std::env::var("UCX_OCR_GUARDAR") {
+            let _ = base.save(&d);
+        }
+        eprintln!("{ruta}: {} renglones en {:?}, ángulo {:.2}°", pag.lineas.len(), t.elapsed(), pag.angulo);
         for (l, ti) in pag.lineas.iter().zip(&m.tintas) {
             println!("[{:.0},{:.0} {:.0}x{:.0} base {:.0} tinta {:.0} trazo {:.3}{}{} gris {}] {}", l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.base, l.altura_tinta, ti.trazo, if ti.negrita { " NEGRITA" } else { "" }, if ti.claro_sobre_oscuro { " CLARO" } else { "" }, ti.gris, l.texto);
         }

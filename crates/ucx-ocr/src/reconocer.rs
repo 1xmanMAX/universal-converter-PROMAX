@@ -177,6 +177,7 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
     drop(actual);
     lineas.retain(|l| l.confianza >= CONFIANZA_RUIDO);
     unir_renglones(&mut lineas);
+    partir_renglones(&mut lineas);
     // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
     let f = 1.0 / escala;
     for l in &mut lineas {
@@ -197,6 +198,19 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
         if t >= 3.0 {
             l.base = b;
             l.altura_tinta = t;
+        }
+    }
+    // Las casillas de los formularios que el modelo lee como letra («E», «O», «D», «口»): «☐».
+    for l in &mut lineas {
+        let mut cambio = false;
+        for p in &mut l.palabras {
+            if p.texto.chars().count() <= 2 && es_casilla(base, p.caja, l.base, l.altura_tinta) {
+                p.texto = "☐".into();
+                cambio = true;
+            }
+        }
+        if cambio {
+            l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
         }
     }
     // Letras sueltas enormes (texto vertical al margen, sellos, adornos leídos como «e», «a»): no
@@ -424,7 +438,8 @@ fn unir_renglones(lineas: &mut Vec<LineaOcr>) {
             let alto = a.alto.min(b.alto);
             let solape_v = a.abajo().min(b.abajo()) - a.y.max(b.y);
             let hueco = a.x.max(b.x) - a.derecha().min(b.derecha());
-            if solape_v >= alto * 0.6 && hueco < alto * 1.6 && (lineas[i].base - lineas[j].base).abs() < alto * 0.4 {
+            let parecidos = a.alto.max(b.alto) <= alto * 1.6;
+            if parecidos && solape_v >= alto * 0.6 && hueco < alto * 1.6 && (lineas[i].base - lineas[j].base).abs() < alto * 0.4 {
                 let b = lineas.remove(j);
                 let a = &mut lineas[i];
                 for p in b.palabras {
@@ -457,6 +472,96 @@ fn unir_renglones(lineas: &mut Vec<LineaOcr>) {
             i += 1;
         }
     }
+}
+
+/// `true` si en la caja de la palabra hay un cuadrado hueco (una casilla): tinta en los cuatro
+/// lados (filas y columnas casi llenas) y nada dentro.
+pub fn es_casilla(img: &GrayImage, k: CajaPx, base: f32, alto: f32) -> bool {
+    let (w, h) = img.dimensions();
+    let x0 = (k.x - 2.0).max(0.0) as u32;
+    let x1 = ((k.derecha() + 2.0) as u32).min(w);
+    let y0 = (base - alto * 1.5).max(0.0) as u32;
+    let y1 = ((base + alto * 0.4) as u32).min(h);
+    if x1 <= x0 + 4 || y1 <= y0 + 4 || alto < 6.0 {
+        return false;
+    }
+    let (mut min, mut max) = (255u8, 0u8);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.get_pixel(x, y).0[0];
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    if max < min + 60 {
+        return false;
+    }
+    let u = (min as u16 + max as u16) / 2;
+    let tinta = |x: u32, y: u32| (img.get_pixel(x, y).0[0] as u16) < u;
+    // Caja de la tinta.
+    let (mut bx0, mut by0, mut bx1, mut by1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if tinta(x, y) {
+                bx0 = bx0.min(x);
+                bx1 = bx1.max(x);
+                by0 = by0.min(y);
+                by1 = by1.max(y);
+            }
+        }
+    }
+    if bx0 > bx1 {
+        return false;
+    }
+    let (bw, bh) = ((bx1 - bx0 + 1) as f32, (by1 - by0 + 1) as f32);
+    if !(alto * 0.6..=alto * 1.7).contains(&bw) || !(alto * 0.6..=alto * 1.7).contains(&bh) || !(0.75..=1.33).contains(&(bw / bh)) {
+        return false;
+    }
+    let fila = |y: u32| (bx0..=bx1).filter(|&x| tinta(x, y)).count() as f32 / bw;
+    let col = |x: u32| (by0..=by1).filter(|&y| tinta(x, y)).count() as f32 / bh;
+    let g = ((bw.min(bh) * 0.2) as u32).max(1);
+    let lado = |v: &mut dyn Iterator<Item = f32>| v.fold(0.0f32, f32::max) >= 0.8;
+    let arriba = lado(&mut (by0..by0 + g).map(fila));
+    let abajo = lado(&mut (by1 + 1 - g..=by1).map(fila));
+    let izq = lado(&mut (bx0..bx0 + g).map(col));
+    let der = lado(&mut (bx1 + 1 - g..=bx1).map(col));
+    // Por dentro (el 60 % central), casi nada.
+    let (ix0, ix1, iy0, iy1) = (bx0 + (bw * 0.2) as u32, bx1 - (bw * 0.2) as u32, by0 + (bh * 0.2) as u32, by1 - (bh * 0.2) as u32);
+    let dentro = (iy0..=iy1).flat_map(|y| (ix0..=ix1).map(move |x| (x, y))).filter(|&(x, y)| tinta(x, y)).count() as f32;
+    let area = ((ix1 - ix0 + 1) * (iy1 - iy0 + 1)) as f32;
+    arriba && abajo && izq && der && dentro / area < 0.06
+}
+
+/// Parte los renglones por los huecos grandes entre palabras (más de 2,5 veces la altura de la
+/// tinta): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
+/// cabecera a varias columnas, y así cada trozo queda en su sitio (y el detector de tablas ve las
+/// celdas por separado).
+fn partir_renglones(lineas: &mut Vec<LineaOcr>) {
+    let mut out = Vec::with_capacity(lineas.len());
+    for l in lineas.drain(..) {
+        let hueco_max = l.altura_tinta.max(l.caja.alto * 0.5) * 2.5;
+        let cortes: Vec<usize> = (1..l.palabras.len()).filter(|&k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > hueco_max).collect();
+        if cortes.is_empty() {
+            out.push(l);
+            continue;
+        }
+        let mut ini = 0;
+        for fin in cortes.into_iter().chain(std::iter::once(l.palabras.len())) {
+            let pal: Vec<PalabraOcr> = l.palabras[ini..fin].to_vec();
+            ini = fin;
+            let x0 = pal[0].caja.x;
+            let x1 = pal.last().map_or(x0, |p| p.caja.derecha());
+            let n = pal.iter().map(|p| p.texto.chars().count()).sum::<usize>().max(1) as f32;
+            out.push(LineaOcr {
+                texto: pal.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" "),
+                caja: CajaPx { x: x0, ancho: x1 - x0, ..l.caja },
+                confianza: pal.iter().map(|p| p.confianza * p.texto.chars().count() as f32).sum::<f32>() / n,
+                palabras: pal,
+                ..l.clone()
+            });
+        }
+    }
+    *lineas = out;
 }
 
 fn union(rs: impl Iterator<Item = rten_imageproc::Rect<f32>>) -> CajaPx {

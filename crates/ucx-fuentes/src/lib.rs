@@ -198,6 +198,8 @@ pub fn familia_de_nombre_ps(ps: &str) -> (String, bool, bool) {
         .replace("Bold", "")
         .replace("Italic", "")
         .replace("Regular", "")
+        // (Las familias que se escriben con mayúsculas dentro: «DejaVuSans» es «DejaVu Sans».)
+        .replace("Deja Vu", "DejaVu")
         .trim()
         .to_string();
     (if fam.is_empty() { s.to_string() } else { fam }, negrita, cursiva)
@@ -465,6 +467,17 @@ impl Libreria {
             }
         }
         mejor.map(|(_, i)| Eleccion { cara: i, negrita_falsa: negrita && !caras[i].negrita, cursiva_falsa: cursiva && !caras[i].cursiva })
+    }
+
+    /// Si hay alguna cara de esa familia (integrada, del sistema o añadida) o una integrada que
+    /// mide como ella.
+    pub fn familia_disponible(&self, familia: &str) -> bool {
+        let f = familia.trim().to_lowercase();
+        if equivalente_metrico(&f).is_some() || self.buscar(&f, false, false, false).is_some() {
+            return true;
+        }
+        self.indexar_sistema();
+        self.buscar(&f, false, false, false).is_some()
     }
 
     /// La cara que pinta una letra pedida. Orden: la familia tal cual (integradas y del

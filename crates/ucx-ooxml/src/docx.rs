@@ -194,7 +194,39 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
 }
 
 fn familia(t: &Tramo) -> String {
-    ucx_fuentes::nombre_office(&t.letra.familia)
+    familia_escrita(&t.letra.familia)
+}
+
+/// El nombre de letra que se escribe en el Word. Una familia que no hay en este equipo (ni una
+/// integrada que mida como ella), como la Gotham de un informe, se escribe como la sustituta con
+/// que se mide (Arial, Times New Roman o Courier New): si no, Word y LibreOffice la cambian por
+/// la suya (DejaVu Sans, más ancha) y los renglones se parten donde no se partían y las hojas se
+/// desbordan. Las letras de escrituras asiáticas o árabes se dejan: el programa que abre el Word
+/// tiene sus propias sustitutas para ellas.
+fn familia_escrita(familia: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let n = ucx_fuentes::nombre_office(familia);
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&n) {
+        return v.clone();
+    }
+    let bajo = n.to_lowercase();
+    let asiatica = ["mincho", "gothic", "song", "hei", "kai", "ming", "simsun", "yahei", "batang", "gulim", "dotum", "malgun", "meiryo", "arab", "naskh", "noto", "cjk", "symbol", "dingbat", "wingding", "math"]
+        .iter()
+        .any(|k| bajo.contains(k))
+        || !n.is_ascii();
+    let v = if n.is_empty() || asiatica || Libreria::global().familia_disponible(&n) {
+        n.clone()
+    } else if ucx_fuentes::es_fija(&n) {
+        "Courier New".to_string()
+    } else if ucx_fuentes::es_serif(&n) {
+        "Times New Roman".to_string()
+    } else {
+        "Arial".to_string()
+    };
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(n, v.clone());
+    v
 }
 
 impl Escritor<'_> {
@@ -545,7 +577,7 @@ impl Escritor<'_> {
                     tw(alto)
                 );
                 let mp = (e.letra.tam * 2.0).round().max(2.0) as i32;
-                let f = ucx_fuentes::nombre_office(&e.letra.familia);
+                let f = familia_escrita(&e.letra.familia);
                 let rpr = format!(r#"<w:rPr><w:rFonts w:ascii="{0}" w:hAnsi="{0}" w:cs="{0}"/><w:sz w:val="{mp}"/><w:szCs w:val="{mp}"/></w:rPr>"#, esc(&f));
                 let anclas = std::mem::take(&mut self.anclas);
                 let _ = write!(

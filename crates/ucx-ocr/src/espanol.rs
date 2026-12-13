@@ -143,18 +143,18 @@ pub fn restaurar(texto: &str) -> String {
     let mut i = 0;
     let sigue_desde = |j: usize| cs[j..].iter().copied().find(|c| !c.is_whitespace());
     // ¿Qué cierra la frase que empieza en `j`: una pregunta o una exclamación?
-    let cierre = |j: usize| -> char {
+    let cierre = |j: usize| -> Option<char> {
         for k in j..cs.len() {
             // Un «?» pegado a una letra y seguido de minúscula es una tilde («Qu? sorpresa»).
             let letra = cs[k] == '?' && k > 0 && cs[k - 1].is_alphabetic() && sigue_desde(k + 1).is_some_and(char::is_lowercase);
             if matches!(cs[k], '?' | '!') && !letra && !cs.get(k + 1).is_some_and(|c| c.is_alphabetic() || *c == '?') {
-                return if cs[k] == '!' { '¡' } else { '¿' };
+                return Some(if cs[k] == '!' { '¡' } else { '¿' });
             }
             if cs[k] == '.' {
                 break;
             }
         }
-        '¿'
+        None
     };
     while i < cs.len() {
         let c = cs[i];
@@ -174,7 +174,13 @@ pub fn restaurar(texto: &str) -> String {
         }
         // Signos de apertura mal leídos: «iQué», «;Qué», «?Cuándo» (pegados a una mayúscula).
         if tras_espacio && matches!(c, 'i' | ';' | '?' | 'j') && cs.get(i + 1).is_some_and(|c| c.is_uppercase()) && (c != 'i' && c != 'j' || inicio_frase || cs[..i].iter().rev().find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, ',' | '.' | '!' | '?'))) {
-            out.push(if c == '?' { '¿' } else { cierre(i + 1) });
+            // Sin una pregunta o exclamación que cierre la frase no es un signo de apertura: un «?»
+            // es una mota o una casilla mal leída («2. ?Resumen») y se quita; «i», «j» o «;» se quedan.
+            match cierre(i + 1) {
+                Some(s) => out.push(s),
+                None if c == '?' => {}
+                None => out.push(c),
+            }
             i += 1;
             continue;
         }
@@ -198,17 +204,59 @@ pub fn restaurar(texto: &str) -> String {
         out.push(c);
         i += 1;
     }
-    abrir_signos(&out)
+    minusculas(&abrir_signos(&out), ES)
+}
+
+/// Las letras que en minúscula y en mayúscula tienen la misma forma (solo cambia el tamaño) y que
+/// el modelo confunde: «que Se repartieron», «acuerdos Con cinco».
+const AMBIGUAS: &str = "cosuvwxz";
+
+/// Pone en minúscula una palabra vacía («Se», «Con», «So») que el modelo leyó con mayúscula en
+/// medio de una frase: tras una palabra en minúscula o una coma, con la inicial de forma ambigua.
+fn minusculas(t: &str, vacias: &[&str]) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut previo: Option<char> = None; // último carácter que no es espacio
+    let mut resto = t;
+    while !resto.is_empty() {
+        let ini = resto.find(|c: char| c.is_alphabetic()).unwrap_or(resto.len());
+        let (antes, desde) = resto.split_at(ini);
+        out.push_str(antes);
+        if let Some(c) = antes.chars().rev().find(|c| !c.is_whitespace()) {
+            previo = Some(c);
+        }
+        let fin = desde.find(|c: char| !c.is_alphabetic()).unwrap_or(desde.len());
+        let (w, sigue) = desde.split_at(fin);
+        if w.is_empty() {
+            break;
+        }
+        let mut cs = w.chars();
+        let primera = cs.next().unwrap_or(' ');
+        let baja = w.to_lowercase();
+        let cambiar = primera.is_uppercase()
+            && cs.all(|c| c.is_lowercase())
+            && AMBIGUAS.contains(primera.to_ascii_lowercase())
+            && vacias.contains(&baja.as_str())
+            && previo.is_some_and(|p| p.is_lowercase() || p == ',');
+        out.push_str(if cambiar { &baja } else { w });
+        previo = w.chars().last();
+        resto = sigue;
+    }
+    out
 }
 
 /// Para el texto que no es castellano: el «?» entre letras es un apóstrofo («don?t»).
 pub fn limpiar(texto: &str) -> String {
     let cs: Vec<char> = texto.chars().collect();
-    cs.iter()
+    let t: String = cs
+        .iter()
         .enumerate()
         .map(|(i, &c)| if c == '?' && i > 0 && cs[i - 1].is_alphabetic() && cs.get(i + 1).is_some_and(|c| c.is_alphabetic()) { '\'' } else { c })
-        .collect()
+        .collect();
+    minusculas(&t, EN_MINUSCULAS)
 }
+
+/// Palabras vacías del inglés con inicial de forma ambigua (ver [`minusculas`]).
+const EN_MINUSCULAS: &[&str] = &["of", "on", "or", "our", "so", "such", "some", "used", "using", "upon", "over", "would", "was", "were", "with", "we", "which", "while", "can", "could", "since", "should", "only", "other", "to"];
 
 /// Pone «¿»/«¡» al principio de la frase que acaba en «?»/«!» si no los tiene.
 fn abrir_signos(t: &str) -> String {
@@ -234,7 +282,8 @@ fn abrir_signos(t: &str) -> String {
         if j > 0 && cs[j - 1] == abre {
             continue;
         }
-        while j < i && cs[j].is_whitespace() {
+        // (Una casilla al principio no es parte de la pregunta: «☐ ¿Cumple?».)
+        while j < i && (cs[j].is_whitespace() || matches!(cs[j], '☐' | '☑' | '☒')) {
             j += 1;
         }
         if j < i && cs[j] != abre {
@@ -272,6 +321,11 @@ mod pruebas {
         assert!(!parece_espanol("The bridge construction started in January and will finish next year"));
         assert_eq!(restaurar("Se revisó Ia dirección V el teléfono. Ilegar?"), "Se revisó la dirección y el teléfono. ¿llegar?");
         assert_eq!(limpiar("I don?t know?"), "I don't know?");
+        // Un «?» que no abre ninguna pregunta es una mota.
+        assert_eq!(restaurar("2. ?Resumen econ?mico"), "2. Resumen económico");
+        assert_eq!(restaurar("acuerdos Con cinco ayuntamientos, que Se repartieron. Con todo"), "acuerdos con cinco ayuntamientos, que se repartieron. Con todo");
+        assert_eq!(limpiar("results Of the model. Of course"), "results of the model. Of course");
+        assert_eq!(restaurar("☐ Cumple?"), "☐ ¿Cumple?");
     }
 }
 

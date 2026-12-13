@@ -366,17 +366,16 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
                 let editable = op.capa == Capa::Visible;
                 let r = lienzo(&h.paginas[i], &h.recursos, op.ppp, editable).and_then(|(img, color, sx, sy, ox, oy)| {
                     let (w, alto) = img.dimensions();
-                    let mut pag = reconocer_pagina(&img, op.acentos)?;
-                    pag.lineas.retain(|l| l.confianza >= op.confianza_minima);
                     if !editable {
+                        let mut pag = reconocer_pagina(&img, op.acentos)?;
+                        pag.lineas.retain(|l| l.confianza >= op.confianza_minima);
                         drop(img);
                         return Ok(lineas_a_textos(&pag.al_marco_original(w, alto), (sx, sy), (ox, oy), op.capa));
                     }
                     // Para lo editable todo va en el marco enderezado (la imagen se quita).
-                    let gris = pag.enderezada.take().unwrap_or(img);
+                    let (mut pag, maq) = reconocer_editable(img, op.acentos, op.confianza_minima)?;
+                    let gris = pag.enderezada.take().expect("reconocer_editable devuelve la imagen");
                     let color = color.map(|c| if pag.angulo != 0.0 { maqueta::girar_rgb(&c, pag.angulo) } else { c });
-                    let mut maq = maqueta::analizar(&gris, &pag.lineas);
-                    quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
                     let color = color.unwrap_or_else(|| image::DynamicImage::ImageLuma8(gris).into_rgb8());
                     let mut els = no_texto(&maq, &pag.lineas, &color, (sx, sy), (ox, oy), &h.recursos, i);
                     els.extend(lineas_a_textos_con(&pag.lineas, (sx, sy), (ox, oy), op.capa, &maq.tintas));
@@ -397,6 +396,84 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
         }
     }
     Ok(hechas)
+}
+
+/// Reconocimiento para lo editable: el texto de la página (enderezada) y lo que no es texto
+/// ([`Maqueta`]), con el texto claro de las zonas oscuras leído en negativo y las viñetas que el
+/// modelo leyó como letra quitadas del texto. `enderezada` del resultado siempre trae la imagen
+/// (la original si no hubo que girarla).
+pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) -> Result<(crate::reconocer::PaginaOcr, Maqueta), String> {
+    let mut pag = reconocer_pagina(&img, acentos)?;
+    pag.lineas.retain(|l| l.confianza >= confianza_minima);
+    let gris = pag.enderezada.take().unwrap_or(img);
+    let mut maq = maqueta::analizar(&gris, &pag.lineas);
+    // Texto claro en zonas oscuras que el modelo no vio (cabeceras de tabla, bandas): se lee en
+    // negativo y se vuelve a analizar con él.
+    let claros = ocr_en_negativo(&gris, &maq, &pag.lineas, acentos);
+    if !claros.is_empty() {
+        pag.lineas.extend(claros);
+        maq = maqueta::analizar(&gris, &pag.lineas);
+    }
+    quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
+    pag.enderezada = Some(gris);
+    Ok((pag, maq))
+}
+
+/// Segunda pasada sobre las figuras: las oscuras (fondo más oscuro que el papel) se leen en
+/// negativo, porque el modelo apenas detecta el texto blanco sobre fondo oscuro; las pequeñas y
+/// claras se vuelven a leer solas (palabras sueltas que la detección de la página se saltó). Devuelve los renglones nuevos, en el marco de la
+/// página, que no se solapan con los que ya había.
+fn ocr_en_negativo(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: bool) -> Vec<LineaOcr> {
+    let mut out = Vec::new();
+    let alto = {
+        let mut a: Vec<f32> = lineas.iter().map(|l| l.altura_tinta).collect();
+        a.sort_by(f32::total_cmp);
+        a.get(a.len() / 2).copied().unwrap_or(10.0)
+    };
+    for f in &maq.figuras {
+        let (x0, y0) = (f.caja.x.max(0.0) as u32, f.caja.y.max(0.0) as u32);
+        let (w, h) = ((f.caja.ancho as u32).min(gris.width().saturating_sub(x0)), (f.caja.alto as u32).min(gris.height().saturating_sub(y0)));
+        if w < 8 || h < 8 || (h as f32) > alto * 12.0 {
+            continue;
+        }
+        let recorte = image::imageops::crop_imm(gris, x0, y0, w, h).to_image();
+        let mut v: Vec<u8> = recorte.as_raw().clone();
+        v.sort_unstable();
+        // Oscura (la mediana por debajo de 140, con algo claro dentro: el texto) se lee en negativo;
+        // una clara y pequeña (un número o una palabra que la primera pasada se saltó), tal cual.
+        let oscura = v[v.len() / 2] <= 140 && v[v.len() * 97 / 100] >= v[v.len() / 2].saturating_add(60);
+        if !oscura && (h as f32) > alto * 4.0 {
+            continue;
+        }
+        let mut neg = recorte;
+        if oscura {
+            image::imageops::invert(&mut neg);
+        }
+        // Con margen de papel alrededor (el detector no ve el texto pegado al borde).
+        let m = (alto as u32).max(8);
+        let mut lienzo = GrayImage::from_pixel(w + 2 * m, h + 2 * m, image::Luma([255]));
+        image::imageops::replace(&mut lienzo, &neg, m as i64, m as i64);
+        let Ok(p) = reconocer_pagina(&lienzo, acentos) else { continue };
+        for mut l in p.lineas.into_iter().filter(|l| l.confianza >= if oscura { 0.5 } else { 0.6 }) {
+            let (dx, dy) = (x0 as f32 - m as f32, y0 as f32 - m as f32);
+            l.caja.x += dx;
+            l.caja.y += dy;
+            l.base += dy;
+            for q in &mut l.palabras {
+                q.caja.x += dx;
+                q.caja.y += dy;
+            }
+            let repetido = lineas.iter().chain(out.iter()).any(|o: &LineaOcr| {
+                let ix = o.caja.derecha().min(l.caja.derecha()) - o.caja.x.max(l.caja.x);
+                let iy = o.caja.abajo().min(l.caja.abajo()) - o.caja.y.max(l.caja.y);
+                ix > 0.0 && iy > 0.0 && ix * iy > 0.3 * l.caja.ancho * l.caja.alto
+            });
+            if !repetido {
+                out.push(l);
+            }
+        }
+    }
+    out
 }
 
 /// Si el modelo leyó la viñeta como una letra suelta («e», «o», «.») al principio del renglón,
