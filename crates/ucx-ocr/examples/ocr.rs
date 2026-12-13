@@ -1,13 +1,21 @@
 //! `cargo run --release -p ucx-ocr --example ocr -- imagen.png…` : el texto reconocido, con cajas.
 //! Con `UCX_OCR_CRUDO=1`, tal cual sale del modelo (sin devolver tildes); con `UCX_OCR_DEPURAR=1`,
-//! los pasos y sus tiempos; con `UCX_OCR_PALABRAS=1`, también cada palabra con su caja.
+//! los pasos y sus tiempos; con `UCX_OCR_PALABRAS=1`, también cada palabra con su caja; con
+//! `UCX_OCR_EDITABLE=1`, los renglones como salen para Word (enderezados, con celdas releídas).
 fn main() {
     let crudo = std::env::var_os("UCX_OCR_CRUDO").is_some();
     let palabras = std::env::var_os("UCX_OCR_PALABRAS").is_some();
     for ruta in std::env::args().skip(1) {
         let b = std::fs::read(&ruta).expect("leer");
         let t = std::time::Instant::now();
-        let r = image::load_from_memory(&b).map_err(|e| e.to_string()).and_then(|i| ucx_ocr::reconocer_gris_con(&i.into_luma8(), !crudo));
+        let editable = std::env::var_os("UCX_OCR_EDITABLE").is_some();
+        let r = image::load_from_memory(&b).map_err(|e| e.to_string()).and_then(|i| {
+            if editable {
+                ucx_ocr::reconocer_editable(i.into_luma8(), !crudo, 0.0).map(|(p, _)| p.lineas)
+            } else {
+                ucx_ocr::reconocer_gris_con(&i.into_luma8(), !crudo)
+            }
+        });
         match r {
             Ok(ls) => {
                 for l in &ls {

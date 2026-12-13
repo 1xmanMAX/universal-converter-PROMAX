@@ -457,10 +457,20 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
         })
         .collect();
     det.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let cual = |x: f32| -> Option<usize> {
+    // La palabra detectada de un carácter: la que más se solapa con el principio de su caja (donde
+    // lo emitió el modelo y un poco más), o la más cercana.
+    let cual = |l: f32, r: f32| -> Option<usize> {
         if det.is_empty() {
             return None;
         }
+        let (a, b) = (l, l + (r - l).clamp(1.0, alto * 0.4));
+        let solape = det.iter().enumerate().map(|(i, d)| (i, b.min(d.1) - a.max(d.0))).max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, s)) = solape
+            && s > 0.0
+        {
+            return Some(i);
+        }
+        let x = l + 1.0;
         det.iter()
             .enumerate()
             .map(|(i, d)| (i, if x < d.0 { d.0 - x } else if x > d.1 { x - d.1 } else { 0.0 }))
@@ -482,8 +492,11 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
             x0 = x0.max(det[i].0 - 2.0).min(x1 - 1.0);
         }
         if let Some(j) = actual.last().and_then(|c| c.3) {
-            // La caja no pasa del final de la palabra detectada en la que acaba.
-            x1 = x1.min(det[j].1 + 2.0).max(x0 + 1.0);
+            // La caja no pasa del final de la palabra detectada en la que acaba (ni se queda antes
+            // de la última letra, si el detector no la vio entera).
+            let ultima = actual.last().map_or(x0, |c| c.1);
+            let tope = if ultima > det[j].1 - 2.0 { ultima + alto * 0.6 } else { det[j].1 + 2.0 };
+            x1 = x1.min(tope).max(x0 + 1.0);
         }
         out.push((t, x0, x1));
         actual.clear();
@@ -495,7 +508,7 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
             continue;
         }
         // Dónde emitió el modelo el carácter: el principio de su caja.
-        let i = cual(l + 1.0);
+        let i = cual(l, r);
         if let (Some(prev), Some(i)) = (actual.last().and_then(|p| p.3), i)
             && i > prev
             && det[i].0 - det[prev].1 >= hueco_min
@@ -513,7 +526,7 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
         let hueco = b.1 - a.2;
         let decimales = |t: &str| {
             let mut cs = t.chars();
-            matches!(cs.next(), Some('.' | ',')) && (1..=2).contains(&cs.clone().count()) && cs.all(|ch| ch.is_ascii_digit())
+            matches!(cs.next(), Some('.' | ',')) && (1..=3).contains(&cs.clone().count()) && cs.all(|ch| ch.is_ascii_digit())
         };
         let pegar = cifra(&a.0)
             && cifra(&b.0)
@@ -652,12 +665,12 @@ pub fn es_casilla(img: &GrayImage, k: CajaPx, base: f32, alto: f32) -> bool {
     arriba && abajo && izq && der && dentro / area < 0.06
 }
 
-/// Parte los renglones por los huecos muy grandes entre palabras (más de 3 veces la altura de la
+/// Parte los renglones por los huecos muy grandes entre palabras (más de 2,5 veces la altura de la
 /// tinta: el espacio más ancho de un renglón justificado no llega a 1,5): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
 /// cabecera a varias columnas, y así cada trozo queda en su sitio (y el detector de tablas ve las
 /// celdas por separado).
 fn partir_renglones(lineas: &mut Vec<LineaOcr>) {
-    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 3.0);
+    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 2.5);
 }
 
 /// Parte cada renglón antes de la palabra `k` cuando `cortar(renglón, k)`.

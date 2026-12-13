@@ -416,9 +416,7 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
     }
     // Cifras y palabras sueltas de las filas de una tabla que la primera pasada no vio o dio por
     // ruido (la cantidad «2» de una factura, el «1» de «Región 1»): se releen solas.
-    let sueltas = tinta_suelta(&gris, &maq, &pag.lineas, acentos);
-    if !sueltas.is_empty() {
-        pag.lineas.extend(sueltas);
+    if tinta_suelta(&gris, &maq, &mut pag.lineas, acentos) {
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
     // Un renglón que cruza una raya vertical son dos celdas: se parte por la raya.
@@ -440,6 +438,9 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
     quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
+    for l in &pag.lineas {
+        crate::reconocer::depurar(|| format!("renglón {:.0},{:.0} {:.0}x{:.0} base {:.0}: {}", l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.base, l.palabras.iter().map(|p| format!("[{:.0}-{:.0}]{}", p.caja.x, p.caja.derecha(), p.texto)).collect::<Vec<_>>().join(" ")));
+    }
     pag.enderezada = Some(gris);
     Ok((pag, maq))
 }
@@ -515,14 +516,14 @@ fn partir_palabras_en_rayas(img: &GrayImage, lineas: &mut [LineaOcr], verticales
 /// suele ser una celda de tabla que el reconocimiento de la página se saltó (las cifras sueltas
 /// dan poca confianza y se toman por motas). Se relee cada trozo solo, recortado y sin lo que ya
 /// es de otros renglones, y se queda si es una cifra o algo que se lee con confianza.
-fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: bool) -> Vec<LineaOcr> {
+fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &mut Vec<LineaOcr>, acentos: bool) -> bool {
     let (w, h) = (gris.width() as usize, gris.height() as usize);
     let a = {
         let mut v: Vec<f32> = lineas.iter().map(|l| l.altura_tinta).filter(|t| *t > 3.0).collect();
         v.sort_by(f32::total_cmp);
         match v.get(v.len() / 2) {
             Some(&m) if v.len() >= 3 => m,
-            _ => return Vec::new(),
+            _ => return false,
         }
     };
     let umbral = maqueta::umbral_otsu(gris);
@@ -536,7 +537,7 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: b
             cubierto[y * w + x0.min(x1)..y * w + x1].iter_mut().for_each(|c| *c = true);
         }
     };
-    for l in lineas {
+    for l in lineas.iter() {
         let m = l.altura_tinta * 0.2;
         tapar(l.caja.x - m, l.caja.y - m * 0.5, l.caja.derecha() + m, l.caja.abajo() + m * 0.5);
     }
@@ -622,14 +623,17 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: b
             trozos.push((ini, fin + 1, ty0, ty1 + 1, l.base, k));
         }
     }
-    let mut out: Vec<LineaOcr> = Vec::new();
+    let mut out: Vec<(usize, LineaOcr)> = Vec::new();
     for &(x0, x1, y0, y1, base, k) in &trozos {
         let l = &lineas[k];
         let t = l.altura_tinta;
         // Junto a su renglón, o en la columna de otro renglón (una celda de la misma columna).
         let junto = (x0 as f32 - l.caja.derecha()).abs() <= t * 3.0 || (l.caja.x - x1 as f32).abs() <= t * 3.0;
         let columna = lineas.iter().any(|o| (o.base - base).abs() > t && o.caja.x < x1 as f32 && x0 as f32 <= o.caja.derecha());
-        if !junto && !columna {
+        // Entre dos renglones de su misma fila (una celda en medio de una fila de tabla).
+        let fila = |o: &&LineaOcr| (o.base - base).abs() <= t * 0.4;
+        let entre = lineas.iter().filter(fila).any(|o| o.caja.derecha() <= x0 as f32) && lineas.iter().filter(fila).any(|o| o.caja.x >= x1 as f32);
+        if !junto && !columna && !entre {
             continue;
         }
         // El recorte, sin lo que es de otros, con papel alrededor.
@@ -650,12 +654,12 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: b
             // El detector no ve un «1» solo (un palo): en una columna de cifras, lo es.
             let (aw, ah) = ((x1 - x0) as f32, (y1 - y0) as f32);
             let tinta = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| oscuro(x, y)).count() as f32;
-            let cifras_en_columna = lineas.iter().any(|o| {
-                (o.base - base).abs() > t && o.caja.x < x1 as f32 + t && x0 as f32 <= o.caja.derecha() + t && !o.texto.is_empty() && o.texto.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
-            });
+            let numero = |o: &LineaOcr| !o.texto.is_empty() && o.texto.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',');
+            let cifras_en_columna = lineas.iter().any(|o| (o.base - base).abs() > t && o.caja.x < x1 as f32 + t && x0 as f32 <= o.caja.derecha() + t && numero(o))
+                || (entre && lineas.iter().filter(fila).any(|o| o.caja.x >= x1 as f32 && numero(o)));
             if cifras_en_columna && aw <= ah * 0.55 && (t * 0.65..=t * 1.2).contains(&ah) && tinta >= aw * ah * 0.4 {
                 let caja = crate::CajaPx { x: x0 as f32, y: l.caja.y, ancho: aw, alto: l.caja.alto };
-                out.push(LineaOcr { texto: "1".into(), caja, base: y1 as f32, altura_tinta: ah, palabras: vec![crate::reconocer::PalabraOcr { texto: "1".into(), caja, confianza: 0.3 }], confianza: 0.3, angulo: l.angulo });
+                out.push((k, LineaOcr { texto: "1".into(), caja, base: y1 as f32, altura_tinta: ah, palabras: vec![crate::reconocer::PalabraOcr { texto: "1".into(), caja, confianza: 0.3 }], confianza: 0.3, angulo: l.angulo }));
                 crate::reconocer::depurar(|| format!("suelta (palo) en {x0},{y0}: «1»"));
             }
             continue;
@@ -663,7 +667,7 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: b
         for mut r in p.al_marco_original(lienzo.width(), lienzo.height()) {
             let alnum = r.texto.chars().filter(|c| c.is_alphanumeric()).count();
             let cifras = r.texto.chars().filter(|c| c.is_ascii_digit()).count();
-            if alnum == 0 || !(r.confianza >= 0.55 || (cifras * 2 > alnum && r.confianza >= 0.2)) {
+            if alnum == 0 || !(r.confianza >= 0.5 || (cifras * 2 > alnum && r.confianza >= 0.2)) {
                 continue;
             }
             let (dx, dy) = (cx0 as f32 - mg as f32, cy0 as f32 - mg as f32);
@@ -679,10 +683,38 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos: b
                 continue;
             }
             crate::reconocer::depurar(|| format!("suelta ({:.2}) en {:.0},{:.0}: «{}»", r.confianza, r.caja.x, r.caja.y, r.texto));
-            out.push(r);
+            out.push((k, r));
         }
     }
-    out
+    // Cada trozo leído va con la línea base y la altura de su fila (una cifra es más baja que las
+    // astas y tildes del renglón: saldría en letra más pequeña); pegado a un renglón de la fila
+    // (a menos de una altura y media), se le une: «Región» + «4».
+    let cambia = !out.is_empty();
+    for (k, mut r) in out {
+        let (base, t) = (lineas[k].base, lineas[k].altura_tinta);
+        // (El trozo está asentado en la línea base de la fila: la medida en el recorte es peor.)
+        let dy = base - r.base;
+        r.base = base;
+        r.caja.y += dy;
+        r.palabras.iter_mut().for_each(|p| p.caja.y += dy);
+        r.altura_tinta = r.altura_tinta.max(t);
+        let vecino = lineas.iter().position(|o| {
+            (o.base - r.base).abs() <= t * 0.4 && (r.caja.x - o.caja.derecha()).max(o.caja.x - r.caja.derecha()) < t * 1.5 && (r.caja.x - o.caja.derecha()).max(o.caja.x - r.caja.derecha()) > -2.0
+        });
+        match vecino {
+            Some(j) => {
+                let o = &mut lineas[j];
+                o.palabras.extend(r.palabras);
+                o.palabras.sort_by(|a, b| a.caja.x.total_cmp(&b.caja.x));
+                o.texto = o.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+                let x1 = o.caja.derecha().max(r.caja.derecha());
+                o.caja.x = o.caja.x.min(r.caja.x);
+                o.caja.ancho = x1 - o.caja.x;
+            }
+            None => lineas.push(r),
+        }
+    }
+    cambia
 }
 
 /// Segunda pasada sobre las figuras: las oscuras (fondo más oscuro que el papel) se leen en
