@@ -82,7 +82,7 @@ pub fn reconocer_gris(img: &GrayImage) -> Result<Vec<LineaOcr>, String> {
 const ALTURA_IDEAL: f32 = 18.0;
 
 /// Los renglones con menos confianza que esto son ruido (motas, bordes del escaneo).
-const CONFIANZA_RUIDO: f32 = 0.35;
+pub(crate) const CONFIANZA_RUIDO: f32 = 0.35;
 
 /// Una página reconocida en su marco **enderezado**: si estaba torcida, `enderezada` es la imagen
 /// girada (mismo tamaño que la original) y las cajas de `lineas` son las de esa imagen.
@@ -143,30 +143,12 @@ pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) 
     if w < 8 || h < 8 {
         return Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None });
     }
-    let redimensionar = |src: &GrayImage, f: f32| {
-        let (nw, nh) = (((w as f32 * f).round() as u32).max(8), ((h as f32 * f).round() as u32).max(8));
-        let filtro = if f < 1.0 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::CatmullRom };
-        image::imageops::resize(src, nw, nh, filtro)
-    };
     // 1. Sonda: una imagen grande se mide ya reducida a la mitad (detectar cuesta en proporción a
     //    los píxeles). De ella salen la altura de las palabras (la escala) y el giro.
     let f_sonda = if w.max(h) > 2000 { 0.5 } else { 1.0 };
     let sonda: std::borrow::Cow<GrayImage> = if f_sonda < 1.0 { std::borrow::Cow::Owned(redimensionar(img, f_sonda)) } else { std::borrow::Cow::Borrowed(img) };
     let (palabras, renglones) = detectar(m, &sonda)?;
-    let mut alturas: Vec<f32> = palabras.iter().filter(|p| p.prob > 0.4).map(|p| p.rect.width().min(p.rect.height()) / f_sonda).collect();
-    alturas.sort_by(f32::total_cmp);
-    let mediana = alturas.get(alturas.len() / 2).copied().unwrap_or(ALTURA_IDEAL);
-    depurar(|| format!("{} palabras, altura mediana {mediana:.1} px", alturas.len()));
-    let mut escala = if alturas.len() >= 3 && mediana > ALTURA_IDEAL * 1.3 {
-        ALTURA_IDEAL / mediana
-    } else if alturas.len() >= 3 && mediana < ALTURA_IDEAL * 0.6 {
-        (ALTURA_IDEAL * 0.8 / mediana).min(2.5)
-    } else {
-        1.0
-    };
-    if alturas.len() < 3 || (escala / f_sonda - 1.0).abs() <= 0.2 {
-        escala = f_sonda;
-    }
+    let escala = escala_lectura(&palabras, f_sonda);
     // 2. El giro: la página entera se endereza (a su resolución) y todo sigue en ese marco, así
     //    las celdas de una fila de tabla y las columnas quedan alineadas de verdad.
     let angulo = inclinacion(&renglones);
@@ -179,8 +161,240 @@ pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) 
         let (p, r) = detectar(m, &actual)?;
         (p, r, actual)
     };
-    let mut lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
+    let lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
     drop(actual);
+    let girada = enderezada.is_some();
+    let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(img), escala, if girada { angulo } else { 0.0 }, idioma, ruido);
+    Ok(PaginaOcr { lineas, angulo: if girada { angulo } else { 0.0 }, enderezada })
+}
+
+/// `img` a `f` veces su tamaño (al menos 8 px por lado).
+fn redimensionar(img: &GrayImage, f: f32) -> GrayImage {
+    let (w, h) = img.dimensions();
+    let (nw, nh) = (((w as f32 * f).round() as u32).max(8), ((h as f32 * f).round() as u32).max(8));
+    let filtro = if f < 1.0 { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::CatmullRom };
+    image::imageops::resize(img, nw, nh, filtro)
+}
+
+/// La escala a la que se lee una imagen, por la altura de las palabras que se detectaron en ella
+/// a `f_sonda` veces su tamaño (ver [`ALTURA_IDEAL`]); `f_sonda` si no hace falta cambiarla.
+fn escala_lectura(palabras: &[Detectada], f_sonda: f32) -> f32 {
+    let mut alturas: Vec<f32> = palabras.iter().filter(|p| p.prob > 0.4).map(|p| p.rect.width().min(p.rect.height()) / f_sonda).collect();
+    alturas.sort_by(f32::total_cmp);
+    let mediana = alturas.get(alturas.len() / 2).copied().unwrap_or(ALTURA_IDEAL);
+    depurar(|| format!("{} palabras, altura mediana {mediana:.1} px", alturas.len()));
+    let escala = if alturas.len() >= 3 && mediana > ALTURA_IDEAL * 1.3 {
+        ALTURA_IDEAL / mediana
+    } else if alturas.len() >= 3 && mediana < ALTURA_IDEAL * 0.6 {
+        (ALTURA_IDEAL * 0.8 / mediana).min(2.5)
+    } else {
+        1.0
+    };
+    if alturas.len() < 3 || (escala / f_sonda - 1.0).abs() <= 0.2 { f_sonda } else { escala }
+}
+
+/// Lado de los mosaicos en que se juntan los recortes: cabe en la entrada fija del detector
+/// (800×600) en cualquier orientación, así que no se reduce ni se deforma.
+const LADO_MOSAICO: u32 = 600;
+/// Papel entre dos recortes de un mosaico.
+const HUECO_MOSAICO: u32 = 24;
+
+/// Coloca las imágenes de tamaños `tams` en estantes dentro de mosaicos de [`LADO_MOSAICO`]:
+/// `(mosaico, x, y)` de cada una, o `None` si no cabe en uno.
+fn empaquetar(tams: &[(u32, u32)]) -> Vec<Option<(usize, u32, u32)>> {
+    let mut orden: Vec<usize> = (0..tams.len()).collect();
+    orden.sort_by_key(|&i| std::cmp::Reverse(tams[i].1));
+    let mut out = vec![None; tams.len()];
+    let (mut mosaico, mut x, mut y, mut alto_fila) = (0usize, 0u32, 0u32, 0u32);
+    for i in orden {
+        let (w, h) = tams[i];
+        if w > LADO_MOSAICO || h > LADO_MOSAICO {
+            continue;
+        }
+        if x + w > LADO_MOSAICO {
+            (x, y, alto_fila) = (0, y + alto_fila + HUECO_MOSAICO, 0);
+        }
+        if y + h > LADO_MOSAICO {
+            (mosaico, x, y, alto_fila) = (mosaico + 1, 0, 0, 0);
+        }
+        out[i] = Some((mosaico, x, y));
+        x += w + HUECO_MOSAICO;
+        alto_fila = alto_fila.max(h);
+    }
+    out
+}
+
+/// Los mosaicos con las imágenes puestas donde dice `sitios` (fondo blanco).
+fn montar(imgs: &[&GrayImage], sitios: &[Option<(usize, u32, u32)>]) -> Vec<GrayImage> {
+    let n = sitios.iter().flatten().map(|s| s.0 + 1).max().unwrap_or(0);
+    let mut mosaicos: Vec<GrayImage> = (0..n).map(|_| GrayImage::from_pixel(LADO_MOSAICO, LADO_MOSAICO, image::Luma([255]))).collect();
+    for (img, sitio) in imgs.iter().zip(sitios) {
+        if let Some((k, x, y)) = *sitio {
+            image::imageops::replace(&mut mosaicos[k], *img, x as i64, y as i64);
+        }
+    }
+    mosaicos
+}
+
+fn mover_rect(r: &RotatedRect, dx: f32, dy: f32) -> RotatedRect {
+    let c = r.center();
+    RotatedRect::new(c.translate(dy, dx), r.up_axis(), r.width(), r.height())
+}
+
+/// Detecta las palabras y renglones de varias imágenes con una sola pasada del detector por
+/// mosaico (el detector rellena su entrada hasta un tamaño fijo: un recorte de 40 px cuesta lo
+/// mismo que una página entera). Cada resultado va en el marco de su imagen; `None` para las que
+/// no caben en un mosaico.
+fn detectar_juntas(m: &OcrEngine, imgs: &[&GrayImage]) -> Result<Vec<Option<(Vec<Detectada>, Renglones)>>, String> {
+    let sitios = empaquetar(&imgs.iter().map(|i| i.dimensions()).collect::<Vec<_>>());
+    let mosaicos = montar(imgs, &sitios);
+    let mut out: Vec<Option<(Vec<Detectada>, Renglones)>> = sitios.iter().map(|s| s.map(|_| (Vec::new(), Vec::new()))).collect();
+    for (k, mosaico) in mosaicos.iter().enumerate() {
+        let palabras = detectar_sin_renglones(m, mosaico)?;
+        for p in palabras {
+            let c = p.rect.center();
+            let dentro = sitios.iter().zip(imgs).position(|(s, img)| {
+                matches!(*s, Some((j, x, y)) if j == k && c.x >= x as f32 && c.y >= y as f32 && c.x < (x + img.width()) as f32 && c.y < (y + img.height()) as f32)
+            });
+            if let Some(i) = dentro {
+                let (_, x, y) = sitios[i].expect("puesta");
+                out[i].as_mut().expect("puesta").0.push(Detectada { rect: mover_rect(&p.rect, -(x as f32), -(y as f32)), prob: p.prob });
+            }
+        }
+    }
+    for o in out.iter_mut().flatten() {
+        let rects: Vec<RotatedRect> = o.0.iter().map(|p| p.rect).collect();
+        o.1 = ocrs_renglones(m, &rects);
+    }
+    Ok(out)
+}
+
+/// Lee varias imágenes, cada una con sus palabras y renglones detectados (en su marco), con una
+/// sola pasada del reconocimiento por mosaico. Devuelve los renglones de cada una en su marco
+/// (`None` si no cupo en un mosaico).
+fn leer_juntas(m: &OcrEngine, items: &[(&GrayImage, &[Detectada], &Renglones)]) -> Result<Vec<Option<Vec<LineaOcr>>>, String> {
+    let imgs: Vec<&GrayImage> = items.iter().map(|i| i.0).collect();
+    let sitios = empaquetar(&imgs.iter().map(|i| i.dimensions()).collect::<Vec<_>>());
+    let mosaicos = montar(&imgs, &sitios);
+    let mut out: Vec<Option<Vec<LineaOcr>>> = vec![None; items.len()];
+    for (k, mosaico) in mosaicos.iter().enumerate() {
+        let cuales: Vec<usize> = (0..items.len()).filter(|&i| matches!(sitios[i], Some((j, _, _)) if j == k)).collect();
+        let mut todos: Renglones = Vec::new();
+        let mut movidas: Vec<(Vec<Detectada>, Renglones)> = Vec::new();
+        for &i in &cuales {
+            let (_, x, y) = sitios[i].expect("puesta");
+            let (dx, dy) = (x as f32, y as f32);
+            let pal: Vec<Detectada> = items[i].1.iter().map(|p| Detectada { rect: mover_rect(&p.rect, dx, dy), prob: p.prob }).collect();
+            let ren: Renglones = items[i].2.iter().map(|r| r.iter().map(|w| mover_rect(w, dx, dy)).collect()).collect();
+            todos.extend(ren.iter().cloned());
+            movidas.push((pal, ren));
+        }
+        let ent = entrada(m, mosaico)?;
+        let t = std::time::Instant::now();
+        let mut textos = m.recognize_text(&ent, &todos).map_err(|e| format!("OCR (reconocimiento): {e}"))?.into_iter();
+        depurar(|| format!("reconocimiento de {} renglones de {} recortes juntos: {:?}", todos.len(), cuales.len(), t.elapsed()));
+        for (&i, (pal, ren)) in cuales.iter().zip(&movidas) {
+            let suyos: Vec<Option<ocrs::TextLine>> = textos.by_ref().take(ren.len()).collect();
+            let (_, x, y) = sitios[i].expect("puesta");
+            let mut lineas = armar(mosaico, pal, ren, suyos, 0.0, (0.0, 0.0));
+            for l in &mut lineas {
+                desplazar(l, -(x as f32), -(y as f32));
+            }
+            out[i] = Some(lineas);
+        }
+    }
+    Ok(out)
+}
+
+fn desplazar(l: &mut LineaOcr, dx: f32, dy: f32) {
+    l.caja.x += dx;
+    l.caja.y += dy;
+    l.base += dy;
+    for p in &mut l.palabras {
+        p.caja.x += dx;
+        p.caja.y += dy;
+    }
+}
+
+/// [`reconocer_pagina_ruido`] de muchas imágenes pequeñas (recortes para releer) a la vez: lo
+/// mismo, imagen por imagen, pero las detecciones y lecturas se hacen juntas en mosaicos (dos
+/// pasadas del detector en total en vez de una o dos por recorte). Las que no caben en un mosaico
+/// se reconocen solas.
+pub(crate) fn reconocer_recortes(imgs: &[GrayImage], idioma: bool, ruido: f32) -> Vec<Result<PaginaOcr, String>> {
+    if imgs.len() <= 1 {
+        return imgs.iter().map(|i| reconocer_pagina_ruido(i, idioma, ruido)).collect();
+    }
+    let m = match motor() {
+        Ok(m) => m,
+        Err(e) => return imgs.iter().map(|_| Err(e.clone())).collect(),
+    };
+    match reconocer_recortes_con(m, imgs, idioma, ruido) {
+        Ok(v) => v,
+        Err(e) => imgs.iter().map(|_| Err(e.clone())).collect(),
+    }
+}
+
+fn reconocer_recortes_con(m: &OcrEngine, imgs: &[GrayImage], idioma: bool, ruido: f32) -> Result<Vec<Result<PaginaOcr, String>>, String> {
+    let n = imgs.len();
+    let mut out: Vec<Option<Result<PaginaOcr, String>>> = (0..n).map(|_| None).collect();
+    // 1. La sonda, todas juntas a su tamaño (caben en un mosaico: menos de 2000 px, sin reducir).
+    let pequenas: Vec<&GrayImage> = imgs.iter().collect();
+    let sondas = detectar_juntas(m, &pequenas)?;
+    // Las que se leen tal cual (sin escala ni giro) y las que hay que preparar y volver a detectar.
+    let mut directas: Vec<(usize, Vec<Detectada>, Renglones)> = Vec::new();
+    let mut otras: Vec<(usize, f32, f32, Option<GrayImage>, GrayImage)> = Vec::new();
+    for (i, (img, sonda)) in imgs.iter().zip(sondas).enumerate() {
+        let (w, h) = img.dimensions();
+        if w < 8 || h < 8 {
+            out[i] = Some(Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None }));
+            continue;
+        }
+        let Some((palabras, renglones)) = sonda else { continue };
+        let escala = escala_lectura(&palabras, 1.0);
+        let angulo = inclinacion(&renglones);
+        let girar_la = angulo.abs() > GIRO_MINIMO && angulo.abs() < 15.0;
+        if !girar_la && escala == 1.0 {
+            directas.push((i, palabras, renglones));
+        } else {
+            let enderezada = girar_la.then(|| girar(img, angulo));
+            let base = enderezada.as_ref().unwrap_or(img);
+            let actual = if escala == 1.0 { base.clone() } else { redimensionar(base, escala) };
+            otras.push((i, escala, if girar_la { angulo } else { 0.0 }, enderezada, actual));
+        }
+    }
+    // 2. Las otras, otra vez al detector (juntas), ya enderezadas y a su escala.
+    let segundas = detectar_juntas(m, &otras.iter().map(|o| &o.4).collect::<Vec<_>>())?;
+    let mut items: Vec<(&GrayImage, &[Detectada], &Renglones)> = directas.iter().map(|(i, p, r)| (&imgs[*i], p.as_slice(), r)).collect();
+    // De quién es cada uno: la imagen y, si se preparó, su sitio en `otras`.
+    let mut de: Vec<(usize, Option<usize>)> = directas.iter().map(|d| (d.0, None)).collect();
+    for (j, (o, d)) in otras.iter().zip(&segundas).enumerate() {
+        if let Some((p, r)) = d {
+            items.push((&o.4, p.as_slice(), r));
+            de.push((o.0, Some(j)));
+        }
+    }
+    // 3. Todas a la vez al reconocimiento.
+    let leidas = leer_juntas(m, &items)?;
+    for (lineas, (i, j)) in leidas.into_iter().zip(de) {
+        let Some(lineas) = lineas else { continue };
+        out[i] = Some(Ok(match j {
+            None => PaginaOcr { lineas: rematar(lineas, &imgs[i], 1.0, 0.0, idioma, ruido), angulo: 0.0, enderezada: None },
+            Some(j) => {
+                let (_, escala, angulo, enderezada, _) = &otras[j];
+                let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(&imgs[i]), *escala, *angulo, idioma, ruido);
+                PaginaOcr { lineas, angulo: *angulo, enderezada: enderezada.clone() }
+            }
+        }));
+    }
+    // Lo que no cupo en un mosaico, solo.
+    Ok(out.into_iter().zip(imgs).map(|(r, img)| r.unwrap_or_else(|| reconocer_pagina_ruido(img, idioma, ruido))).collect())
+}
+
+/// Lo que sigue a la lectura de una página (o de un recorte): fuera el ruido, renglones unidos y
+/// partidos, de vuelta a los píxeles de `base` (la imagen, enderezada si se giró, a resolución
+/// completa; `escala` es a la que se leyó), la tinta medida, las casillas, las letras enormes y
+/// las letras que el modelo no tiene. `angulo`: el giro aplicado (0 si no se giró).
+fn rematar(mut lineas: Vec<LineaOcr>, base: &GrayImage, escala: f32, angulo: f32, idioma: bool, ruido: f32) -> Vec<LineaOcr> {
     lineas.retain(|l| {
         let ok = l.confianza >= ruido;
         if !ok {
@@ -193,7 +407,7 @@ pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) 
     // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
     let f = 1.0 / escala;
     for l in &mut lineas {
-        l.angulo = if enderezada.is_some() { angulo } else { 0.0 };
+        l.angulo = angulo;
         if escala != 1.0 {
             let k = |c: CajaPx| CajaPx { x: c.x * f, y: c.y * f, ancho: c.ancho * f, alto: c.alto * f };
             l.caja = k(l.caja);
@@ -250,7 +464,7 @@ pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) 
             }
         }
     }
-    Ok(PaginaOcr { lineas, angulo: if enderezada.is_some() { angulo } else { 0.0 }, enderezada })
+    lineas
 }
 
 /// Con `UCX_OCR_DEPURAR` puesta, escribe por stderr los pasos y sus tiempos.
@@ -277,6 +491,14 @@ fn entrada(m: &OcrEngine, img: &GrayImage) -> Result<ocrs::OcrInput, String> {
 /// Lo mismo que `OcrEngine::detect_words` (mismo umbral, ampliación y área mínima), guardando la
 /// probabilidad de cada palabra; y los renglones.
 fn detectar(m: &OcrEngine, img: &GrayImage) -> Result<(Vec<Detectada>, Renglones), String> {
+    let (palabras, ent) = detectar_con(m, img)?;
+    let rects: Vec<RotatedRect> = palabras.iter().map(|p| p.rect).collect();
+    let renglones = m.find_text_lines(&ent, &rects);
+    Ok((palabras, renglones))
+}
+
+/// Las palabras detectadas en `img` y la entrada preparada del motor.
+fn detectar_con(m: &OcrEngine, img: &GrayImage) -> Result<(Vec<Detectada>, ocrs::OcrInput), String> {
     let t = std::time::Instant::now();
     let ent = entrada(m, img)?;
     let mapa: NdTensor<f32, 2> = m.detect_text_pixels(&ent).map_err(|e| format!("OCR (detección): {e}"))?;
@@ -310,9 +532,21 @@ fn detectar(m: &OcrEngine, img: &GrayImage) -> Result<(Vec<Detectada>, Renglones
             palabras.push(Detectada { rect: r, prob: if n > 0 { s / n as f32 } else { 0.0 } });
         }
     }
-    let rects: Vec<RotatedRect> = palabras.iter().map(|p| p.rect).collect();
-    let renglones = m.find_text_lines(&ent, &rects);
-    Ok((palabras, renglones))
+    Ok((palabras, ent))
+}
+
+/// Las palabras detectadas en `img`, sin agrupar en renglones.
+fn detectar_sin_renglones(m: &OcrEngine, img: &GrayImage) -> Result<Vec<Detectada>, String> {
+    Ok(detectar_con(m, img)?.0)
+}
+
+/// Los renglones de unas palabras (el agrupamiento de `ocrs` solo mira las cajas).
+fn ocrs_renglones(m: &OcrEngine, rects: &[RotatedRect]) -> Renglones {
+    static VACIA: std::sync::OnceLock<Option<ocrs::OcrInput>> = std::sync::OnceLock::new();
+    match VACIA.get_or_init(|| entrada(m, &GrayImage::new(8, 8)).ok()) {
+        Some(ent) => m.find_text_lines(ent, rects),
+        None => Vec::new(),
+    }
 }
 
 /// La pendiente mediana de los renglones (por los centros de sus palabras), en grados.
@@ -381,6 +615,12 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
     let t = std::time::Instant::now();
     let textos = m.recognize_text(&ent, renglones).map_err(|e| format!("OCR (reconocimiento): {e}"))?;
     depurar(|| format!("reconocimiento de {} renglones: {:?}", renglones.len(), t.elapsed()));
+    Ok(armar(img, palabras, renglones, textos, angulo, centro))
+}
+
+/// Los renglones leídos (`textos`, uno por renglón de `renglones`) con sus palabras, cajas,
+/// confianzas y tinta medida en `img`. Ver [`leer`].
+fn armar(img: &GrayImage, palabras: &[Detectada], renglones: &Renglones, textos: Vec<Option<ocrs::TextLine>>, angulo: f32, centro: (f32, f32)) -> Vec<LineaOcr> {
     let (s, c) = angulo.to_radians().sin_cos();
     // Lleva una caja del marco enderezado al original (solo se mueve su centro).
     let al_original = |k: CajaPx| -> (f32, f32) {
@@ -435,7 +675,7 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
             angulo,
         });
     }
-    Ok(out)
+    out
 }
 
 /// Las palabras de un renglón reconocido, con su extensión en x: `(texto, x0, x1)`.

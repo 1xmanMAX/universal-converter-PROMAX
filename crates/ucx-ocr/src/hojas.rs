@@ -526,17 +526,24 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
     let mut pag = reconocer_pagina(&img, acentos)?;
     pag.lineas.retain(|l| l.confianza >= confianza_minima);
     let gris = pag.enderezada.take().unwrap_or(img);
+    let t = std::time::Instant::now();
     let mut maq = maqueta::analizar(&gris, &pag.lineas);
+    crate::reconocer::depurar(|| format!("maqueta: {:?}", t.elapsed()));
     // Texto claro en zonas oscuras que el modelo no vio (cabeceras de tabla, bandas): se lee en
     // negativo y se vuelve a analizar con él.
+    let t = std::time::Instant::now();
     let claros = ocr_en_negativo(&gris, &maq, &pag.lineas, acentos);
+    crate::reconocer::depurar(|| format!("negativo: {:?}", t.elapsed()));
     if !claros.is_empty() {
         pag.lineas.extend(claros);
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
     // Cifras y palabras sueltas de las filas de una tabla que la primera pasada no vio o dio por
     // ruido (la cantidad «2» de una factura, el «1» de «Región 1»): se releen solas.
-    if tinta_suelta(&gris, &maq, &mut pag.lineas, acentos) {
+    let t = std::time::Instant::now();
+    let sueltas = tinta_suelta(&gris, &maq, &mut pag.lineas, acentos);
+    crate::reconocer::depurar(|| format!("tinta suelta: {:?}", t.elapsed()));
+    if sueltas {
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
     // Un renglón que cruza una raya vertical son dos celdas: se parte por la raya.
@@ -743,7 +750,9 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &mut Vec<LineaOcr>, ace
             trozos.push((ini, fin + 1, ty0, ty1 + 1, l.base, k));
         }
     }
-    let mut out: Vec<(usize, LineaOcr)> = Vec::new();
+    // Los recortes de los trozos que valen, para releerlos todos juntos.
+    let mut recortes: Vec<(usize, usize, usize, usize, f32, usize, usize, usize, usize)> = Vec::new();
+    let mut lienzos: Vec<GrayImage> = Vec::new();
     for &(x0, x1, y0, y1, base, k) in &trozos {
         let l = &lineas[k];
         let t = l.altura_tinta;
@@ -768,7 +777,17 @@ fn tinta_suelta(gris: &GrayImage, maq: &Maqueta, lineas: &mut Vec<LineaOcr>, ace
                 lienzo.put_pixel((x - cx0 + mg) as u32, (y - cy0 + mg) as u32, image::Luma([v]));
             }
         }
-        let Ok(p) = crate::reconocer::reconocer_pagina_ruido(&lienzo, acentos, 0.1) else { continue };
+        recortes.push((x0, x1, y0, y1, base, k, cx0, cy0, mg));
+        lienzos.push(lienzo);
+    }
+    let leidos = crate::reconocer::reconocer_recortes(&lienzos, acentos, 0.1);
+    let mut out: Vec<(usize, LineaOcr)> = Vec::new();
+    for ((&(x0, x1, y0, y1, base, k, cx0, cy0, mg), lienzo), p) in recortes.iter().zip(&lienzos).zip(leidos) {
+        let l = &lineas[k];
+        let t = l.altura_tinta;
+        let fila = |o: &&LineaOcr| (o.base - base).abs() <= t * 0.4;
+        let entre = lineas.iter().filter(fila).any(|o| o.caja.derecha() <= x0 as f32) && lineas.iter().filter(fila).any(|o| o.caja.x >= x1 as f32);
+        let Ok(p) = p else { continue };
         crate::reconocer::depurar(|| format!("trozo {x0}..{x1} × {y0}..{y1}: {:?}", p.lineas.iter().map(|r| (r.texto.clone(), r.confianza)).collect::<Vec<_>>()));
         if p.lineas.is_empty() {
             // El detector no ve un «1» solo (un palo): en una columna de cifras, lo es.
@@ -848,6 +867,8 @@ fn ocr_en_negativo(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos
         a.sort_by(f32::total_cmp);
         a.get(a.len() / 2).copied().unwrap_or(10.0)
     };
+    let mut recortes: Vec<(u32, u32, u32, bool)> = Vec::new();
+    let mut lienzos: Vec<GrayImage> = Vec::new();
     for f in &maq.figuras {
         let (x0, y0) = (f.caja.x.max(0.0) as u32, f.caja.y.max(0.0) as u32);
         let (w, h) = ((f.caja.ancho as u32).min(gris.width().saturating_sub(x0)), (f.caja.alto as u32).min(gris.height().saturating_sub(y0)));
@@ -871,7 +892,13 @@ fn ocr_en_negativo(gris: &GrayImage, maq: &Maqueta, lineas: &[LineaOcr], acentos
         let m = (alto as u32).max(8);
         let mut lienzo = GrayImage::from_pixel(w + 2 * m, h + 2 * m, image::Luma([255]));
         image::imageops::replace(&mut lienzo, &neg, m as i64, m as i64);
-        let Ok(p) = reconocer_pagina(&lienzo, acentos) else { continue };
+        recortes.push((x0, y0, m, oscura));
+        lienzos.push(lienzo);
+    }
+    // Todos los recortes se leen juntos (ver `reconocer_recortes`).
+    let leidos = crate::reconocer::reconocer_recortes(&lienzos, acentos, crate::reconocer::CONFIANZA_RUIDO);
+    for (&(x0, y0, m, oscura), p) in recortes.iter().zip(leidos) {
+        let Ok(p) = p else { continue };
         for mut l in p.lineas.into_iter().filter(|l| l.confianza >= if oscura { 0.5 } else { 0.6 }) {
             let (dx, dy) = (x0 as f32 - m as f32, y0 as f32 - m as f32);
             l.caja.x += dx;
