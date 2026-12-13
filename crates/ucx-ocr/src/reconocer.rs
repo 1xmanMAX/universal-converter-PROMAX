@@ -132,6 +132,12 @@ const GIRO_MINIMO: f32 = 0.2;
 
 /// Reconoce una página y la devuelve en su marco enderezado (ver [`PaginaOcr`]).
 pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, String> {
+    reconocer_pagina_ruido(img, idioma, CONFIANZA_RUIDO)
+}
+
+/// Como [`reconocer_pagina`], descartando como ruido los renglones con menos confianza que `ruido`
+/// (para releer un recorte pequeño donde se sabe que hay algo: una cifra suelta da poca confianza).
+pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) -> Result<PaginaOcr, String> {
     let m = motor()?;
     let (w, h) = img.dimensions();
     if w < 8 || h < 8 {
@@ -176,7 +182,7 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
     let mut lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
     drop(actual);
     lineas.retain(|l| {
-        let ok = l.confianza >= CONFIANZA_RUIDO;
+        let ok = l.confianza >= ruido;
         if !ok {
             depurar(|| format!("ruido ({:.2}) en {:.0},{:.0} {:.0}x{:.0}: «{}»", l.confianza, l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.texto));
         }
@@ -248,7 +254,7 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
 }
 
 /// Con `UCX_OCR_DEPURAR` puesta, escribe por stderr los pasos y sus tiempos.
-fn depurar(f: impl FnOnce() -> String) {
+pub(crate) fn depurar(f: impl FnOnce() -> String) {
     static SI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SI.get_or_init(|| std::env::var_os("UCX_OCR_DEPURAR").is_some()) {
         eprintln!("ocr: {}", f());
@@ -397,9 +403,15 @@ fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Reng
         let kc = linea.bounding_rect();
         k.x = k.x.max(kc.left() as f32 - 2.0).min(k.x + k.ancho);
         k.ancho = (kc.right() as f32 + 2.0).min(k.derecha()) - k.x;
+        let segmentos = palabras_del_renglon(linea.chars(), rects, k.alto);
+        // A lo ancho, la caja va de la primera palabra a la última.
+        if let (Some(p), Some(u)) = (segmentos.first(), segmentos.last()) {
+            k.x = p.1;
+            k.ancho = (u.2 - p.1).max(1.0);
+        }
         let (base, tinta) = medir_tinta(img, k);
         let mut pal = Vec::new();
-        for (t, x0, x1) in palabras_del_renglon(linea.chars(), rects, k.alto) {
+        for (t, x0, x1) in segmentos {
             let kw = CajaPx { x: x0, y: k.y, ancho: (x1 - x0).max(1.0), alto: k.alto };
             let prob = probabilidad(palabras, kw);
             let conf = (prob * verosimilitud(&t)).clamp(0.0, 1.0);
@@ -493,6 +505,42 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
         actual.push((c.char, l, r, i));
     }
     cerrar(&mut actual, &mut out);
+    // Un espacio que el modelo puso dentro de una cifra, sin hueco claro: «4.395 .60», «190. 92».
+    let cifra = |t: &str| !t.is_empty() && t.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',') && t.chars().any(|ch| ch.is_ascii_digit());
+    let mut k = 1;
+    while k < out.len() {
+        let (a, b) = (&out[k - 1], &out[k]);
+        let hueco = b.1 - a.2;
+        let decimales = |t: &str| {
+            let mut cs = t.chars();
+            matches!(cs.next(), Some('.' | ',')) && (1..=2).contains(&cs.clone().count()) && cs.all(|ch| ch.is_ascii_digit())
+        };
+        let pegar = cifra(&a.0)
+            && cifra(&b.0)
+            && ((decimales(&b.0) && hueco < alto * 0.5)
+                || (a.0.ends_with(['.', ',']) && a.0.chars().filter(|ch| ch.is_ascii_digit()).count() >= 3 && b.0.len() == 2 && b.0.chars().all(|ch| ch.is_ascii_digit()) && hueco < alto * 0.4));
+        if pegar {
+            let b = out.remove(k);
+            let a = &mut out[k - 1];
+            a.0.push_str(&b.0);
+            a.2 = b.2;
+        } else {
+            k += 1;
+        }
+    }
+    // Dos signos seguidos en una cifra («2,.545.74»): el modelo leyó dos veces el mismo; queda uno.
+    for p in &mut out {
+        if cifra(&p.0) && p.0.contains([',', '.']) {
+            let mut t = String::with_capacity(p.0.len());
+            for ch in p.0.chars() {
+                if matches!(ch, '.' | ',') && t.ends_with(['.', ',']) {
+                    continue;
+                }
+                t.push(ch);
+            }
+            p.0 = t;
+        }
+    }
     out
 }
 
@@ -604,12 +652,12 @@ pub fn es_casilla(img: &GrayImage, k: CajaPx, base: f32, alto: f32) -> bool {
     arriba && abajo && izq && der && dentro / area < 0.06
 }
 
-/// Parte los renglones por los huecos muy grandes entre palabras (más de 5 veces la altura de la
-/// tinta): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
+/// Parte los renglones por los huecos muy grandes entre palabras (más de 3 veces la altura de la
+/// tinta: el espacio más ancho de un renglón justificado no llega a 1,5): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
 /// cabecera a varias columnas, y así cada trozo queda en su sitio (y el detector de tablas ve las
 /// celdas por separado).
 fn partir_renglones(lineas: &mut Vec<LineaOcr>) {
-    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 5.0);
+    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 3.0);
 }
 
 /// Parte cada renglón antes de la palabra `k` cuando `cortar(renglón, k)`.
