@@ -919,10 +919,22 @@ fn no_texto(maq: &Maqueta, lineas: &[LineaOcr], color: &RgbImage, escala: (f32, 
     let mut out = Vec::new();
     for (k, f) in maq.figuras.iter().enumerate() {
         let (recorte, liso) = maqueta::recortar(color, f.caja, lineas, &maq.vinetas);
+        crate::reconocer::depurar(|| format!("figura {:.0},{:.0} {:.0}x{:.0} lisa {:?}", f.caja.x, f.caja.y, f.caja.ancho, f.caja.alto, liso));
         let (x, y) = pt(f.caja.x, f.caja.y);
         let rect = Rect::nuevo(x, y, recorte.width() as f32 * escala.0, recorte.height() as f32 * escala.1);
         if let Some([r, g, b]) = liso {
             let c = Color { r, g, b, a: 255 };
+            // Una celda lisa entre rayas de la rejilla llega hasta ellas (el escaneo deja un filo
+            // claro junto a la raya): así la celda entera sale sombreada.
+            let k = f.caja;
+            let cerca = |v: f32, borde: f32, hacia: f32| (v - borde) * hacia >= -2.0 && (v - borde) * hacia <= 14.0;
+            let vert = |borde: f32, hacia: f32| maq.rayas.iter().filter(|v| !v.horizontal && cerca(v.pos, borde, hacia) && v.desde <= k.y + 6.0 && v.hasta >= k.abajo() - 6.0).map(|v| v.pos).min_by(|a, b| (a - borde).abs().total_cmp(&(b - borde).abs()));
+            let hor = |borde: f32, hacia: f32| maq.rayas.iter().filter(|v| v.horizontal && cerca(v.pos, borde, hacia) && v.desde <= k.x + 6.0 && v.hasta >= k.derecha() - 6.0).map(|v| v.pos).min_by(|a, b| (a - borde).abs().total_cmp(&(b - borde).abs()));
+            let (x0, x1) = (vert(k.x, -1.0).unwrap_or(k.x), vert(k.derecha(), 1.0).unwrap_or(k.derecha()));
+            let (y0, y1) = (hor(k.y, -1.0).unwrap_or(k.y), hor(k.abajo(), 1.0).unwrap_or(k.abajo()));
+            let (px0, py0) = pt(x0, y0);
+            let (px1, py1) = pt(x1, y1);
+            let rect = if (x0, x1, y0, y1) != (k.x, k.derecha(), k.y, k.abajo()) { Rect::nuevo(px0, py0, px1 - px0, py1 - py0) } else { rect };
             out.push(Elemento::Rect { rect, relleno: Some(Relleno::Solido(c)), borde: None });
             // Una celda oscura de una tabla (una raya vertical de la rejilla nace o acaba en su
             // borde): sus bordes de arriba y abajo son rayas de la rejilla, que el escaneo no deja

@@ -149,7 +149,53 @@ pub fn analizar(img: &GrayImage, lineas: &[LineaOcr]) -> Maqueta {
                     && r.hasta - r.desde < f.caja.ancho * 0.9
             }))
     });
+    bordes_de_bandas(&mut rayas, &figuras, alto);
     Maqueta { rayas, recuadros, vinetas, figuras, tintas }
+}
+
+/// La cabecera oscura de una tabla con rejilla (una banda, o varias celdas oscuras en fila) sale
+/// como figura, y con ella se va la raya de su borde: la fila de debajo quedaría fuera de la
+/// rejilla. Si las rayas verticales de la tabla empiezan en lo alto de la banda, sus bordes de
+/// arriba y de abajo se añaden como rayas horizontales.
+fn bordes_de_bandas(rayas: &mut Vec<Raya>, figuras: &[Figura], alto: f32) {
+    let mut usadas = vec![false; figuras.len()];
+    let mut nuevas = Vec::new();
+    for i in 0..figuras.len() {
+        let f = figuras[i].caja;
+        if usadas[i] || f.alto > alto * 4.0 {
+            continue;
+        }
+        // Las celdas de la misma banda: mismo alto y misma altura en la página, seguidas.
+        let mut banda = vec![i];
+        let (mut x0, mut x1) = (f.x, f.derecha());
+        loop {
+            let otra = (0..figuras.len()).find(|&j| {
+                let g = figuras[j].caja;
+                !banda.contains(&j) && (g.y - f.y).abs() <= 4.0 && (g.alto - f.alto).abs() <= 6.0 && g.x <= x1 + alto * 1.5 && g.derecha() >= x0 - alto * 1.5
+            });
+            let Some(j) = otra else { break };
+            banda.push(j);
+            x0 = x0.min(figuras[j].caja.x);
+            x1 = x1.max(figuras[j].caja.derecha());
+        }
+        let verticales: Vec<&Raya> = rayas.iter().filter(|r| !r.horizontal && (r.desde - f.y).abs() <= 8.0 && r.pos >= x0 - 8.0 && r.pos <= x1 + 8.0 && r.hasta - r.desde > f.alto * 2.0).collect();
+        if verticales.len() < 2 {
+            continue;
+        }
+        for &j in &banda {
+            usadas[j] = true;
+        }
+        let grosor = verticales.iter().map(|r| r.grosor).sum::<f32>() / verticales.len() as f32;
+        let gris = (verticales.iter().map(|r| r.gris as u32).sum::<u32>() / verticales.len() as u32) as u8;
+        let (desde, hasta) = (x0.min(verticales.iter().map(|r| r.pos).fold(f32::MAX, f32::min)), x1.max(verticales.iter().map(|r| r.pos).fold(f32::MIN, f32::max)));
+        for pos in [f.y, f.abajo()] {
+            let ya = rayas.iter().chain(nuevas.iter()).any(|r: &Raya| r.horizontal && (r.pos - pos).abs() <= 6.0 && r.desde <= desde + alto && r.hasta >= hasta - alto);
+            if !ya {
+                nuevas.push(Raya { horizontal: true, pos, desde, hasta, grosor, gris });
+            }
+        }
+    }
+    rayas.extend(nuevas);
 }
 
 // ───────────────────────────── rayas ─────────────────────────────
@@ -701,6 +747,22 @@ fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya
         let caja = CajaPx { x: (x0 * b) as f32, y: (y0 * b) as f32, ancho: ((x1 + 1) * b).min(w) as f32 - (x0 * b) as f32, alto: ((y1 + 1) * b).min(h) as f32 - (y0 * b) as f32 };
         // Ni motas ni restos: al menos 1,5 alturas de letra de lado y algo de superficie.
         if caja.ancho >= alto * 1.5 && caja.alto >= alto * 1.5 && n >= 12 {
+            // Ceñida a su tinta (los bloques dejan un margen de papel: una celda oscura de cabecera
+            // dejaría de verse lisa).
+            let (cx0, cy0) = (caja.x as usize, caja.y as usize);
+            let (cx1, cy1) = ((caja.derecha() as usize).min(w), (caja.abajo() as usize).min(h));
+            let (mut tx0, mut ty0, mut tx1, mut ty1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for y in cy0..cy1 {
+                for x in cx0..cx1 {
+                    if px[y * w + x] < tope {
+                        tx0 = tx0.min(x);
+                        tx1 = tx1.max(x);
+                        ty0 = ty0.min(y);
+                        ty1 = ty1.max(y);
+                    }
+                }
+            }
+            let caja = if tx0 <= tx1 { CajaPx { x: tx0 as f32, y: ty0 as f32, ancho: (tx1 + 1 - tx0) as f32, alto: (ty1 + 1 - ty0) as f32 } } else { caja };
             out.push(Figura { caja });
         }
     }
