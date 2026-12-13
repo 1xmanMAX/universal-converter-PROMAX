@@ -5,3 +5,4 @@ target/
 node_modules/
 app/src-tauri/gen/
 dist/
+__pycache__/
