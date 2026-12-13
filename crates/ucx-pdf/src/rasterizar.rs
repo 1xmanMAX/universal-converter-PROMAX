@@ -44,7 +44,10 @@ pub fn pdf_a_png_con(bytes: &[u8], paginas: &[usize], ppp: f32, transparente: bo
         if w * escala > 65_000.0 || h * escala > 65_000.0 {
             return Err(format!("la página {} es demasiado desproporcionada para pintarla ({w:.0} × {h:.0} pt)", i + 1));
         }
-        let ajustes = PixmapSettings { x_scale: escala, y_scale: escala, bg_color: if transparente { TRANSPARENT } else { WHITE } };
+        // hayro trunca el tamaño en píxeles (612 pt a 100 ppp daban 849 px en vez de 850): cada eje
+        // se lleva a su número entero de píxeles redondeado, con un pelo de margen para el truncado.
+        let (ex, ey) = (((w * escala).round().max(1.0) + 1e-3) / w, ((h * escala).round().max(1.0) + 1e-3) / h);
+        let ajustes = PixmapSettings { x_scale: ex, y_scale: ey, bg_color: if transparente { TRANSPARENT } else { WHITE } };
         let px = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(p, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &ajustes)))
             .map_err(|_| format!("no se pudo pintar la página {}", i + 1))?;
         out.push(px.into_png().map_err(|e| format!("{e:?}"))?);

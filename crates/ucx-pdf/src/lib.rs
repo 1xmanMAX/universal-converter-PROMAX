@@ -9,6 +9,7 @@
 //! * [`rasterizar`]: una página de PDF a PNG (vistas previas y comprobaciones visuales).
 
 pub mod analisis;
+pub mod consenso;
 pub mod escribir;
 pub mod formulas;
 pub mod leer;

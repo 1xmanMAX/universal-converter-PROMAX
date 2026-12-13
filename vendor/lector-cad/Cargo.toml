@@ -1,0 +1,19 @@
+# Copia del crate `lector-cad` de PinDesk (librerias/lector-cad/crates/lector-cad, mismo autor; ver
+# PROCEDENCIA.md y COPIA.md). Sin la FFI, sin lcad-dump ni los guiones de Android: solo el núcleo.
+[package]
+name = "lector-cad"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "LicenseRef-PinDesk-Propietaria"
+authors = ["Max Anthony Mamani Maquera"]
+publish = false
+description = "Lector de planos DWG (R13 a 2018+) y DXF (ASCII y binario, R12 a 2018+), sin unsafe."
+
+[features]
+default = []
+# El modelo se puede pasar a JSON (lo usaba la FFI de PinDesk; aquí no hace falta).
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }

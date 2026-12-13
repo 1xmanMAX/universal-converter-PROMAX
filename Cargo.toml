@@ -4,6 +4,9 @@ members = [
     "vendor/pixpin-docs",
     "vendor/pixpin-office",
     "vendor/pixpin-hojas",
+    "vendor/lector-project",
+    "vendor/lector-cad",
+    "vendor/lector-pdf",
     "crates/ucx-fuentes",
     "crates/ucx-modelo",
     "crates/ucx-pdf",
@@ -31,6 +34,11 @@ repository = "https://github.com/1xmanMAX/universal-converter-PROMAX"
 pixpin-office = { path = "vendor/pixpin-office" }
 pixpin-hojas = { path = "vendor/pixpin-hojas" }
 pixpin-docs = { path = "vendor/pixpin-docs" }
+# Lectores propios de PinDesk (mismo autor): cronogramas (.mpp sin Java) y planos (DWG/DXF, sólidos ACIS).
+lector-project = { path = "vendor/lector-project" }
+lector-cad = { path = "vendor/lector-cad" }
+# El lector de PDF propio de PinDesk (lib `pixpinpdf`): segunda opinión al leer PDF (ver ucx-pdf/src/consenso.rs).
+lector-pdf = { path = "vendor/lector-pdf", default-features = false }
 ucx-fuentes = { path = "crates/ucx-fuentes" }
 ucx-modelo = { path = "crates/ucx-modelo" }
 ucx-pdf = { path = "crates/ucx-pdf" }

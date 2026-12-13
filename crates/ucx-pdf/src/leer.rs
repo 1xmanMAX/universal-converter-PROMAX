@@ -16,9 +16,14 @@
 //!
 //! Las páginas se leen en paralelo: cada hilo abre el PDF por su cuenta (abrir solo lee la tabla
 //! de referencias) y se queda con su trozo de páginas.
+//!
+//! **Segunda opinión** ([`crate::consenso`]): si hayro no abre el documento, entra en pánico en una
+//! página, no saca glifos de ella o deja glifos con Unicode malo (U+FFFD, uso privado, vacío), se consulta el lector propio
+//! (`lector-pdf`) para rescatar el texto o reparar esos caracteres.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use hayro_interpret::font::{Glyph, GlyphRun};
@@ -29,6 +34,7 @@ use hayro_interpret::{
     SoftMask, interpret_page,
 };
 
+use crate::consenso::{self, Calidad, GlifoAjeno, Modo, Segundo};
 use ucx_modelo::{Color, Elemento, Figura, Hojas, Letra, Meta, Origen, Pagina, Rect, Recursos, Relleno, Texto, TramoTrayecto, Trazo};
 
 /// Cómo leer.
@@ -54,6 +60,8 @@ struct GlifoPuesto {
     angulo: f32,
     estilo: u32,
     invisible: bool,
+    /// Lo bien que sabe hayro su carácter (los malos se consultan con el segundo lector).
+    calidad: Calidad,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +82,16 @@ pub fn pdf_a_hojas(bytes: &[u8], op: &OpcionesLectura) -> Result<Hojas, String> 
         };
         r.map_err(|e| format!("PDF no válido o cifrado: {e:?}"))
     };
-    let pdf = abrir(datos.clone())?;
+    let segundo = Segundo::nuevo(datos.clone(), op.contrasena.clone());
+    let pdf = match catch_unwind(AssertUnwindSafe(|| abrir(datos.clone()))) {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return rescatar_documento(&segundo, op).ok_or(e),
+        Err(_) => return rescatar_documento(&segundo, op).ok_or_else(|| "PDF no válido: fallo al abrirlo".to_string()),
+    };
     let total = pdf.pages().len();
+    if total == 0 && let Some(h) = rescatar_documento(&segundo, op) {
+        return Ok(h);
+    }
     let meta = {
         let m = pdf.metadata();
         let t = |b: &Option<Box<[u8]>>| b.as_ref().map(|b| texto_pdf(b)).filter(|s| !s.trim().is_empty());
@@ -92,13 +108,14 @@ pub fn pdf_a_hojas(bytes: &[u8], op: &OpcionesLectura) -> Result<Hojas, String> 
             let datos = datos.clone();
             let recursos = recursos.clone();
             let op = op.clone();
+            let segundo = &segundo;
             h.push(s.spawn(move || -> Result<Vec<(usize, Pagina)>, String> {
                 let pdf = abrir(datos)?;
                 let cache = InterpreterCache::new();
                 let mut v = Vec::new();
                 for &i in parte {
                     let p = &pdf.pages()[i];
-                    v.push((i, leer_pagina(p, &cache, &recursos, &op, i as u32 + 1)));
+                    v.push((i, leer_pagina(p, &cache, &recursos, &op, i, segundo)));
                 }
                 Ok(v)
             }));
@@ -110,6 +127,7 @@ pub fn pdf_a_hojas(bytes: &[u8], op: &OpcionesLectura) -> Result<Hojas, String> 
         paginas.extend(r?);
     }
     paginas.sort_by_key(|p| p.0);
+    consenso::informar();
     Ok(Hojas { paginas: paginas.into_iter().map(|p| Arc::new(p.1)).collect(), recursos, meta, origen: Origen::Pdf })
 }
 
@@ -125,26 +143,114 @@ fn texto_pdf(b: &[u8]) -> String {
     }
 }
 
-fn leer_pagina<'a>(p: &'a hayro_interpret::hayro_syntax::page::Page<'a>, cache: &InterpreterCache<'a>, recursos: &Arc<Recursos>, op: &OpcionesLectura, numero: u32) -> Pagina {
+fn leer_pagina<'a>(
+    p: &'a hayro_interpret::hayro_syntax::page::Page<'a>,
+    cache: &InterpreterCache<'a>,
+    recursos: &Arc<Recursos>,
+    op: &OpcionesLectura,
+    indice: usize,
+    segundo: &Segundo,
+) -> Pagina {
     let (w, h) = p.render_dimensions();
     let t = p.initial_transform(true);
     let inicial: Affine = hayro_interpret::util::TransformExt::to_kurbo(&t);
     let ajustes = InterpreterSettings { font_resolver: InterpreterSettings::default().font_resolver, ..Default::default() };
-    let mut ctx = Context::new(inicial, KRect::new(0.0, 0.0, w as f64, h as f64), cache, p.xref(), ajustes);
-    let mut d = Recolector {
-        glifos: Vec::new(),
-        estilos: Vec::new(),
-        elementos: Vec::new(),
-        recursos: recursos.clone(),
-        recortes: vec![KRect::new(-1.0, -1.0, w as f64 + 1.0, h as f64 + 1.0)],
-        opacidades: vec![1.0],
-        sin_imagenes: op.sin_imagenes,
-        imagenes: HashMap::new(),
-        orden: Vec::new(),
-    };
-    interpret_page(p, &mut ctx, &mut d);
+    let mut d = Recolector::nuevo(recursos, w, h, op.sin_imagenes);
+    // Un pánico de hayro en una página no tumba el documento: se queda lo pintado hasta ahí y el
+    // texto lo pone el segundo lector.
+    let panico = catch_unwind(AssertUnwindSafe(|| {
+        let mut ctx = Context::new(inicial, KRect::new(0.0, 0.0, w as f64, h as f64), cache, p.xref(), ajustes);
+        interpret_page(p, &mut ctx, &mut d);
+    }))
+    .is_err();
+    consultar(&mut d, segundo, indice, panico);
     let elementos = d.terminar();
-    Pagina { ancho: w, alto: h, fondo: None, elementos, numero }
+    Pagina { ancho: w, alto: h, fondo: None, elementos, numero: indice as u32 + 1 }
+}
+
+/// La segunda opinión sobre una página ya leída por hayro (ver [`crate::consenso`]).
+fn consultar(d: &mut Recolector, segundo: &Segundo, indice: usize, panico: bool) {
+    let modo = consenso::modo();
+    if modo == Modo::No {
+        return;
+    }
+    let dudosos = d.glifos.iter().filter(|g| g.calidad == Calidad::Mala).count();
+    let vacia = d.glifos.is_empty();
+    if !(panico || vacia || dudosos > 0 || modo == Modo::Siempre) {
+        return;
+    }
+    let Some(ix) = segundo.glifos(indice) else { return };
+    if panico || vacia {
+        // Rescate: el texto de la página sale del segundo lector.
+        if ix.letras() >= consenso::MIN_LETRAS && ix.glifos().len() > d.glifos.len() {
+            d.glifos.clear();
+            d.orden.retain(|p| !matches!(p, Pieza::Glifo(_)));
+            for g in ix.glifos() {
+                d.poner_ajeno(g);
+            }
+            consenso::PAGINAS_RESCATADAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
+    consenso::DUDOSOS.fetch_add(dudosos, std::sync::atomic::Ordering::Relaxed);
+    let siempre = modo == Modo::Siempre;
+    let con_actual = ix.con_actual();
+    // Cada glifo del propio sirve a uno solo de hayro (una negrita falsa pinta dos veces el mismo).
+    let mut usados = vec![false; ix.glifos().len()];
+    let mut reparados = 0;
+    for g in d.glifos.iter_mut() {
+        if g.calidad != Calidad::Mala && !siempre && !con_actual {
+            continue;
+        }
+        let Some(i) = ix.buscar_indice(g.x, g.y, g.tam) else { continue };
+        if usados[i] {
+            continue;
+        }
+        let a = &ix.glifos()[i];
+        let nuevo = consenso::texto_actual(&g.c, a).map(|t| normalizar(&t)).or_else(|| {
+            if g.calidad == Calidad::Mala || siempre { consenso::elegir(&g.c, g.calidad, &normalizar(&a.texto), siempre) } else { None }
+        });
+        if let Some(t) = nuevo {
+            usados[i] = true;
+            g.c = t;
+            g.calidad = Calidad::Buena;
+            reparados += 1;
+        }
+    }
+    consenso::REPARADOS.fetch_add(reparados, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Cuando hayro no abre el documento (o no le ve páginas): las hojas, solo con texto, del segundo
+/// lector. `None` si él tampoco puede o no encuentra texto (mejor el error de hayro que hojas vacías).
+fn rescatar_documento(segundo: &Segundo, op: &OpcionesLectura) -> Option<Hojas> {
+    if consenso::modo() == Modo::No {
+        return None;
+    }
+    let total = segundo.num_paginas();
+    if total == 0 {
+        return None;
+    }
+    let indices: Vec<usize> = if op.paginas.is_empty() { (0..total).collect() } else { op.paginas.iter().copied().filter(|&i| i < total).collect() };
+    let recursos = Recursos::nuevo();
+    let mut paginas = Vec::with_capacity(indices.len());
+    let mut letras = 0;
+    for i in indices {
+        let (w, h) = segundo.tamano(i)?;
+        let mut d = Recolector::nuevo(&recursos, w, h, true);
+        if let Some(ix) = segundo.glifos(i) {
+            letras += ix.letras();
+            for g in ix.glifos() {
+                d.poner_ajeno(g);
+            }
+        }
+        paginas.push(Arc::new(Pagina { ancho: w, alto: h, fondo: None, elementos: d.terminar(), numero: i as u32 + 1 }));
+    }
+    if letras < consenso::MIN_LETRAS {
+        return None;
+    }
+    consenso::DOCUMENTOS_RESCATADOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    consenso::informar();
+    Some(Hojas { paginas, recursos, meta: Meta::default(), origen: Origen::Pdf })
 }
 
 /// Lo que se va pintando, en orden: un glifo o un elemento ya hecho.
@@ -178,6 +284,30 @@ fn color_de(p: &Paint<'_>, opacidad: f32) -> Color {
 }
 
 impl Recolector {
+    fn nuevo(recursos: &Arc<Recursos>, w: f32, h: f32, sin_imagenes: bool) -> Recolector {
+        Recolector {
+            glifos: Vec::new(),
+            estilos: Vec::new(),
+            elementos: Vec::new(),
+            recursos: recursos.clone(),
+            recortes: vec![KRect::new(-1.0, -1.0, w as f64 + 1.0, h as f64 + 1.0)],
+            opacidades: vec![1.0],
+            sin_imagenes,
+            imagenes: HashMap::new(),
+            orden: Vec::new(),
+        }
+    }
+
+    /// Un glifo del segundo lector (sin color: negro; la letra, por el nombre de su fuente).
+    fn poner_ajeno(&mut self, g: &GlifoAjeno) {
+        let (familia, negrita, cursiva) = ucx_fuentes::interpretar_fuente_pdf(&g.fuente, 0, None, 0.0);
+        let estilo = self.estilo(Estilo { familia: Arc::from(familia.as_str()), negrita: negrita || g.negrita, cursiva, color: Color::NEGRO });
+        let c = normalizar(&g.texto);
+        let calidad = consenso::calidad(&c);
+        self.glifos.push(GlifoPuesto { c, x: g.x, y: g.y, ancho: g.ancho, tam: g.tam, angulo: g.angulo, estilo, invisible: g.invisible, calidad });
+        self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
+    }
+
     fn opacidad(&self) -> f32 {
         *self.opacidades.last().unwrap_or(&1.0)
     }
@@ -481,20 +611,24 @@ impl<'a> Device<'a> for Recolector {
                 Glyph::Type3(t) => t.advance_width().unwrap_or(0.0),
             };
             let ancho = avance * tam * escala_x / 1000.0;
-            let c: String = match g.as_unicode() {
-                Some(hayro_interpret::hayro_cmap::BfString::Char(c)) => c.to_string(),
-                Some(hayro_interpret::hayro_cmap::BfString::String(s)) => s,
+            let (c, adivinado): (String, bool) = match g.as_unicode() {
+                Some(hayro_interpret::hayro_cmap::BfString::Char(c)) => (c.to_string(), false),
+                Some(hayro_interpret::hayro_cmap::BfString::String(s)) => (s, false),
                 None => {
                     let cc = g.char_code();
                     match char::from_u32(cc) {
                         // Sin ToUnicode ni nombre de glifo: el código como WinAnsi (lo más común en
                         // fuentes simples), o el carácter de sustitución si no es imprimible.
-                        Some(c) if (0x20..0x7f).contains(&cc) || (0xa0..=0xff).contains(&cc) => c.to_string(),
-                        _ => "\u{FFFD}".to_string(),
+                        Some(c) if (0x20..0x7f).contains(&cc) || (0xa0..=0xff).contains(&cc) => (c.to_string(), true),
+                        _ => ("\u{FFFD}".to_string(), true),
                     }
                 }
             };
             let c = normalizar(&c);
+            let calidad = match consenso::calidad(&c) {
+                Calidad::Buena if adivinado => Calidad::Adivinada,
+                q => q,
+            };
             let (familia, negrita, cursiva) = match &**g {
                 Glyph::Outline(o) => {
                     let m = o.font_meta();
@@ -518,7 +652,7 @@ impl<'a> Device<'a> for Recolector {
                 Glyph::Type3(_) => ("Arial".to_string(), false, false),
             };
             let estilo = self.estilo(Estilo { familia: Arc::from(familia.as_str()), negrita, cursiva, color });
-            self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible });
+            self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible, calidad });
             self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
         }
     }
@@ -643,11 +777,47 @@ fn normalizar(s: &str) -> String {
             '\u{FB05}' | '\u{FB06}' => o.push_str("st"),
             '\u{00A0}' => o.push(' '),
             '\u{F020}'..='\u{F0FF}' => o.push(ucx_fuentes::simbolo(c)),
+            '\u{F8E5}'..='\u{F8FF}' => o.push(pieza_adobe(c)),
             '\u{0000}'..='\u{0008}' => {}
             c => o.push(c),
         }
     }
     o
+}
+
+/// Los caracteres de uso privado de Adobe (F8E5–F8FF) que da la lista de glifos de Adobe a las
+/// piezas de los paréntesis, corchetes y llaves grandes (CMEX, Symbol): a sus piezas de Unicode
+/// (⎡ ⎢ ⎣ …), que sí se ven y se buscan.
+fn pieza_adobe(c: char) -> char {
+    match c {
+        '\u{F8E5}' => '\u{203E}', // radicalex
+        '\u{F8E6}' => '\u{23D0}', // arrowvertex
+        '\u{F8E7}' => '\u{23AF}', // arrowhorizex
+        '\u{F8E8}' => '®',
+        '\u{F8E9}' => '©',
+        '\u{F8EA}' => '™',
+        '\u{F8EB}' => '\u{239B}', // parenlefttp
+        '\u{F8EC}' => '\u{239C}',
+        '\u{F8ED}' => '\u{239D}',
+        '\u{F8EE}' => '\u{23A1}', // bracketlefttp
+        '\u{F8EF}' => '\u{23A2}',
+        '\u{F8F0}' => '\u{23A3}',
+        '\u{F8F1}' => '\u{23A7}', // bracelefttp
+        '\u{F8F2}' => '\u{23A8}',
+        '\u{F8F3}' => '\u{23A9}',
+        '\u{F8F4}' => '\u{23AA}', // braceex
+        '\u{F8F5}' => '\u{23AE}', // integralex
+        '\u{F8F6}' => '\u{239E}', // parenrighttp
+        '\u{F8F7}' => '\u{239F}',
+        '\u{F8F8}' => '\u{23A0}',
+        '\u{F8F9}' => '\u{23A4}', // bracketrighttp
+        '\u{F8FA}' => '\u{23A5}',
+        '\u{F8FB}' => '\u{23A6}',
+        '\u{F8FC}' => '\u{23AB}', // bracerighttp
+        '\u{F8FD}' => '\u{23AC}',
+        '\u{F8FE}' => '\u{23AD}',
+        _ => c, // F8FF: el logotipo de Apple, sin equivalente
+    }
 }
 
 fn voltear(px: &mut [u8], w: usize, h: usize, canales: usize, v: bool, hz: bool) {

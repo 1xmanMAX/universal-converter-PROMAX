@@ -1,0 +1,5 @@
+3918ecc523f88e93c7023c378779ab9a7554643f
+Copiado de PinDesk (pixpin_pro_android/librerias/lector-pdf), del mismo autor y con su permiso (código propio, ver
+PROCEDENCIA.md). Cambios al traerlo: sin `[workspace]` ni `[profile]` propios (es miembro del espacio de trabajo), solo
+`rlib` (sin cdylib), opciones por defecto vacías (sin JNI) y sin el dibujo por GPU (src/gpu, wgpu/vello: no compilan
+para todos los destinos del convertidor ni hacen falta aquí).
