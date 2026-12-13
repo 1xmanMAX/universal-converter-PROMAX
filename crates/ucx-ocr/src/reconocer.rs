@@ -193,13 +193,7 @@ pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, Stri
         }
     }
     // La tinta se vuelve a medir a resolución completa (a escala reducida se pierde precisión).
-    for l in &mut lineas {
-        let (b, t) = medir_tinta(base, l.caja);
-        if t >= 3.0 {
-            l.base = b;
-            l.altura_tinta = t;
-        }
-    }
+    medir_tintas(base, &mut lineas);
     // Las casillas de los formularios que el modelo lee como letra («E», «O», «D», «口»): «☐».
     for l in &mut lineas {
         let mut cambio = false;
@@ -532,15 +526,19 @@ pub fn es_casilla(img: &GrayImage, k: CajaPx, base: f32, alto: f32) -> bool {
     arriba && abajo && izq && der && dentro / area < 0.06
 }
 
-/// Parte los renglones por los huecos grandes entre palabras (más de 2,5 veces la altura de la
+/// Parte los renglones por los huecos muy grandes entre palabras (más de 5 veces la altura de la
 /// tinta): `ocrs` junta a veces en un renglón las celdas de una fila de tabla o los bloques de una
 /// cabecera a varias columnas, y así cada trozo queda en su sitio (y el detector de tablas ve las
 /// celdas por separado).
 fn partir_renglones(lineas: &mut Vec<LineaOcr>) {
+    partir_renglones_por(lineas, |l, k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > l.altura_tinta.max(l.caja.alto * 0.5) * 5.0);
+}
+
+/// Parte cada renglón antes de la palabra `k` cuando `cortar(renglón, k)`.
+pub fn partir_renglones_por(lineas: &mut Vec<LineaOcr>, cortar: impl Fn(&LineaOcr, usize) -> bool) {
     let mut out = Vec::with_capacity(lineas.len());
     for l in lineas.drain(..) {
-        let hueco_max = l.altura_tinta.max(l.caja.alto * 0.5) * 2.5;
-        let cortes: Vec<usize> = (1..l.palabras.len()).filter(|&k| l.palabras[k].caja.x - l.palabras[k - 1].caja.derecha() > hueco_max).collect();
+        let cortes: Vec<usize> = (1..l.palabras.len()).filter(|&k| cortar(&l, k)).collect();
         if cortes.is_empty() {
             out.push(l);
             continue;
@@ -614,6 +612,33 @@ fn verosimilitud(t: &str) -> f32 {
     v
 }
 
+/// Mide la línea base y la altura de la tinta de cada renglón en `img` (que debe estar en el
+/// marco de sus cajas). Vuelve a llamarse cuando un renglón se parte, porque la caja entera
+/// puede abarcar rayas o recuadros que no son letras.
+pub(crate) fn medir_tintas(img: &GrayImage, lineas: &mut [LineaOcr]) {
+    for l in lineas.iter_mut() {
+        let (b, t) = medir_tinta(img, l.caja);
+        if t >= 3.0 {
+            l.base = b;
+            l.altura_tinta = t;
+        }
+    }
+    // La tinta de un renglón no sube más allá de la línea base del de encima (con interlineado
+    // apretado las cajas se solapan y se contarían sus letras).
+    let bases: Vec<(f32, f32, f32)> = lineas.iter().map(|l| (l.base, l.caja.x, l.caja.derecha())).collect();
+    for l in lineas.iter_mut() {
+        let encima = bases
+            .iter()
+            .filter(|(b, x0, x1)| *b < l.base - 2.0 && *x0 < l.caja.derecha() && *x1 > l.caja.x)
+            .map(|(b, _, _)| *b)
+            .fold(f32::MIN, f32::max);
+        if encima > f32::MIN && l.base - l.altura_tinta < encima + 1.0 {
+            l.altura_tinta = (l.base - encima - 1.0).max(3.0);
+        }
+    }
+}
+
+
 /// La línea base (y de la última fila densa de tinta) y la altura de la tinta sobre ella, de un
 /// renglón; a partir del perfil horizontal de píxeles oscuros de su caja.
 fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
@@ -649,18 +674,19 @@ fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
         return por_defecto;
     }
     let denso = (pico as f32 * 0.35) as u32;
-    let leve = (pico as f32 * 0.04).max(1.0) as u32;
     let Some(ult) = perfil.iter().rposition(|&n| n >= denso) else { return por_defecto };
     // La franja densa (la de las minúsculas) hacia arriba desde la base; luego las astas y
-    // mayúsculas hasta el primer hueco, sin pasar de 0,8 veces esa franja por encima (así no se
+    // mayúsculas hasta el primer hueco, sin pasar de 0,65 veces esa franja por encima (así no se
     // cuentan los rabos del renglón de arriba cuando el interlineado es apretado).
     let mut xtop = ult;
     while xtop > 0 && perfil[xtop - 1] as f32 >= denso as f32 * 0.6 {
         xtop -= 1;
     }
-    let tope = xtop.saturating_sub(((ult + 1 - xtop) as f32 * 0.8).ceil() as usize);
+    let tope = xtop.saturating_sub(((ult + 1 - xtop) as f32 * 0.65).ceil() as usize);
+    // (Las astas de una letra con remates son finas y pocas: basta un 1,5 % del pico.)
+    let leve_arriba = ((pico as f32 * 0.015) as u32).max(2);
     let mut pri = xtop;
-    while pri > tope && perfil[pri - 1] >= leve {
+    while pri > tope && perfil[pri - 1] >= leve_arriba {
         pri -= 1;
     }
     let base = (y0 as usize + ult + 1) as f32;

@@ -414,6 +414,17 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
         pag.lineas.extend(claros);
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
+    // Un renglón que cruza una raya vertical son dos celdas: se parte por la raya.
+    let antes = pag.lineas.len();
+    let verticales: Vec<maqueta::Raya> = maq.rayas.iter().filter(|r| !r.horizontal).copied().collect();
+    crate::reconocer::partir_renglones_por(&mut pag.lineas, |l, k| {
+        let (a, b) = (l.palabras[k - 1].caja.derecha(), l.palabras[k].caja.x);
+        verticales.iter().any(|r| r.pos > a - 2.0 && r.pos < b + 2.0 && r.desde < l.base && r.hasta > l.base - l.altura_tinta)
+    });
+    if pag.lineas.len() != antes {
+        crate::reconocer::medir_tintas(&gris, &mut pag.lineas);
+        maq = maqueta::analizar(&gris, &pag.lineas);
+    }
     quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
     pag.enderezada = Some(gris);
     Ok((pag, maq))
@@ -504,7 +515,18 @@ fn no_texto(maq: &Maqueta, lineas: &[LineaOcr], color: &RgbImage, escala: (f32, 
         let (x, y) = pt(f.caja.x, f.caja.y);
         let rect = Rect::nuevo(x, y, recorte.width() as f32 * escala.0, recorte.height() as f32 * escala.1);
         if let Some([r, g, b]) = liso {
-            out.push(Elemento::Rect { rect, relleno: Some(Relleno::Solido(Color { r, g, b, a: 255 })), borde: None });
+            let c = Color { r, g, b, a: 255 };
+            out.push(Elemento::Rect { rect, relleno: Some(Relleno::Solido(c)), borde: None });
+            // Una celda oscura de una tabla (una raya vertical de la rejilla nace o acaba en su
+            // borde): sus bordes de arriba y abajo son rayas de la rejilla, que el escaneo no deja
+            // ver porque se funden con la banda.
+            let k = f.caja;
+            let en_rejilla = maq.rayas.iter().any(|v| !v.horizontal && v.pos >= k.x - 4.0 && v.pos <= k.derecha() + 4.0 && ((v.desde - k.y).abs() < 8.0 || (v.hasta - k.abajo()).abs() < 8.0));
+            if en_rejilla {
+                for y in [k.y, k.abajo()] {
+                    out.push(Elemento::Linea { desde: pt(k.x, y), hasta: pt(k.derecha(), y), trazo: Trazo::solido(c, (escala.1).max(0.25)) });
+                }
+            }
             continue;
         }
         let mut bytes = Vec::new();

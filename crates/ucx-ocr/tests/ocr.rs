@@ -128,8 +128,22 @@ fn pdf_escaneado_a_texto_editable() {
     let n = ucx_ocr::ocr_hojas_con(&mut h, &op).unwrap();
     let ms = t.elapsed().as_millis();
     assert_eq!(n, 2);
-    // Con la capa visible la imagen del escaneo se quita y el texto es negro.
-    assert!(h.paginas.iter().all(|p| p.elementos.iter().all(|e| matches!(e, ucx_modelo::Elemento::Texto(t) if t.color.a == 255))));
+    // Con la capa visible la imagen del escaneo se quita y el texto se ve (lo que no es texto,
+    // como rayas o figuras recortadas, puede quedar).
+    let mut textos = 0;
+    for p in &h.paginas {
+        for e in &p.elementos {
+            match e {
+                ucx_modelo::Elemento::Texto(t) => {
+                    assert_eq!(t.color.a, 255);
+                    textos += 1;
+                }
+                ucx_modelo::Elemento::Imagen { rect, .. } => assert!(rect.ancho * rect.alto < p.ancho * p.alto * 0.25, "el escaneo de fondo se quita"),
+                _ => {}
+            }
+        }
+    }
+    assert!(textos >= 10);
     let doc = ucx_pdf::analizar(&h);
     let leido = doc.texto();
     let cer = tasa_error_caracteres(&verdad, &leido);
@@ -152,4 +166,82 @@ fn faltan_modelos_da_un_error_claro() {
     }
     let e = ucx_ocr::buscar_modelos().unwrap_err();
     assert!(e.contains("obtener.sh") && e.contains("UCX_OCR_MODELOS"));
+}
+
+/// F1 de palabras (bolsa de palabras, sin mayúsculas) entre la verdad y lo leído.
+fn f1_palabras(verdad: &str, leido: &str) -> f32 {
+    use std::collections::HashMap;
+    let bolsa = |t: &str| {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for p in t.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()) {
+            *m.entry(p.to_lowercase()).or_default() += 1;
+        }
+        m
+    };
+    let (r, l) = (bolsa(verdad), bolsa(leido));
+    let comun: usize = r.iter().map(|(k, n)| (*n).min(*l.get(k).unwrap_or(&0))).sum();
+    let (nr, nl) = (r.values().sum::<usize>().max(1) as f32, l.values().sum::<usize>().max(1) as f32);
+    if comun == 0 { 0.0 } else { 2.0 * comun as f32 / (nr + nl) }
+}
+
+/// El escaneo fijo (`tests/fijos/escaneo_informe.pdf`: una página A4 a 200 ppp en blanco y negro,
+/// girada 0,9° y con ruido, de un informe con título y apartados en negrita, una lista con viñetas
+/// y una tabla con rejilla; lo genera `tools/ocr/generar_escaneo_fijo.py`) a Word: el texto se lee,
+/// la tabla sale como tabla, la lista con sus viñetas y no queda el escaneo de fondo.
+#[test]
+fn escaneo_fijo_a_word_editable() {
+    if let Err(e) = ucx_ocr::buscar_modelos() {
+        eprintln!("AVISO: prueba de OCR saltada.\n{e}");
+        return;
+    }
+    let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fijos");
+    let pdf = std::fs::read(d.join("escaneo_informe.pdf")).unwrap();
+    let verdad = std::fs::read_to_string(d.join("escaneo_informe.txt")).unwrap();
+    let mut h = ucx_pdf::pdf_a_hojas(&pdf, &Default::default()).unwrap();
+    let op = OpcionesOcr { capa: Capa::Visible, ..Default::default() };
+    let t = Instant::now();
+    assert_eq!(ucx_ocr::ocr_hojas_con(&mut h, &op).unwrap(), 1);
+    let ms = t.elapsed().as_millis();
+    let p = &h.paginas[0];
+    // Ninguna imagen que cubra la hoja; sí rayas (la rejilla) y la figura de cada viñeta.
+    let area = p.ancho * p.alto;
+    assert!(!p.elementos.iter().any(|e| matches!(e, ucx_modelo::Elemento::Imagen { rect, .. } if rect.ancho * rect.alto > area * 0.25)));
+    let rayas = p.elementos.iter().filter(|e| matches!(e, ucx_modelo::Elemento::Linea { .. })).count();
+    assert!(rayas >= 8, "rayas de la tabla: {rayas}");
+    // Los apartados en negrita, el cuerpo no.
+    let textos: Vec<&ucx_modelo::Texto> = p.elementos.iter().filter_map(|e| if let ucx_modelo::Elemento::Texto(t) = e { Some(t) } else { None }).collect();
+    let negrita = |s: &str| textos.iter().find(|t| t.texto.contains(s)).map(|t| t.letra.negrita);
+    assert_eq!(negrita("Objetivos"), Some(true));
+    assert_eq!(negrita("Durante el ejercicio"), Some(false));
+    // El título (18 pt) y el cuerpo (11 pt).
+    let tam = |s: &str| textos.iter().find(|t| t.texto.contains(s)).map(|t| t.letra.tam).unwrap_or(0.0);
+    assert!((tam("Informe anual") - 18.0).abs() <= 1.5, "título {}", tam("Informe anual"));
+    assert!((tam("Durante el ejercicio") - 11.0).abs() <= 1.0, "cuerpo {}", tam("Durante el ejercicio"));
+    let doc = ucx_pdf::analizar(&h);
+    let docx = ucx_ooxml::documento_a_docx(&doc, &ucx_ooxml::OpcionesDocx { exacto: false }, ucx_fuentes::Libreria::global()).unwrap();
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(docx)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut z.by_name("word/document.xml").unwrap(), &mut xml).unwrap();
+    // El texto de los <w:t> (no <w:tbl>, <w:tab>...).
+    let leido: String = xml
+        .split("<w:t")
+        .skip(1)
+        .filter(|s| s.starts_with('>') || s.starts_with(' '))
+        .filter_map(|s| s.split_once('>').map(|(_, r)| r.split("</w:t>").next().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let f1 = f1_palabras(&verdad, &leido);
+    eprintln!("── escaneo_informe.pdf: OCR en {ms} ms · F1 de palabras del DOCX {:.3}", f1);
+    assert!(f1 >= 0.90, "F1 {f1}\n{leido}");
+    assert!(xml.contains("<w:tbl>"), "la tabla del escaneo sale como tabla de Word");
+    assert!(xml.contains("Donaciones") && xml.contains("182.400"));
+    // Ningún dibujo del tamaño de la hoja (el escaneo de fondo no se queda en el Word).
+    for (cx, cy) in xml.match_indices("<wp:extent cx=\"").filter_map(|(i, _)| {
+        let r = &xml[i + 15..];
+        let cx: u64 = r.split('"').next()?.parse().ok()?;
+        let cy: u64 = r.split("cy=\"").nth(1)?.split('"').next()?.parse().ok()?;
+        Some((cx, cy))
+    }) {
+        assert!((cx as f64) * (cy as f64) < 0.25 * (595.0 * 12700.0) * (842.0 * 12700.0), "dibujo de {cx}×{cy} EMU");
+    }
 }

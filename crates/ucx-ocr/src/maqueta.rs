@@ -138,6 +138,17 @@ pub fn analizar(img: &GrayImage, lineas: &[LineaOcr]) -> Maqueta {
     // Las viñetas pueden ser grises (más claras que el texto): umbral a medio camino del papel.
     let vinetas = vinetas(img, lineas, ((umbral as u16 + gris_papel(img) as u16) / 2) as u8);
     let figuras = figuras(img, lineas, &tintas, &rayas, &recuadros, &vinetas, alto);
+    // Los pedazos del borde de una banda oscura no son rayas (una raya de rejilla que la bordea
+    // entera, sí).
+    rayas.retain(|r| {
+        !(r.horizontal
+            && figuras.iter().any(|f| {
+                ((r.pos - f.caja.y).abs() <= 4.0 || (r.pos - f.caja.abajo()).abs() <= 4.0)
+                    && r.desde >= f.caja.x - 4.0
+                    && r.hasta <= f.caja.derecha() + 4.0
+                    && r.hasta - r.desde < f.caja.ancho * 0.9
+            }))
+    });
     Maqueta { rayas, recuadros, vinetas, figuras, tintas }
 }
 
@@ -222,7 +233,8 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
     let filas: Vec<Vec<(usize, usize)>> = (0..h.saturating_sub(1)).map(|y| tiradas((0..w).map(|x| osc(x, y) || osc(x, y + 1)), min_h, 2)).collect();
     for t in juntar(filas) {
         let grosor = (t.p1 - t.p0) as f32; // la OR de dos filas añade una
-        // Una horizontal puede ser un filete grueso (el de los títulos de los artículos).
+        // Una horizontal puede ser un filete grueso (el de los títulos de los artículos), con papel
+        // a los dos lados; más gruesa es una banda (sale como figura).
         if grosor > (alto * 0.8).max(grosor_max) {
             continue;
         }
@@ -232,9 +244,10 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
             let solape = (t.b as f32).min(l.caja.derecha()) - (t.a as f32).max(l.caja.x);
             solape > (t.b - t.a) as f32 * 0.5 && pos > l.base - l.altura_tinta * 0.9 && pos < l.base + 0.5
         });
-        // Con papel a los dos lados (si no, es el borde de una zona oscura o un hueco entre letras
-        // claras sobre un fondo oscuro).
-        let suelta = (t.p0 >= 2 && flanco(t.a, t.b, |i| osc(i, t.p0 - 2))) && (t.p1 + 3 < h && flanco(t.a, t.b, |i| osc(i, t.p1 + 3)));
+        // Con papel al menos a un lado (el borde de una celda oscura vale; un hueco entre letras
+        // claras sobre un fondo oscuro, no).
+        let (arriba, abajo) = (t.p0 >= 2 && flanco(t.a, t.b, |i| osc(i, t.p0 - 2)), t.p1 + 3 < h && flanco(t.a, t.b, |i| osc(i, t.p1 + 3)));
+        let suelta = if grosor > grosor_max { arriba && abajo } else { arriba || abajo };
         if !en_letras && suelta {
             out.push(Raya { horizontal: true, pos, desde: t.a as f32, hasta: t.b as f32, grosor: grosor.max(1.0), gris: gris_medio(img, t.a, t.b, t.p0, t.p1 + 1, umbral) });
         }
@@ -250,7 +263,7 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
         let pos = (t.p0 + t.p1 + 1) as f32 / 2.0;
         // Un asta de una letra grande queda dentro de la altura de su renglón.
         let en_letras = lineas.iter().any(|l| pos >= l.caja.x && pos <= l.caja.derecha() && t.a as f32 >= l.caja.y - 2.0 && t.b as f32 <= l.caja.abajo() + 2.0);
-        let suelta = (t.p0 >= 2 && flanco(t.a, t.b, |i| osc(t.p0 - 2, i))) && (t.p1 + 3 < w && flanco(t.a, t.b, |i| osc(t.p1 + 3, i)));
+        let suelta = (t.p0 >= 2 && flanco(t.a, t.b, |i| osc(t.p0 - 2, i))) || (t.p1 + 3 < w && flanco(t.a, t.b, |i| osc(t.p1 + 3, i)));
         // Una vertical corta solo vale si toca una horizontal (borde de tabla o de recuadro).
         let toca = |y: f32| out.iter().any(|r: &Raya| r.horizontal && (r.pos - y).abs() <= r.grosor / 2.0 + 4.0 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
         let cruza = out.iter().any(|r: &Raya| r.horizontal && r.pos > t.a as f32 && r.pos < t.b as f32 && pos >= r.desde - 4.0 && pos <= r.hasta + 4.0);
@@ -262,7 +275,22 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
             out.push(Raya { horizontal: false, pos, desde: t.a as f32, hasta: t.b as f32, grosor: grosor.max(1.0), gris: gris_medio_v(img, t.a, t.b, t.p0, t.p1 + 1, umbral) });
         }
     }
-    out
+    sin_duplicadas(out)
+}
+
+/// Quita los pedazos de una misma raya: al enderezar la página el suavizado deja filas claras
+/// a los lados del trazo, que salen como rayas paralelas más cortas pegadas a la buena.
+fn sin_duplicadas(rayas: Vec<Raya>) -> Vec<Raya> {
+    let sobra = |r: &Raya| {
+        rayas.iter().any(|l| {
+            l.horizontal == r.horizontal
+                && (l.hasta - l.desde) > (r.hasta - r.desde)
+                && (l.pos - r.pos).abs() <= (l.grosor + r.grosor) / 2.0 + 3.0
+                && r.desde >= l.desde - 4.0
+                && r.hasta <= l.hasta + 4.0
+        })
+    };
+    rayas.iter().filter(|r| !sobra(r)).copied().collect()
 }
 
 /// `true` si a lo largo de `a..b` hay sobre todo papel (menos de un 40 % de tinta).
@@ -305,7 +333,7 @@ fn recuadros(img: &GrayImage, rayas: &mut Vec<Raya>, alto: f32, umbral: u8) -> V
             }
             let dentro = rayas.iter().enumerate().any(|(i, k)| {
                 ![t, b, l, r].contains(&i)
-                    && if k.horizontal { k.pos > caja.y + 2.0 && k.pos < caja.abajo() - 2.0 && k.hasta > caja.x + tol && k.desde < caja.derecha() - tol } else { k.pos > caja.x + 2.0 && k.pos < caja.derecha() - 2.0 && k.hasta > caja.y + tol && k.desde < caja.abajo() - tol }
+                    && if k.horizontal { k.pos > caja.y + 4.0 && k.pos < caja.abajo() - 4.0 && k.hasta > caja.x + tol && k.desde < caja.derecha() - tol } else { k.pos > caja.x + 4.0 && k.pos < caja.derecha() - 4.0 && k.hasta > caja.y + tol && k.desde < caja.abajo() - tol }
             });
             if dentro {
                 continue;
@@ -315,6 +343,15 @@ fn recuadros(img: &GrayImage, rayas: &mut Vec<Raya>, alto: f32, umbral: u8) -> V
             let gris = ((rt.gris as u32 + rb.gris as u32 + rayas[l].gris as u32 + rayas[r].gris as u32) / 4) as u8;
             for i in [t, b, l, r] {
                 usadas[i] = true;
+            }
+            // Y los pedazos sueltos de sus bordes.
+            for (i, k) in rayas.iter().enumerate() {
+                let en_borde = if k.horizontal {
+                    ((k.pos - caja.y).abs() <= 4.0 || (k.pos - caja.abajo()).abs() <= 4.0) && k.desde >= caja.x - tol && k.hasta <= caja.derecha() + tol
+                } else {
+                    ((k.pos - caja.x).abs() <= 4.0 || (k.pos - caja.derecha()).abs() <= 4.0) && k.desde >= caja.y - tol && k.hasta <= caja.abajo() + tol
+                };
+                usadas[i] |= en_borde;
             }
             out.push(Recuadro { caja, radio, grosor, gris });
         }
@@ -462,7 +499,7 @@ fn marcar_negritas(mut tintas: Vec<Tinta>, lineas: &[LineaOcr]) -> Vec<Tinta> {
 }
 
 /// Cuánto más grueso tiene que ser el trazo de un renglón para que sea negrita.
-pub const RAZON_NEGRITA: f32 = 1.3;
+pub const RAZON_NEGRITA: f32 = 1.25;
 
 // ───────────────────────────── viñetas ─────────────────────────────
 
@@ -573,7 +610,7 @@ fn gris_papel(img: &GrayImage) -> u8 {
 
 fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya], recuadros: &[Recuadro], vinetas: &[Vineta], alto: f32) -> Vec<Figura> {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let b = ((alto / 4.0).round() as usize).max(4);
+    let b = ((alto / 4.0).round() as usize).max(6);
     let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
     let papel = gris_papel(img);
     let tope = papel.saturating_sub(60);
@@ -589,7 +626,8 @@ fn figuras(img: &GrayImage, lineas: &[LineaOcr], tintas: &[Tinta], rayas: &[Raya
                     n += usize::from(px[y * w + x] < tope);
                 }
             }
-            marca[by * bw + bx] = n * 50 >= tot.max(1);
+            // Al menos un 8 % (y 3 píxeles): las motas sueltas del escáner no cuentan.
+            marca[by * bw + bx] = n >= 3 && n * 100 >= tot.max(1) * 8;
         }
     }
     // 2. Fuera lo que ya es texto, raya o viñeta.

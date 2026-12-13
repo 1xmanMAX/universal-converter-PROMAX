@@ -177,6 +177,7 @@ pub fn restaurar(texto: &str) -> String {
             // Sin una pregunta o exclamación que cierre la frase no es un signo de apertura: un «?»
             // es una mota o una casilla mal leída («2. ?Resumen») y se quita; «i», «j» o «;» se quedan.
             match cierre(i + 1) {
+                Some(_) if c == '?' => out.push('¿'),
                 Some(s) => out.push(s),
                 None if c == '?' => {}
                 None => out.push(c),
