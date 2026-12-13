@@ -397,6 +397,7 @@ impl Escritor<'_> {
                     s.push_str(PARRAFO_MINIMO);
                     previo += 1.0;
                 }
+                let col = &juntar_misma_base(col, c);
                 let lado = lado_a_lado(col);
                 for (bi, b) in col.iter().enumerate() {
                     previo = self.bloque(b, c, previo, lado[bi], &mut s);
@@ -753,6 +754,10 @@ impl Escritor<'_> {
             && marco.is_none()
             && p.titulo.is_none()
             && let Some((mut fmt, inicio)) = formato_de(&l.rotulo, l.numerada)
+            // Un párrafo que empieza con «1.» y cuyos renglones siguientes vuelven al margen (no
+            // se alinean tras el número) no es una lista con sangría francesa: es un párrafo con
+            // sangría de primera línea. Como lista de Word, el texto se estrecharía y crecería.
+            && !(p.renglones.len() > 1 && p.renglones[1].caja.x < p.renglones[0].caja.x + 1.0)
         {
             fmt.color = l.color.filter(|c| (c.r, c.g, c.b) != (0, 0, 0)).map(hex);
             fmt.tam = l.tam.map(|t| (t * 2.0).round() as i64);
@@ -1857,6 +1862,49 @@ fn letra_office(t: &Tramo) -> ucx_modelo::Letra {
 
 fn clave_letra(t: &Tramo) -> (String, bool, bool) {
     (familia(t), t.letra.negrita, t.letra.cursiva)
+}
+
+/// Los párrafos de un renglón seguidos que comparten línea base (el título de un índice y su
+/// número de página, que el análisis separa por el hueco): en flujo irían en dos renglones y la
+/// hoja crecería. Van en un solo párrafo, con una tabulación donde empezaba el segundo.
+fn juntar_misma_base(col: &[Bloque], c: (f32, f32)) -> Vec<Bloque> {
+    let mut out: Vec<Bloque> = Vec::with_capacity(col.len());
+    for b in col {
+        if let (Some(Bloque::Parrafo(p)), Bloque::Parrafo(q)) = (out.last_mut(), b)
+            && p.renglones.len() == 1
+            && q.renglones.len() == 1
+            && p.lista.is_none()
+            && q.lista.is_none()
+            && p.fondo == q.fondo
+            && matches!(p.alineacion, Alineacion::Izquierda | Alineacion::Justificada)
+            && !ucx_modelo::bidi::parrafo_rtl(p)
+            && !ucx_modelo::bidi::parrafo_rtl(q)
+            && (p.renglones[0].base - q.renglones[0].base).abs() < 1.0
+        {
+            let (tp, tq) = (tam(&p.renglones[0]), tam(&q.renglones[0]));
+            let hueco = q.renglones[0].caja.x - p.renglones[0].caja.derecha();
+            if hueco > 2.0 * tp.max(tq) && tp.max(tq) < 1.3 * tp.min(tq) && q.renglones[0].caja.x > c.0 {
+                let r = &mut p.renglones[0];
+                let qr = &q.renglones[0];
+                r.tramos.extend(qr.tramos.iter().cloned());
+                let x1 = r.caja.derecha().max(qr.caja.derecha());
+                let y0 = r.caja.y.min(qr.caja.y);
+                r.caja.alto = r.caja.abajo().max(qr.caja.abajo()) - y0;
+                r.caja.y = y0;
+                r.caja.ancho = x1 - r.caja.x;
+                p.tabulaciones.push(qr.caja.x - c.0);
+                p.tabulaciones.sort_by(f32::total_cmp);
+                p.alineacion = Alineacion::Izquierda;
+                p.sangria_derecha = 0.0;
+                let x0 = p.caja.x;
+                let y0 = p.caja.y.min(q.caja.y);
+                p.caja = Rect::nuevo(x0, y0, x1 - x0, p.caja.abajo().max(q.caja.abajo()) - y0);
+                continue;
+            }
+        }
+        out.push(b.clone());
+    }
+    out
 }
 
 /// Qué bloques de una columna comparten altura con otro (están lado a lado): esos no pueden ir

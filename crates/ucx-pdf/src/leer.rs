@@ -270,6 +270,9 @@ struct Recolector {
     /// Imágenes ya vistas (por su contenido): un logotipo en cada hoja se guarda una vez.
     imagenes: HashMap<u64, Arc<str>>,
     orden: Vec<Pieza>,
+    /// El último texto rellenado (primer glifo y cuántos): el modo 2 de PDF (`2 Tr`, relleno y
+    /// contorno, la negrita falsa de Word y de ABBYY) pinta el mismo texto dos veces seguidas.
+    ultimo_relleno: Option<(usize, usize)>,
 }
 
 fn color_de(p: &Paint<'_>, opacidad: f32) -> Color {
@@ -295,6 +298,7 @@ impl Recolector {
             sin_imagenes,
             imagenes: HashMap::new(),
             orden: Vec::new(),
+            ultimo_relleno: None,
         }
     }
 
@@ -609,6 +613,27 @@ impl<'a> Device<'a> for Recolector {
         let invisible = matches!(draw_mode, DrawMode::Invisible);
         let color = color_de(&props.paint, self.opacidad());
         let recorte = self.recorte().inflate(2.0, 2.0);
+        // El contorno del texto que se acaba de rellenar (`2 Tr`): no es texto nuevo sino el mismo
+        // engordado; sus glifos se marcan en negrita en vez de repetirse.
+        if let (DrawMode::Stroke(_), Some((ini, n))) = (draw_mode, self.ultimo_relleno.take()) {
+            let mismos = self.glifos.len() == ini + n && n > 0 && {
+                let t = props.transform * glyph_run.glyphs().first().map(|g| g.transform()).unwrap_or_default();
+                let o = t * Point::new(0.0, 0.0);
+                let g0 = &self.glifos[ini];
+                (o.x as f32 - g0.x).abs() < 0.5 && (o.y as f32 - g0.y).abs() < 0.5
+            };
+            if mismos {
+                for i in ini..ini + n {
+                    let mut e = self.estilos[self.glifos[i].estilo as usize].clone();
+                    if !e.negrita {
+                        e.negrita = true;
+                        self.glifos[i].estilo = self.estilo(e);
+                    }
+                }
+                return;
+            }
+        }
+        let inicio = self.glifos.len();
         for g in glyph_run.glyphs() {
             let t = props.transform * g.transform();
             let o = t * Point::new(0.0, 0.0);
@@ -672,6 +697,7 @@ impl<'a> Device<'a> for Recolector {
             self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible, calidad });
             self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
         }
+        self.ultimo_relleno = if matches!(draw_mode, DrawMode::Fill(_)) { Some((inicio, self.glifos.len() - inicio)) } else { None };
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {

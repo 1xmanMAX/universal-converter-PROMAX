@@ -150,6 +150,12 @@ pub fn nombre_office(familia: &str) -> String {
         "carlito" => "Calibri".into(),
         "caladea" => "Cambria".into(),
         "liberation sans" | "arimo" | "helvetica" | "nimbus sans" | "nimbus sans l" => "Arial".into(),
+        // Arial Unicode MS mide como Arial en latín, pero ya no viene con Windows ni con Office, y
+        // LibreOffice la cambia por otra más ancha: los renglones se parten antes y las hojas se
+        // desbordan. Lo mismo con los nombres genéricos de CSS.
+        "arial unicode ms" | "arialunicodems" | "helvetica neue" | "sans-serif" | "sans" => "Arial".into(),
+        "serif" => "Times New Roman".into(),
+        "monospace" => "Courier New".into(),
         "liberation sans narrow" | "nimbus sans narrow" => "Arial Narrow".into(),
         "liberation serif" | "tinos" | "times" | "nimbus roman" | "nimbus roman no9 l" => "Times New Roman".into(),
         "liberation mono" | "cousine" | "courier" | "nimbus mono" | "nimbus mono ps" => "Courier New".into(),

@@ -118,9 +118,11 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
                 // Una raya discontinua no es el borde de una tabla: va tal cual (con sus rayas).
                 if trazo.discontinuo != ucx_modelo::Discontinuo::Solida {
                     r.dibujos.push(trasladado(e, dx, dy));
-                } else if (y0 - y1).abs() < 0.5 {
+                // (Una raya larga apenas inclinada, como la de 0,6 pt en 820 de un formulario
+                // escaneado y redibujado, sigue siendo recta: es la línea de una columna.)
+                } else if (y0 - y1).abs() < (0.003 * (x1 - x0).abs()).clamp(0.5, 2.0) {
                     r.segs.push(Seg { h: true, pos: (y0 + y1) / 2.0, a: x0.min(x1), b: x0.max(x1), color: trazo.color, grosor: trazo.grosor });
-                } else if (x0 - x1).abs() < 0.5 {
+                } else if (x0 - x1).abs() < (0.003 * (y1 - y0).abs()).clamp(0.5, 2.0) {
                     r.segs.push(Seg { h: false, pos: (x0 + x1) / 2.0, a: y0.min(y1), b: y0.max(y1), color: trazo.color, grosor: trazo.grosor });
                 } else {
                     r.dibujos.push(trasladado(e, dx, dy));
@@ -1614,6 +1616,11 @@ fn canales(tramos: &[(Tramo, f32)], ancho: f32) -> Vec<(f32, f32)> {
     out
 }
 
+/// Un texto que puede ser un índice, una llamada de nota o un trozo de fórmula (pocas letras).
+fn es_corto(s: &str) -> bool {
+    s.trim().chars().count() <= 10
+}
+
 fn renglones_con(mut tramos: Vec<(Tramo, f32)>, canales: &[(f32, f32)]) -> Vec<Renglon> {
     tramos.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.x.total_cmp(&b.0.x)));
     let mut lineas: Vec<(f32, Vec<(Tramo, f32)>)> = Vec::new();
@@ -1650,7 +1657,10 @@ fn renglones_con(mut tramos: Vec<(Tramo, f32)>, canales: &[(f32, f32)]) -> Vec<R
             });
             // (Un índice mide al menos ~40 % de su letra: un rótulo diminuto junto a un título
             // enorme no lo es.)
-            if menor < 0.85 * mayor && menor >= 0.4 * mayor && d.abs() <= 0.5 * mayor && pegado {
+            // (Y el índice es corto: unas letras junto a una letra grande, un icono o una
+            // capitular, no se suben a ella en un solo renglón.)
+            let indice_corto = if t.letra.tam < tam_l { es_corto(&t.texto) } else { ts.iter().all(|(o, _)| o.letra.tam >= 0.85 * tam_l || es_corto(&o.texto)) };
+            if menor < 0.85 * mayor && menor >= 0.4 * mayor && d.abs() <= 0.5 * mayor && pegado && indice_corto {
                 mejor = Some(i);
                 break;
             }
@@ -1671,8 +1681,9 @@ fn renglones_con(mut tramos: Vec<(Tramo, f32)>, canales: &[(f32, f32)]) -> Vec<R
         let mut k = 0;
         while k < lineas[i].1.len() {
             let (t, base) = (&lineas[i].1[k].0, lineas[i].1[k].1);
-            // Si ya está pegado a uno mayor de su renglón, se queda.
-            if lineas[i].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
+            // Si ya está pegado a uno mayor de su renglón, se queda. (Y un texto largo no es un
+            // índice: los renglones junto a un icono grande siguen siendo renglones.)
+            if !es_corto(&t.texto) || lineas[i].1.iter().any(|(o, b)| pegado_a(t, base, o, *b)) {
                 k += 1;
                 continue;
             }
