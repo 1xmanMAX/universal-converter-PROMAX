@@ -20,7 +20,7 @@ dispositivos. Rust 1.97, Tauri CLI 2.12, NDK r28c (28.2.13676358), JDK 21.
 | **Android, biblioteca JNI** | ✅ arm64-v8a y x86_64 | ✅ en la JVM del anfitrión (x86_64 Linux) | Exportaciones `Java_com_forge_ucx_Ucx_*` comprobadas con `llvm-nm`; las 4 funciones llamadas desde Java. |
 | **Android, app (APK)** | ✅ arm64, 39,2 MB (firmado con clave de prueba) | ❌ sin emulador | Sin KVM no arranca un emulador; `apksigner verify` y `aapt2` lo dan por bueno. |
 | **Windows, CLI y DLL** | ✅ `x86_64-pc-windows-gnu` (MinGW) | ✅ con wine 9.0 | `ucx.exe informe.docx informe.pdf`: PDF **idéntico byte a byte** al de Linux; la DLL desde un programa en C. |
-| **iOS** | ✅ `cargo check` `aarch64-apple-ios` (núcleo y app) | ❌ | La `.ipa` se hace en un Mac o en Actions (`ios.yml`), ver §5. |
+| **iOS** | ✅ `.ipa` arm64 (Actions, `ios.yml`) | ✅ en el simulador | Falta un iPhone de verdad, ver §5. |
 | macOS | ❌ | ❌ | Necesita un Mac (o el CI). |
 
 ## 1. Linux: la app de escritorio (Tauri 2)
@@ -217,8 +217,7 @@ de unidad y nombres con acentos en la consola de Windows, y Windows en ARM64.
 
 ## 5. iOS y macOS
 
-Apple solo deja compilar y firmar apps de iPhone en un Mac con Xcode. Desde Linux se comprueba
-que el código es válido para iOS; la `.ipa` sale de un Mac propio o de GitHub Actions.
+Apple solo deja compilar y firmar apps de iPhone en un Mac con Xcode; la `.ipa` sale de un Mac propio o de GitHub Actions.
 
 ### Compilar la app
 
@@ -254,17 +253,15 @@ privado cada minuto de macOS descuenta 10 del cupo.
   y conversiones de una en una por el límite de memoria.
 - El OCR va dentro del binario (`--features ocr-incrustado`).
 
-### Qué está comprobado
+### Qué está comprobado (27-12-2026)
 
-| | Desde Linux | Queda para un Mac / iPhone |
-|---|---|---|
-| Núcleo (`ucx-ffi`) y app (`ucx_app_lib`) | ✅ `cargo check` para `aarch64-apple-ios` | compilar, enlazar |
-| Órdenes nuevas | ✅ pruebas por IPC con el runtime simulado | |
-| Interfaz | ✅ Chromium imitando iPhone 14 e iPad Pro (`probar_ui.js`) | WebKit de verdad |
-| Selector de archivos, «Abrir en…», Compartir, firma | — | todo |
-
-El `cargo check` de la app usa un compilador de C vacío para un archivo Objective-C de una dependencia
-(necesita el SDK de Apple); el código Rust sí se comprueba entero.
+| | Dónde |
+|---|---|
+| La `.ipa` compila y enlaza (arm64, iOS 14+, iPhone y iPad) | ✅ Actions, Xcode con SDK 26.5 |
+| El motor dentro de iOS: 24 PDF a 5 formatos | ✅ simulador: 112 de 120 idénticos byte a byte a macOS, 0 fallos (los 8 PNG distintos son de PDF sin letras incrustadas: cada sistema usa la suya) |
+| La app arranca y reconoce los archivos con que se abre | ✅ simulador, con captura |
+| Interfaz: vista por páginas, compartir, táctil | ✅ Chromium imitando iPhone 14 e iPad Pro (`probar_ui.js`) |
+| Selector de archivos, guardar, compartir, «Abrir en…» desde otra app, firma | ❌ queda para un iPhone de verdad |
 
 ## 6. CI
 
