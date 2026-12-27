@@ -78,6 +78,9 @@ struct Recogido {
     textos: Vec<Texto>,
     segs: Vec<Seg>,
     fondos: Vec<(Rect, Color)>,
+    /// Todos los rellenos lisos, también los blancos, en el orden en que se pintan: de aquí sale
+    /// el color que se ve en cada celda.
+    pintado: Vec<(Rect, Color)>,
     imagenes: Vec<ImagenBloque>,
     dibujos: Vec<Elemento>,
 }
@@ -135,6 +138,9 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
                 // Fondo de toda la hoja: no es contenido.
                 if rc.ancho > ancho * 0.9 && rc.alto > alto * 0.9 {
                     continue;
+                }
+                if let Some(c) = color.filter(|c| c.a >= 10) {
+                    r.pintado.push((rc, c));
                 }
                 if let Some(c) = color.filter(|_| !blanco) {
                     if rc.alto <= 2.0 && rc.ancho > 2.0 {
@@ -204,6 +210,37 @@ fn recoger(els: &[Elemento], dx: f32, dy: f32, ancho: f32, alto: f32, r: &mut Re
             }
             Elemento::Efecto { elementos, .. } => recoger(elementos, dx, dy, ancho, alto, r),
         }
+    }
+}
+
+/// Quita los textos pintados dos veces en el mismo sitio (el pie de la plantilla y el de la
+/// diapositiva, una negrita hecha repitiendo el texto): se ven una vez, y seguidos en un renglón
+/// saldrían «Abril de 2017Abril de 2017». Se queda el de encima, el último.
+fn quitar_repetidos(r: &mut Recogido) {
+    let mut por_texto: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut fuera = vec![false; r.tramos.len()];
+    for (i, (t, base)) in r.tramos.iter().enumerate() {
+        let v = por_texto.entry(t.texto.as_str()).or_default();
+        for &j in v.iter() {
+            let (o, b) = &r.tramos[j];
+            let cerca = 0.08 * t.letra.tam.min(o.letra.tam);
+            if (o.x - t.x).abs() <= cerca && (b - base).abs() <= cerca && (o.letra.tam - t.letra.tam).abs() <= cerca {
+                fuera[j] = true;
+            }
+        }
+        v.push(i);
+    }
+    if fuera.contains(&true) {
+        let mut k = 0;
+        r.tramos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
+        let mut k = 0;
+        r.textos.retain(|_| {
+            k += 1;
+            !fuera[k - 1]
+        });
     }
 }
 
@@ -558,6 +595,61 @@ fn tablas_con_lineas(segs: &[Seg]) -> Vec<TablaCruda> {
     out
 }
 
+/// El color que se ve en casi toda una celda (tres cuartos o más), o `None` si es blanca o tiene
+/// varios. Un procesador de textos no pinta el fondo de una celda de una vez, sino a trozos (el
+/// margen de cada lado, cada renglón y el sobrante de abajo), y encima puede haber celdas blancas
+/// sobre una banda de color: por eso se mira punto a punto el último relleno que lo cubre.
+fn color_de_celda(pintado: &[(Rect, Color)], celda: &Rect) -> Option<Color> {
+    let cerca: Vec<&(Rect, Color)> = pintado.iter().filter(|(r, _)| solapa(r, celda) > 0.0).collect();
+    if cerca.is_empty() {
+        return None;
+    }
+    const NX: usize = 11;
+    const NY: usize = 7;
+    let mut cuenta: Vec<(Color, usize)> = Vec::new();
+    for i in 0..NX {
+        for j in 0..NY {
+            let x = celda.x + celda.ancho * (0.05 + 0.9 * i as f32 / (NX - 1) as f32);
+            let y = celda.y + celda.alto * (0.1 + 0.8 * j as f32 / (NY - 1) as f32);
+            if let Some((_, c)) = cerca.iter().rev().find(|(r, _)| x >= r.x - 0.05 && x <= r.derecha() + 0.05 && y >= r.y - 0.05 && y <= r.abajo() + 0.05) {
+                match cuenta.iter_mut().find(|(k, _)| k == c) {
+                    Some((_, n)) => *n += 1,
+                    None => cuenta.push((*c, 1)),
+                }
+            }
+        }
+    }
+    let (c, n) = cuenta.into_iter().max_by_key(|(_, n)| *n)?;
+    (n * 4 >= NX * NY * 3 && !(c.r > 250 && c.g > 250 && c.b > 250)).then_some(c)
+}
+
+/// Los rellenos del mismo color pegados uno a otro (las celdas de una fila sombreada, los trozos
+/// de una celda), juntos en uno: primero los de lado a lado, luego los de arriba abajo.
+fn fondos_juntos(fondos: &[(Rect, Color)]) -> Vec<(Rect, Color)> {
+    let mut v = fondos.to_vec();
+    for h in [true, false] {
+        // (posición que comparten, dónde empiezan, dónde acaban), a lo largo de h.
+        let eje = |r: &Rect| if h { (r.y, r.alto, r.x, r.derecha()) } else { (r.x, r.ancho, r.y, r.abajo()) };
+        v.sort_by(|a, b| {
+            let (p, q) = (eje(&a.0), eje(&b.0));
+            ((p.0 * 2.0).round() as i64, (p.1 * 2.0).round() as i64).cmp(&((q.0 * 2.0).round() as i64, (q.1 * 2.0).round() as i64)).then(p.2.total_cmp(&q.2))
+        });
+        let mut out: Vec<(Rect, Color)> = Vec::with_capacity(v.len());
+        for (r, c) in v {
+            if let Some((u, k)) = out.last_mut() {
+                let (p, q) = (eje(u), eje(&r));
+                if *k == c && (p.0 - q.0).abs() < 0.6 && (p.1 - q.1).abs() < 0.6 && q.2 - p.3 < 1.2 && q.2 >= p.2 {
+                    *u = union(*u, r);
+                    continue;
+                }
+            }
+            out.push((r, c));
+        }
+        v = out;
+    }
+    v
+}
+
 fn dedup_cerca(v: &mut Vec<f32>) {
     v.sort_by(f32::total_cmp);
     let mut out: Vec<f32> = Vec::new();
@@ -697,7 +789,8 @@ fn tablas_sin_rejilla(tramos: &[(Tramo, f32)], segs: &[Seg], fondos: &[(Rect, Co
     }
 
     // Cebra: bandas rellenas iguales (mismo ancho y alto) apiladas a intervalos regulares.
-    let mut bandas: Vec<&(Rect, Color)> = fondos.iter().filter(|(r, _)| r.alto >= 6.0 && r.alto <= 40.0 && r.ancho >= 60.0).collect();
+    let juntos = fondos_juntos(fondos);
+    let mut bandas: Vec<&(Rect, Color)> = juntos.iter().filter(|(r, _)| r.alto >= 6.0 && r.alto <= 40.0 && r.ancho >= 60.0).collect();
     bandas.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
     let mut usadas = vec![false; bandas.len()];
     for k in 0..bandas.len() {
@@ -1153,6 +1246,14 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
                 cortes.push(preferida(ga, gb, false).unwrap_or((ga + gb) / 2.0));
             }
         }
+        // El número de la línea de un formulario («2  Devoluciones») va con su rótulo, tras una
+        // tabulación: no es una columna.
+        if let Some(&x) = cortes.first()
+            && x - x0 < 3.5 * tam
+            && cuerpo.iter().flatten().filter(|(t, _)| t.x >= x0 && t.x + t.ancho <= x + 2.0).all(|(t, _)| t.texto.trim().chars().count() <= 5)
+        {
+            cortes.remove(0);
+        }
         // Cada columna nueva con texto en al menos un cuarto de las filas del cuerpo (si no,
         // era un hueco de casualidad).
         let mut lim = vec![x0];
@@ -1165,6 +1266,20 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
     }
     if nuevas_x.is_empty() && nuevas_y.is_empty() {
         return;
+    }
+    // Las rayas sueltas de la cabecera (la que separa «Ingresos» de sus dos columnas, que no
+    // toca ninguna vertical): parten las celdas que cruzan de lado a lado.
+    // (Solo por encima de los datos: entre ellos, son las rayas de rellenar de un formulario.)
+    let datos = cuerpo.iter().flatten().map(|(t, b)| b - t.letra.tam * 0.8).fold(f32::MAX, f32::min);
+    let parciales: Vec<&Seg> = segs
+        .iter()
+        .filter(|s| !nuevas_x.is_empty() && s.h && s.b - s.a >= 20.0 && s.a >= caja.x - 3.0 && s.b <= caja.derecha() + 3.0 && s.pos > caja.y && s.pos < datos)
+        .filter(|s| tc.ys.iter().chain(&nuevas_y).all(|y| (y - s.pos).abs() > 4.0))
+        .collect();
+    for s in &parciales {
+        if nuevas_y.iter().all(|y| (y - s.pos).abs() > 4.0) {
+            nuevas_y.push(s.pos);
+        }
     }
 
     // 3. La rejilla nueva y las celdas: cada celda vieja se parte por las líneas nuevas que su
@@ -1187,18 +1302,46 @@ fn afinar_rejilla(tc: &mut TablaCruda, tramos: &[(Tramo, f32)], segs: &[Seg], fo
                 cx >= xs[c0] && cx <= xs[c1] && cy >= ys[r0] && cy <= ys[r1]
             })
             .collect();
-        let mut cortes_c = vec![c0];
-        cortes_c.extend((c0 + 1..c1).filter(|&k| !dentro.iter().any(|(t, _)| t.x < xs[k] - 0.5 && t.x + t.ancho > xs[k] + 0.5)));
-        cortes_c.push(c1);
-        let mut cortes_f = vec![r0];
-        cortes_f.extend((r0 + 1..r1).filter(|&k| !dentro.iter().any(|(t, b)| b - t.letra.tam * 0.8 < ys[k] - 0.3 && b + t.letra.tam * 0.2 > ys[k] + 0.3)));
-        cortes_f.push(r1);
-        for wf in cortes_f.windows(2) {
-            for wc in cortes_c.windows(2) {
-                celdas.push((wf[0], wc[0], wf[1] - wf[0], wc[1] - wc[0]));
+        // Primero las columnas; luego, en cada trozo, las filas; y otra vez si las separa una raya
+        // suelta de la cabecera, porque un rótulo que abarca dos columnas («Ingresos») solo
+        // impide partir su fila, no las de debajo.
+        let mut pendientes = vec![(r0, r1, c0, c1, true)];
+        while let Some((r0, r1, c0, c1, por_columnas)) = pendientes.pop() {
+            let aqui: Vec<&(Tramo, f32)> = dentro
+                .iter()
+                .filter(|(t, b)| {
+                    let (cx, cy) = (cx_de(t), centro_y(t, *b));
+                    cx >= xs[c0] && cx <= xs[c1] && cy >= ys[r0] && cy <= ys[r1]
+                })
+                .map(|x| **x)
+                .collect();
+            let mut cortes = vec![if por_columnas { c0 } else { r0 }];
+            if por_columnas {
+                cortes.extend((c0 + 1..c1).filter(|&k| !aqui.iter().any(|(t, _)| t.x < xs[k] - 0.5 && t.x + t.ancho > xs[k] + 0.5 && (aqui.len() < 2 || t.texto.chars().any(char::is_alphabetic) || partir_en(t, &[xs[k]]).is_none()))));
+            } else {
+                cortes.extend((r0 + 1..r1).filter(|&k| {
+                    let raya = parciales.iter().any(|s| (s.pos - ys[k]).abs() <= 4.0);
+                    let cubre = parciales.iter().any(|s| (s.pos - ys[k]).abs() <= 4.0 && s.a <= xs[c0] + 6.0 && s.b >= xs[c1] - 6.0);
+                    (!raya || cubre) && !aqui.iter().any(|(t, b)| b - t.letra.tam * 0.8 < ys[k] - 0.3 && b + t.letra.tam * 0.2 > ys[k] + 0.3)
+                }));
+            }
+            cortes.push(if por_columnas { c1 } else { r1 });
+            if cortes.len() == 2 && !por_columnas {
+                celdas.push((r0, c0, r1 - r0, c1 - c0));
+                continue;
+            }
+            for w in cortes.windows(2) {
+                if por_columnas {
+                    pendientes.push((r0, r1, w[0], w[1], false));
+                } else if [w[0], w[1]].iter().any(|&k| parciales.iter().any(|s| (s.pos - ys[k]).abs() <= 4.0)) {
+                    pendientes.push((w[0], w[1], c0, c1, true));
+                } else {
+                    celdas.push((w[0], c0, w[1] - w[0], c1 - c0));
+                }
             }
         }
     }
+    celdas.sort();
     if std::env::var_os("UCX_DEPURAR").is_some() {
         eprintln!("tabla afinada: {}×{} → {}×{}", tc.ys.len() - 1, tc.xs.len() - 1, ys.len() - 1, xs.len() - 1);
     }
@@ -2062,6 +2205,7 @@ fn es_tabular(b: &Banda) -> bool {
     // párrafo). Así un artículo a dos columnas, cuyas líneas base suelen ir a la par, no se
     // confunde con un formulario.
     let mut llenas = 0;
+    let mut larga = false;
     for (i, c) in b.columnas.iter().enumerate() {
         let ancho = c.1 - c.0;
         let rs: Vec<&Renglon> = b.bloques.iter().flat_map(|bl| bl.renglones.iter()).filter(|r| col_de(r.caja.x) == i).collect();
@@ -2069,8 +2213,14 @@ fn es_tabular(b: &Banda) -> bool {
         if ancho > 100.0 && rs.len() >= 2 && llenos * 2 >= rs.len() {
             llenas += 1;
         }
+        larga |= rs.len() >= 12 && llenos * 10 >= rs.len() * 6;
     }
     if llenas == b.columnas.len() {
+        return false;
+    }
+    // Un artículo a dos columnas anchas con una de texto corrido y otra con una gráfica, fórmulas o
+    // una tabla (renglones cortos) tampoco es una tabla.
+    if larga && b.columnas.len() == 2 && b.columnas.iter().all(|c| c.1 - c.0 > 170.0) {
         return false;
     }
     let total: usize = por_col.iter().map(|v| v.len()).sum();
@@ -2243,7 +2393,9 @@ fn medir_parrafo_ltr(g: &[&Renglon], col: (f32, f32), tipico: Option<f32>, rtl: 
         let centros: Vec<f32> = g.iter().map(|r| r.caja.x + r.caja.ancho / 2.0).collect();
         if izq_igual && der_igual && g.len() >= 2 && x1s.len() >= 2 && (x1s[x1s.len() - 1] < der - 2.0 || g.len() > 2) && x1s[..x1s.len() - 1].iter().all(|x| *x > col.1 - 4.0 || disp(&x1s[..x1s.len() - 1]) < 1.0) && g.len() > 2 {
             Alineacion::Justificada
-        } else if disp(&centros) < 3.0 && !izq_igual {
+        // (Dos renglones, o tres con los dos últimos iguales, «Medical & / Public / Health»: el
+        // centro tiene que ser el mismo, y ninguno llenar la columna, que sería una sangría.)
+        } else if disp(&centros) < 3.0 && (!izq_igual || disp(&centros) < 1.0 && disp(&x0s) > 1.5 && der < col.1 - 2.0) {
             Alineacion::Centro
         } else if disp(&x1s) < 2.0 && !izq_igual {
             Alineacion::Derecha
@@ -2518,6 +2670,7 @@ fn analizar_hoja(p: &Pagina, cuerpo: f32) -> HojaFlujo {
 fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     let mut r = Recogido::default();
     recoger(&p.elementos, 0.0, 0.0, p.ancho, p.alto, &mut r);
+    quitar_repetidos(&mut r);
     let vinetas = vinetas_dibujadas(&mut r);
     let fondo = match &p.fondo {
         Some(Relleno::Solido(c)) if !(c.r > 250 && c.g > 250 && c.b > 250) => Some(*c),
@@ -2549,6 +2702,17 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     // 2. Tablas con líneas y figuras (una gráfica con su rejilla y sus rótulos va entera como
     //    un dibujo; su rejilla no es una tabla), y el texto que cae en las celdas.
     let mut crudas = tablas_con_lineas(&segs);
+    if std::env::var_os("UCX_DEPURAR_TABLAS").is_some() {
+        for s in &segs {
+            eprintln!("raya {} {:.1}: {:.1}..{:.1}", if s.h { "h" } else { "v" }, s.pos, s.a, s.b);
+        }
+        for t in &crudas {
+            eprintln!("rejilla xs {:.1?} ys {:.1?}: {} celdas", t.xs, t.ys, t.celdas.len());
+        }
+        for (t, b) in &r.tramos {
+            eprintln!("tramo {:.1}..{:.1} base {b:.1} «{}»", t.x, t.x + t.ancho, t.texto);
+        }
+    }
     let figs = figuras(&r, &segs, &crudas, (p.ancho, p.alto), cuerpo);
     let mut dibujos_figura: Vec<Dibujo> = marcas;
     if !figs.is_empty() {
@@ -2671,9 +2835,9 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
             for p in &mut ps {
                 p.lista = None;
             }
-            // Fondo de la celda: un relleno que la cubre.
+            // Fondo de la celda: el color que se ve en (casi) toda ella.
             let caja = Rect::nuevo(col.0, tc.ys[f], col.1 - col.0, tc.ys[f + nf] - tc.ys[f]);
-            let fondo = r.fondos.iter().find(|(fr, _)| fr.x <= caja.x + 2.0 && fr.derecha() >= caja.derecha() - 2.0 && fr.y <= caja.y + 2.0 && fr.abajo() >= caja.abajo() - 2.0).map(|x| x.1);
+            let fondo = color_de_celda(&r.pintado, &caja);
             let lados = [
                 hay_h(&segs, tc.ys[f], col.0, col.1),
                 hay_v(&segs, col.1, tc.ys[f], tc.ys[f + nf]),
@@ -2803,8 +2967,13 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
                 todos.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.caja.x.total_cmp(&b.caja.x)));
                 let mut juntos: Vec<Renglon> = Vec::new();
                 for r in todos {
+                    // Un mismo renglón, aunque sus piezas no sean de la misma letra ni estén a la
+                    // misma altura exacta (el pie de una diapositiva: «Autores | Tema 5 - 1 |
+                    // fecha», cada uno en su caja de texto): basta con que no se pisen. En dos
+                    // párrafos, el segundo saldría de su sitio (y de su banda de color).
                     if let Some(u) = juntos.last_mut()
-                        && (u.base - r.base).abs() < 2.0
+                        && ((u.base - r.base).abs() < 2.0
+                            || (u.base - r.base).abs() < 0.2 * tam_renglon(u).min(tam_renglon(&r)) && u.tramos.iter().all(|t| t.x + t.ancho < r.caja.x || t.x > r.caja.derecha()))
                     {
                         u.tramos.extend(r.tramos);
                         let nx1 = u.caja.derecha().max(r.caja.derecha());
@@ -2874,16 +3043,22 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
     // Lo vectorial que no es tabla ni subrayado, y los fondos que no son de celda: flotantes.
     let mut resto: Vec<Elemento> = r.dibujos;
     for (rc, c) in r.fondos {
-        // Un fondo bajo un solo párrafo es su sombreado.
+        // Un fondo bajo un solo párrafo es su sombreado, si mide lo que el sombreado de Word (de
+        // un lado a otro de la columna y del alto de sus renglones). Una banda mayor (el pie de
+        // una diapositiva, la cabecera de un informe, a toda la hoja) va como una forma detrás
+        // del texto, en su sitio: como sombreado saldría recortada.
         let mut hecho = false;
         for f in &mut franjas {
-            for b in f.bloques.iter_mut().flatten() {
+            for (ci, b) in f.bloques.iter_mut().enumerate().flat_map(|(i, c)| c.iter_mut().map(move |b| (i, b))) {
+                let col = f.columnas[ci];
                 if let Bloque::Parrafo(pr) = b
+                    && rc.x >= col.0 - 12.0
+                    && rc.derecha() <= col.1 + 12.0
                     && rc.x <= pr.caja.x + 1.0
                     && rc.derecha() >= pr.caja.derecha() - 1.0
                     && rc.y <= pr.caja.y + 1.0
                     && rc.abajo() >= pr.caja.abajo() - 1.0
-                    && rc.alto < pr.caja.alto + 3.0 * pr.interlineado
+                    && rc.alto < pr.caja.alto + 1.2 * pr.interlineado
                 {
                     pr.fondo = Some(c);
                     hecho = true;
@@ -3030,6 +3205,11 @@ fn tabla_sin_lineas(b: &Banda) -> Option<Tabla> {
     }
     let cols = &b.columnas;
     let tam = rs.iter().map(|r| tam_renglon(r)).fold(0.0, f32::max);
+    // Renglones a menos de una letra (rótulos de una cabecera, cada uno a su altura) no son
+    // filas: saldrían recortados.
+    if bases.windows(2).any(|w| w[1] - w[0] < 0.7 * tam) {
+        return None;
+    }
     // Rejilla: columnas a mitad de los huecos; filas a mitad entre bases.
     let mut xs = vec![cols[0].0 - 2.0];
     for w in cols.windows(2) {
@@ -3070,7 +3250,10 @@ fn solapa(a: &Rect, b: &Rect) -> f32 {
 
 fn en_alguna_tabla(s: &Seg, franjas: &[Franja]) -> bool {
     franjas.iter().flat_map(|f| f.bloques.iter().flatten()).any(|b| {
-        if let Bloque::Tabla(t) = b {
+        // (Las rayas que cruzan una tabla sin bordes se pintan aparte.)
+        if let Bloque::Tabla(t) = b
+            && t.con_lineas
+        {
             let c = t.caja;
             let (x, y) = if s.h { ((s.a + s.b) / 2.0, s.pos) } else { (s.pos, (s.a + s.b) / 2.0) };
             x >= c.x - CRUCE && x <= c.derecha() + CRUCE && y >= c.y - CRUCE && y <= c.abajo() + CRUCE

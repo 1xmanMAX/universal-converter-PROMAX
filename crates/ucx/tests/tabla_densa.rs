@@ -34,9 +34,10 @@ fn pdf() -> Vec<u8> {
 fn tabla_densa_es_una_tabla_de_word_en_flujo() {
     let docx = ucx::convertir(&pdf(), Some("tabla_densa.pdf"), Formato::Docx, &Opciones::default()).expect("pdf → docx");
     let doc = parte(&docx, "word/document.xml");
-    // Una tabla por hoja, en flujo (sin marcos ni tablas flotantes).
+    // Una tabla por hoja, en flujo (sin tablas flotantes).
     assert_eq!(cuenta(&doc, "<w:tbl>"), 2, "una tabla por hoja");
-    assert_eq!(cuenta(&doc, "<w:framePr"), 0, "la hoja no va en modo exacto");
+    // (El único marco es el del pie, uno por hoja.)
+    assert_eq!(cuenta(&doc, "<w:framePr"), 2, "la hoja no va en modo exacto");
     assert_eq!(cuenta(&doc, "<w:tblpPr"), 0, "la tabla no es flotante");
     // 2 filas de cabecera + 50 de datos por hoja; 9 columnas.
     let filas = cuenta(&doc, "<w:tr>");

@@ -398,7 +398,14 @@ impl Recolector {
                         let avance = dx * c + dy * s;
                         let lateral = -dx * s + dy * c;
                         if mismo && lateral.abs() < 0.12 * g.tam && avance > -0.35 * g.tam {
-                            if avance < 0.13 * g.tam || t.texto.ends_with(' ') || g.c.starts_with(' ') {
+                            // (Un espacio escrito no salta un hueco grande: en una fila de tabla
+                            // hecha con Word cada celda acaba en un espacio, y sin este límite
+                            // toda la fila se leería como un solo texto.)
+                            // (Entre dos cifras, menos: son dos columnas de una tabla.)
+                            let cifras = g.c.starts_with(|c: char| c.is_ascii_digit()) && t.texto.trim_end().ends_with(|c: char| c.is_ascii_digit());
+                            let tope = if cifras { 0.9 } else { 1.5 } * g.tam;
+                            let con_espacio = t.texto.ends_with(' ') || g.c.starts_with(' ');
+                            if avance < 0.13 * g.tam || con_espacio && (avance < tope || justificado(&glifos, i, avance, &t.texto)) {
                                 seguir = true;
                             } else if avance < 0.9 * g.tam {
                                 t.texto.push(' ');
@@ -466,6 +473,22 @@ impl Recolector {
         cerrar(&mut actual, &mut out);
         out
     }
+}
+
+/// Si el hueco `hueco` que hay antes del glifo `i`, tras un espacio escrito, es el de un renglón
+/// justificado con pocas palabras: entre letras (no entre las cifras de dos columnas) y repetido
+/// tras otro espacio del mismo renglón.
+fn justificado(glifos: &[GlifoPuesto], i: usize, hueco: f32, antes: &str) -> bool {
+    let g = &glifos[i];
+    let letra = |c: Option<char>| c.is_some_and(|c| c.is_alphabetic() || ",.;:".contains(c));
+    if hueco > 4.0 * g.tam || !letra(antes.trim_end().chars().last()) || !letra(g.c.chars().next()) {
+        return false;
+    }
+    let mismo = |o: &GlifoPuesto| o.estilo == g.estilo && (o.y - g.y).abs() < 0.1 * g.tam && (o.angulo - g.angulo).abs() < 0.01;
+    let igual = |w: &[GlifoPuesto]| w[0].c == " " && w[1].c != " " && mismo(&w[0]) && mismo(&w[1]) && (w[1].x - w[0].x - w[0].ancho - hueco).abs() < 0.08 * g.tam;
+    let desde = i.saturating_sub(120);
+    // (El propio hueco es la pareja `i - 1`, `i`.)
+    glifos[desde..i].windows(2).any(igual) || glifos[i..glifos.len().min(i + 120)].windows(2).any(igual)
 }
 
 fn a_figuras(path: &BezPath) -> Vec<Figura> {

@@ -16,6 +16,7 @@ licencia de cada uno, y `preparar_corpus.py` los descarga o genera.
 | `preparar_corpus.py` | Descarga (curl), recorta páginas (pypdf), copia los locales, genera sintéticos y escaneos. |
 | `generar_sinteticos.py` | PDF de estructura conocida: ReportLab (`sint_*`), Word/Excel/PowerPoint → LibreOffice (`lo_*`), HTML → Chrome (`cr_*`). |
 | `medir.py` | Convierte con ucx, renderiza con LibreOffice, calcula métricas, resume y compara ejecuciones. |
+| `palabras_perdidas.py` | Palabras del original que ni están en el texto del docx renderizado ni tienen tinta en su sitio (texto perdido de verdad), por documento. |
 | `lado_a_lado.py` | PNG con original y resultado, página a página, para mirar los defectos. |
 | `resultados/` | Ejecuciones de referencia (JSON) que conviene guardar. |
 

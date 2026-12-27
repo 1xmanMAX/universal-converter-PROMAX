@@ -340,7 +340,13 @@ impl Escritor<'_> {
         // A la derecha, la holgura con que se comprueba el corte de renglones: así el renglón
         // más largo de la columna también cabe con margen (ver `piezas`).
         h_aj.margenes[2] = (h.margenes[2] - holgura(h.ancho - h.margenes[0] - h.margenes[2])).max(0.0);
-        let limite = h_aj.alto - h_aj.margenes[3] - 0.5;
+        // El pie (el número de página, la fecha), en un marco en su sitio, fuera del flujo.
+        let pie = apartar_pie(&mut h_aj);
+        let mut limite = h_aj.alto - h_aj.margenes[3] - 0.5;
+        // (El cuerpo no puede bajar hasta el pie.)
+        for p in &pie {
+            limite = limite.min(p.renglones[0].base - tam(&p.renglones[0]));
+        }
         // Lo que cabe se decide con ese margen; la sección se escribe con unos puntos menos abajo
         // (LibreOffice mide los renglones algo más altos que Word: un pie de diapositiva que
         // acaba a 1 pt del límite saltaba solo a otra hoja).
@@ -412,8 +418,12 @@ impl Escritor<'_> {
             fin_real = fin_real_franja;
             self.recorte = fin_franja - fin_real_franja;
             // Lo anclado que queda (imágenes tras el último párrafo) va en esta misma hoja.
-            if fi + 1 == h.franjas.len() && !self.anclas.is_empty() {
+            if fi + 1 == h.franjas.len() && (!self.anclas.is_empty() || !pie.is_empty()) {
                 self.parrafo_vacio(&mut s);
+            }
+            if fi + 1 == h.franjas.len() && !pie.is_empty() {
+                self.lista_abierta = None;
+                self.marcos(pie.iter().flat_map(piezas_exactas).collect(), &mut s);
             }
             let sec = Seccion { ancho: h.ancho, alto: h.alto, margenes, columnas, pagina_nueva: hi > 0 && fi == 0 };
             secciones.push((s, sec));
@@ -1487,6 +1497,18 @@ impl Escritor<'_> {
         alto
     }
 
+    /// Párrafos sueltos, cada renglón en un marco en su sitio de la hoja.
+    fn marcos(&mut self, sueltos: Vec<Parrafo>, s: &mut String) {
+        for p in en_orden_de_lectura(sueltos) {
+            let alto_l = p.interlineado.max(tam(&p.renglones[0]));
+            let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
+            self.parrafo(&p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
+            // Word y LibreOffice juntan en un marco los párrafos seguidos con marco: uno vacío
+            // de 0,1 pt entre ellos los mantiene separados.
+            s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
+        }
+    }
+
     /// Modo exacto: cada párrafo en un marco y cada tabla flotante, en su sitio.
     fn hoja_exacta(&mut self, h: &HojaFlujo, s: &mut String) {
         // Las anclas de la hoja, en un párrafo normal (no dentro de un marco).
@@ -1499,14 +1521,7 @@ impl Escritor<'_> {
         // se lee (y se copia) como en el original: el importe junto a su concepto en un recibo,
         // no todos los importes al final.
         let sueltos: Vec<Parrafo> = h.franjas.iter().flat_map(|f| f.bloques.iter().flatten()).filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).flat_map(piezas_exactas).collect();
-        for p in en_orden_de_lectura(sueltos) {
-            let alto_l = p.interlineado.max(tam(&p.renglones[0]));
-            let caja = Rect::nuevo(p.caja.x, p.renglones[0].base - alto_l * 0.8, p.caja.ancho + 1.0, p.caja.alto);
-            self.parrafo(&p, (p.caja.x, p.caja.derecha()), 0.0, Some(caja), s);
-            // Word y LibreOffice juntan en un marco los párrafos seguidos con marco: uno vacío
-            // de 0,1 pt entre ellos los mantiene separados.
-            s.push_str(r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="2" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr></w:pPr></w:p>"#);
-        }
+        self.marcos(sueltos, s);
         for f in &h.franjas {
             for (ci, col) in f.bloques.iter().enumerate() {
                 let c = f.columnas[ci];
@@ -1905,6 +1920,48 @@ fn juntar_misma_base(col: &[Bloque], c: (f32, f32)) -> Vec<Bloque> {
         out.push(b.clone());
     }
     out
+}
+
+/// Saca de una hoja su pie: los uno o dos renglones sueltos del borde de abajo, tras un hueco. En
+/// el flujo, colgados del último párrafo, cualquier renglón de más del cuerpo (otra letra, otro
+/// programa) los mandaría solos a una hoja nueva.
+fn apartar_pie(h: &mut HojaFlujo) -> Vec<Parrafo> {
+    let mut pie: Vec<Parrafo> = Vec::new();
+    let Some(f) = h.franjas.last() else { return pie };
+    if f.columnas.len() != 1 {
+        return pie;
+    }
+    let col = &f.bloques[0];
+    let mut k = col.len();
+    while k > 0
+        && let Bloque::Parrafo(p) = &col[k - 1]
+        && p.renglones.len() == 1
+        && p.lista.is_none()
+        && p.fondo.is_none()
+        && p.renglones[0].base - tam(&p.renglones[0]) > h.alto * 0.88
+        && col.len() - k < 2
+    {
+        k -= 1;
+    }
+    if k == col.len() {
+        return pie;
+    }
+    let tope = tope_de(&col[k]);
+    let encima = match (k > 0, h.franjas.len() > 1) {
+        (true, _) => col[k - 1].caja().abajo(),
+        (_, true) => h.franjas[h.franjas.len() - 2].y1,
+        // Una hoja sin nada más: su contenido es ese renglón.
+        _ => return pie,
+    };
+    if tope - encima < 18.0 {
+        return pie;
+    }
+    let f = h.franjas.last_mut().unwrap();
+    pie = f.bloques[0].drain(k..).filter_map(|b| if let Bloque::Parrafo(p) = b { Some(p) } else { None }).collect();
+    if f.bloques[0].is_empty() {
+        h.franjas.pop();
+    }
+    pie
 }
 
 /// Qué bloques de una columna comparten altura con otro (están lado a lado): esos no pueden ir

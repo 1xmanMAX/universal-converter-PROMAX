@@ -830,6 +830,10 @@ fn señales(r: &Renglon) -> (usize, usize) {
     let mut mates = 0;
     let mut palabras = 0;
     for t in &r.tramos {
+        // (Las llamadas de nota de una tabla de cifras, «3.6∗ 18.7∗», no son matemáticas.)
+        if t.sube.abs() > 0.5 && t.texto.trim().chars().all(|c| "∗*†‡§¶".contains(c)) {
+            continue;
+        }
         if t.sube.abs() > 0.5 {
             mates += 1;
         }
@@ -841,7 +845,9 @@ fn señales(r: &Renglon) -> (usize, usize) {
             }
             if t.letra.cursiva && n <= 2 {
                 mates += 1;
-            } else if n >= 3 && !t.letra.cursiva {
+            // (En cursiva también: una nota al pie en cursiva, «C_ADJ is connected between…», es
+            // texto. «model» o «softmax» en un índice, no.)
+            } else if n >= 3 && (!t.letra.cursiva || t.sube.abs() <= 0.5) {
                 palabras += 1;
             }
         }
@@ -869,6 +875,11 @@ fn aparte(col: &mut Vec<Bloque>, c: (f32, f32), cuerpo: f32, rayas: &[(usize, Ra
             if texto.chars().count() > 110 || r.tramos.iter().any(|t| t.letra.negrita && t.texto.chars().filter(|c| c.is_alphabetic()).count() > 1) {
                 return 0;
             }
+            // Un elemento de una lista tampoco («• Memorized Secret (Section 5.1.1)», con el
+            // subrayado de su enlace, que parece una barra de fracción).
+            if texto.trim_start().starts_with(['•', '▪', '■', '●', '◦', '–']) && texto.chars().filter(|c| c.is_alphabetic()).count() > 3 {
+                return 0;
+            }
             // Una fórmula aparte va en la letra del cuerpo (o mayor), sus índices aparte.
             let tam_fuerte = tam >= 0.85 * cuerpo;
             let (m, pal) = señales(r);
@@ -885,7 +896,7 @@ fn aparte(col: &mut Vec<Bloque>, c: (f32, f32), cuerpo: f32, rayas: &[(usize, Ra
             }
             // (Dos rótulos sueltos junto a unas rayas son una figura, no una fórmula.)
             let poco = texto.chars().filter(|c| !c.is_whitespace()).count() < 3;
-            if tam_fuerte && !poco && (numero || barra || texto.contains('=') && m >= 2 || m >= 4 && pal <= 2) {
+            if tam_fuerte && !poco && (numero || barra && (pal <= 2 || texto.contains('=')) || texto.contains('=') && m >= 2 || m >= 4 && pal <= 2) {
                 fuerte = true;
             }
         }
