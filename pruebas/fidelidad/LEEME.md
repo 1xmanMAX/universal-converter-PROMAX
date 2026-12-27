@@ -13,6 +13,7 @@ licencia de cada uno, y `preparar_corpus.py` los descarga o genera.
 | Archivo | Qué hace |
 |---|---|
 | `corpus.tsv` | Manifiesto: `id`, `categoria`, `origen`, `fuente`, `paginas` (recorte), `licencia`, `notas`. |
+| `corpus_web.tsv`, `corpus_web2.tsv` | 55 y 65 PDF más de la web, para comprobar que lo ajustado con `corpus.tsv` vale en general (`--manifiesto`). El segundo se reservó para la medida final del 27-12-2026. Las fórmulas necesitan `libreoffice-math`: sin él salen en blanco y bajan la nota. |
 | `preparar_corpus.py` | Descarga (curl), recorta páginas (pypdf), copia los locales, genera sintéticos y escaneos. |
 | `generar_sinteticos.py` | PDF de estructura conocida: ReportLab (`sint_*`), Word/Excel/PowerPoint → LibreOffice (`lo_*`), HTML → Chrome (`cr_*`). |
 | `medir.py` | Convierte con ucx, renderiza con LibreOffice, calcula métricas, resume y compara ejecuciones. |

@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_syntax::Pdf;
@@ -39,6 +39,7 @@ use hayro_interpret::{
 
 use crate::pintado::Lote;
 use crate::perfil::Perfiles;
+use crate::cifrado::{Cifras, es_cifra};
 use crate::consenso::{self, Calidad, GlifoAjeno, Modo, Segundo};
 use ucx_modelo::{Color, Elemento, Figura, Hojas, Letra, Meta, Origen, Pagina, Rect, Recursos, Relleno, Texto, TramoTrayecto, Trazo};
 
@@ -67,6 +68,8 @@ struct GlifoPuesto {
     invisible: bool,
     /// Lo bien que sabe hayro su carácter (los malos se consultan con el segundo lector).
     calidad: Calidad,
+    /// Si la fuente no dice qué carácter es: su fuente (en `Recolector::sin_nombre`) y su código.
+    anonimo: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +82,22 @@ struct Estilo {
 
 /// Lee un PDF entero a hojas.
 pub fn pdf_a_hojas(bytes: &[u8], op: &OpcionesLectura) -> Result<Hojas, String> {
+    let (mut h, cifras) = pdf_a_hojas_cifradas(bytes, op)?;
+    if !cifras.is_empty() {
+        h.cambiar_textos(|t| t.chars().any(es_cifra).then(|| t.chars().map(|c| cifras.provisional(c).map_or_else(|| c.to_string(), str::to_string)).collect()));
+    }
+    Ok(h)
+}
+
+/// Como [`pdf_a_hojas`], con los glifos de las fuentes que no dicen qué letra es cada uno puestos en cifra
+/// (ver [`crate::cifrado`]) para averiguarlos después.
+pub fn pdf_a_hojas_cifradas(bytes: &[u8], op: &OpcionesLectura) -> Result<(Hojas, Cifras), String> {
+    let cifras = Mutex::new(Cifras::default());
+    let h = leer_hojas(bytes, op, &cifras)?;
+    Ok((h, cifras.into_inner().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn leer_hojas(bytes: &[u8], op: &OpcionesLectura, cifras: &Mutex<Cifras>) -> Result<Hojas, String> {
     let datos: Arc<Vec<u8>> = Arc::new(bytes.to_vec());
     let abrir = |d: Arc<Vec<u8>>| -> Result<Pdf, String> {
         let r = match &op.contrasena {
@@ -121,7 +140,7 @@ pub fn pdf_a_hojas(bytes: &[u8], op: &OpcionesLectura) -> Result<Hojas, String> 
                 let mut perfiles = Perfiles::new();
                 for &i in parte {
                     let p = &pdf.pages()[i];
-                    v.push((i, leer_pagina(p, &cache, &recursos, &op, i, segundo, &mut perfiles)));
+                    v.push((i, leer_pagina(p, &cache, &recursos, &op, i, segundo, &mut perfiles, cifras)));
                 }
                 Ok((v, perfiles))
             }));
@@ -153,6 +172,7 @@ fn texto_pdf(b: &[u8]) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn leer_pagina<'a>(
     p: &'a hayro_interpret::hayro_syntax::page::Page<'a>,
     cache: &InterpreterCache<'a>,
@@ -161,6 +181,7 @@ fn leer_pagina<'a>(
     indice: usize,
     segundo: &Segundo,
     perfiles: &mut Perfiles,
+    cifras: &Mutex<Cifras>,
 ) -> Pagina {
     let (w, h) = p.render_dimensions();
     let t = p.initial_transform(true);
@@ -177,6 +198,7 @@ fn leer_pagina<'a>(
     }))
     .is_err();
     consultar(&mut d, segundo, indice, panico);
+    cifrar(&mut d, cifras);
     // Lo que no se puede dibujar con los elementos del modelo, como imágenes en su sitio.
     let lotes = std::mem::take(&mut d.lotes);
     if !lotes.is_empty() {
@@ -191,6 +213,33 @@ fn leer_pagina<'a>(
     *perfiles = std::mem::take(&mut d.perfiles);
     let elementos = d.terminar();
     Pagina { ancho: w, alto: h, fondo: None, elementos, numero: indice as u32 + 1 }
+}
+
+/// Pone en cifra los glifos de las fuentes de la página que no dicen qué letra es cada uno. Se nota en que
+/// bastantes de sus códigos no son imprimibles: entonces tampoco valen los que lo parecen («!"#$» por «Over»).
+fn cifrar(d: &mut Recolector, cifras: &Mutex<Cifras>) {
+    if d.sin_nombre.is_empty() {
+        return;
+    }
+    let mut cuenta = vec![(0usize, 0usize); d.sin_nombre.len()];
+    let pendientes = |g: &GlifoPuesto| g.anonimo.filter(|_| g.calidad != Calidad::Buena);
+    for g in &d.glifos {
+        if let Some((f, _)) = pendientes(g) {
+            cuenta[f as usize].0 += usize::from(g.calidad == Calidad::Mala);
+            cuenta[f as usize].1 += 1;
+        }
+    }
+    if !cuenta.iter().any(|&(m, t)| m > 0 && m * 5 >= t) {
+        return;
+    }
+    let mut cifras = cifras.lock().unwrap_or_else(|e| e.into_inner());
+    for g in &mut d.glifos {
+        let Some((f, codigo)) = pendientes(g) else { continue };
+        let (malos, total) = cuenta[f as usize];
+        if malos > 0 && malos * 5 >= total && let Some(c) = cifras.codigo(&d.sin_nombre[f as usize], codigo, &g.c) {
+            g.c = c.to_string();
+        }
+    }
 }
 
 /// La segunda opinión sobre una página ya leída por hayro (ver [`crate::consenso`]).
@@ -318,6 +367,8 @@ struct Recolector {
     indice: usize,
     /// Los signos ya comprobados por su dibujo (ver [`otro_por_el_dibujo`]), por fuente y código.
     dibujos: HashMap<(String, u32), Option<char>>,
+    /// Las fuentes con glifos que no dicen qué carácter son.
+    sin_nombre: Vec<String>,
     /// Lo medido del dibujo de cada letra (ver [`crate::perfil`]).
     perfiles: Perfiles,
 }
@@ -438,6 +489,7 @@ impl Recolector {
             indice: 0,
             perfiles: Perfiles::new(),
             dibujos: HashMap::new(),
+            sin_nombre: Vec::new(),
         }
     }
 
@@ -447,7 +499,7 @@ impl Recolector {
         let estilo = self.estilo(Estilo { familia: Arc::from(familia.as_str()), negrita: negrita || g.negrita, cursiva, color: Color::NEGRO });
         let c = normalizar(&g.texto);
         let calidad = consenso::calidad(&c);
-        self.glifos.push(GlifoPuesto { c, x: g.x, y: g.y, ancho: g.ancho, tam: g.tam, angulo: g.angulo, estilo, invisible: g.invisible, calidad });
+        self.glifos.push(GlifoPuesto { c, x: g.x, y: g.y, ancho: g.ancho, tam: g.tam, angulo: g.angulo, estilo, invisible: g.invisible, calidad, anonimo: None });
         self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
     }
 
@@ -1066,6 +1118,20 @@ impl<'a> Device<'a> for Recolector {
                 Calidad::Buena if adivinado => Calidad::Adivinada,
                 q => q,
             };
+            let mut anonimo = None;
+            if calidad != Calidad::Buena && !invisible && let Glyph::Outline(o) = &**g {
+                if o.outline().elements().is_empty() {
+                    // Sin nombre y sin dibujo: es el espacio.
+                    c = " ".to_string();
+                } else {
+                    let ps = o.font_meta().postscript_name.clone().unwrap_or_default();
+                    let f = self.sin_nombre.iter().position(|x| *x == ps).unwrap_or_else(|| {
+                        self.sin_nombre.push(ps);
+                        self.sin_nombre.len() - 1
+                    });
+                    anonimo = Some((f as u32, g.char_code()));
+                }
+            }
             let (familia, negrita, cursiva) = match &**g {
                 Glyph::Outline(o) => {
                     let m = o.font_meta();
@@ -1097,7 +1163,7 @@ impl<'a> Device<'a> for Recolector {
                 }
             }
             let estilo = self.estilo(Estilo { familia, negrita, cursiva, color });
-            self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible, calidad });
+            self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible, calidad, anonimo });
             self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
             if !invisible {
                 self.cajas.push(KRect::new(o.x - 0.5, o.y - tam as f64 * 0.8, o.x + ancho as f64, o.y + tam as f64 * 0.2));
@@ -1457,7 +1523,7 @@ mod pruebas {
         let mut x = 50.0;
         for c in texto.chars() {
             let ancho = if c == ' ' { 3.0 } else { 6.0 };
-            d.glifos.push(GlifoPuesto { c: c.to_string(), x, y: 100.0, ancho, tam: 10.0, angulo: 0.0, estilo, invisible: false, calidad: Calidad::Buena });
+            d.glifos.push(GlifoPuesto { c: c.to_string(), x, y: 100.0, ancho, tam: 10.0, angulo: 0.0, estilo, invisible: false, calidad: Calidad::Buena, anonimo: None });
             d.orden.push(Pieza::Glifo(d.glifos.len() - 1));
             x += ancho + tc;
         }
@@ -1481,7 +1547,7 @@ mod pruebas {
         let mut d = Recolector::nuevo(&Recursos::nuevo(), 600.0, 800.0, true);
         let estilo = d.estilo(Estilo { familia: Arc::from("Arial"), negrita: false, cursiva: false, color: Color::NEGRO });
         for (c, x, ancho) in [("a", 50.0, 5.0), ("\u{302}", 55.0, 5.0), ("m", 55.0, 8.0), ("\u{338}", 64.0, 0.0), ("=", 64.0, 7.0), ("b", 71.5, 5.0), ("©", 80.0, 10.0), ("c", 82.8, 4.4), ("2", 90.0, 5.0)] {
-            d.glifos.push(GlifoPuesto { c: c.into(), x, y: 100.0, ancho, tam: 10.0, angulo: 0.0, estilo, invisible: false, calidad: Calidad::Buena });
+            d.glifos.push(GlifoPuesto { c: c.into(), x, y: 100.0, ancho, tam: 10.0, angulo: 0.0, estilo, invisible: false, calidad: Calidad::Buena, anonimo: None });
             d.orden.push(Pieza::Glifo(d.glifos.len() - 1));
         }
         let Elemento::Texto(t) = &d.terminar()[0] else { panic!() };

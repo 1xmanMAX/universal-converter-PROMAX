@@ -54,6 +54,28 @@ pub struct Hojas {
     pub origen: Origen,
 }
 
+impl Hojas {
+    /// Cambia los textos de todas las hojas (también los de los grupos): `f` da el nuevo o `None`.
+    pub fn cambiar_textos(&mut self, f: impl Fn(&str) -> Option<String>) {
+        fn recorrer(v: &mut [Elemento], f: &impl Fn(&str) -> Option<String>) {
+            for e in v {
+                match e {
+                    Elemento::Texto(t) => {
+                        if let Some(n) = f(&t.texto) {
+                            t.texto = n;
+                        }
+                    }
+                    Elemento::Grupo { elementos, .. } | Elemento::Efecto { elementos, .. } => recorrer(elementos, f),
+                    _ => {}
+                }
+            }
+        }
+        for p in &mut self.paginas {
+            recorrer(&mut Arc::make_mut(p).elementos, &f);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Origen {
     #[default]

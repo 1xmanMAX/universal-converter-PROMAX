@@ -9,6 +9,7 @@
 //! * [`rasterizar`]: una página de PDF a PNG (vistas previas y comprobaciones visuales).
 
 pub mod analisis;
+pub mod cifrado;
 pub mod consenso;
 pub mod escribir;
 pub mod formulas;
@@ -18,7 +19,8 @@ pub mod perfil;
 pub mod rasterizar;
 
 pub use escribir::hojas_a_pdf;
-pub use leer::{OpcionesLectura, pdf_a_hojas};
+pub use cifrado::{Cifras, es_cifra};
+pub use leer::{OpcionesLectura, pdf_a_hojas, pdf_a_hojas_cifradas};
 pub use analisis::analizar;
 pub use rasterizar::{elementos_a_png, pdf_a_png, pdf_a_png_con};
 

@@ -84,7 +84,11 @@ pub fn hojas_de(bytes: &[u8], f: Formato, op: &Opciones, lib: &Libreria) -> Resu
                 paginas: op.paginas.iter().map(|p| p.saturating_sub(1)).collect(),
                 sin_imagenes: false,
             };
-            return ucx_pdf::pdf_a_hojas(bytes, &lo).map_err(Error::Lectura);
+            let (mut h, cifras) = ucx_pdf::pdf_a_hojas_cifradas(bytes, &lo).map_err(Error::Lectura)?;
+            ucx_ocr::descifrar(&mut h, &cifras, |numero, ppp| {
+                ucx_pdf::pdf_a_png_con(bytes, &[numero as usize - 1], ppp, false, op.contrasena.as_deref()).ok()?.pop()
+            });
+            return Ok(h);
         }
         otro => return Err(Error::SinCamino(otro, Formato::Pdf)),
     };
