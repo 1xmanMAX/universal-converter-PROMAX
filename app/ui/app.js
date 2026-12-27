@@ -40,6 +40,12 @@
     },
   };
 
+  // iPadOS se presenta como un Mac: se distingue por la pantalla táctil.
+  const esIOS = /iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const esMovil = esIOS || /Android/.test(navigator.userAgent);
+  document.documentElement.classList.toggle('movil', esMovil);
+
   // ---------------------------------------------------------------- Formatos
   const NOMBRES = {
     pdf: 'PDF', docx: 'Word', xlsx: 'Excel', pptx: 'PowerPoint', xls: 'Excel 97', doc: 'Word 97',
@@ -268,7 +274,9 @@
   }
 
   // ---------------------------------------------------------------- Conversión por lotes
-  const PARALELO = Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 2) - 1));
+  // En el teléfono, de uno en uno: iOS cierra la app si pasa del límite de memoria (cada
+  // conversión ya reparte su trabajo entre todos los núcleos).
+  const PARALELO = esMovil ? 1 : Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 2) - 1));
 
   $('#convertir').addEventListener('click', async () => {
     const errorOp = $('#error-opciones');
@@ -361,6 +369,20 @@
     }
   }
 
+  /** `true` si el sistema tiene hoja de compartir archivos (se prueba con uno mínimo). */
+  const puedeCompartir = (() => {
+    if (!esMovil || typeof navigator.canShare !== 'function') return false;
+    try { return navigator.canShare({ files: [new File(['x'], 'x.pdf', { type: 'application/pdf' })] }); } catch { return false; }
+  })();
+  function compartirUno(a) {
+    const { bytes, nombre, mime } = a.salida;
+    navigator.share({ files: [new File([bytes], nombre, { type: mime })] }).catch((err) => {
+      if (err?.name === 'AbortError') return; // el usuario cerró la hoja
+      a.error = `No se pudo compartir: ${mensaje(err)}`;
+      pintarArchivo(a);
+    });
+  }
+
   // ---------------------------------------------------------------- Lista
   const FASES = {
     detectando: 'Analizando…', listo: 'Listo', convirtiendo: 'Convirtiendo…', hecho: 'Convertido',
@@ -428,7 +450,13 @@
         ver.onclick = () => abrirVista(a);
         acc.append(ver);
       }
-      if (a.guardadoEn) acc.append(e('span', 'meta', `Guardado en ${a.guardadoEn}`));
+      if (puedeCompartir) {
+        const compartir = e('button', null, 'Compartir');
+        compartir.type = 'button';
+        compartir.onclick = () => compartirUno(a);
+        acc.append(compartir);
+      }
+      if (a.guardadoEn) acc.append(e('span', 'meta', esIOS ? `Guardado: ${a.guardadoEn}` : `Guardado en ${a.guardadoEn}`));
       partes.push(acc);
     }
     li.replaceChildren(...partes);
@@ -438,6 +466,47 @@
   const IMAGENES = new Set(['png', 'jpg', 'gif', 'webp', 'bmp', 'svg']);
   const TEXTOS = new Set(['md', 'txt', 'csv', 'json']);
   const previsualizable = (ext) => ext === 'pdf' || ext === 'html' || IMAGENES.has(ext) || TEXTOS.has(ext);
+
+  /** Sin visor de PDF: cada página como imagen, hecha por el núcleo, con «anterior» y «siguiente». */
+  async function vistaPaginada(s, cuerpo) {
+    const e = (tag, props) => Object.assign(document.createElement(tag), props);
+    const caja = e('div', { className: 'imagen' });
+    const barra = e('div', { className: 'paginador', hidden: true });
+    const antes = e('button', { type: 'button', textContent: '‹', ariaLabel: 'Página anterior' });
+    const texto = e('span', {});
+    const luego = e('button', { type: 'button', textContent: '›', ariaLabel: 'Página siguiente' });
+    barra.append(antes, texto, luego);
+    const aviso = e('p', { className: 'vacio', textContent: 'Generando la vista…' });
+    caja.append(aviso);
+    cuerpo.append(barra, caja);
+    let pagina = 1, ultima = Infinity;
+    const ir = async (n) => {
+      antes.disabled = luego.disabled = true;
+      let png;
+      try {
+        png = await nucleo.convertir(s.nombre, s.bytes, 'png', { paginas: [n], ppp: 150 });
+      } catch (err) {
+        if (n === 1) { aviso.textContent = `No hay vista previa de PDF en este dispositivo (${mensaje(err)}).`; return; }
+        ultima = n - 1; // no hay más páginas: se queda en la que estaba
+      }
+      if (!caja.isConnected) return; // se cerró o se abrió otra mientras tanto
+      if (png) {
+        pagina = n;
+        const url = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
+        liberarVista();
+        estado.vistaUrl = url;
+        caja.replaceChildren(e('img', { src: url, alt: `Página ${n} de ${s.nombre}` }));
+        caja.scrollTop = 0;
+      }
+      texto.textContent = ultima === Infinity ? `Página ${pagina}` : `Página ${pagina} de ${ultima}`;
+      antes.disabled = pagina <= 1;
+      luego.disabled = pagina >= ultima;
+      barra.hidden = false;
+    };
+    antes.onclick = () => ir(pagina - 1);
+    luego.onclick = () => ir(pagina + 1);
+    await ir(1);
+  }
 
   async function abrirVista(a) {
     const s = a.salida;
@@ -453,28 +522,15 @@
       f.srcdoc = new TextDecoder().decode(s.bytes);
       cuerpo.append(f);
     } else if (s.ext === 'pdf') {
-      if (navigator.pdfViewerEnabled !== false) {
+      // En iOS un PDF incrustado solo enseña la primera página y no se desplaza.
+      if (navigator.pdfViewerEnabled !== false && !esMovil) {
         const o = document.createElement('object');
         o.type = 'application/pdf';
         o.data = s.url;
         o.setAttribute('aria-label', `Vista previa de ${s.nombre}`);
         cuerpo.append(o);
       } else {
-        // Sin visor de PDF (Android, algunos WebKit): la página 1 como imagen, con el núcleo.
-        const caja = document.createElement('div');
-        caja.className = 'imagen';
-        caja.append(Object.assign(document.createElement('p'), { className: 'vacio', textContent: 'Generando la vista de la página 1…' }));
-        cuerpo.append(caja);
-        try {
-          const png = await nucleo.convertir(s.nombre, s.bytes, 'png', { paginas: [1], ppp: 110 });
-          const url = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
-          liberarVista();
-          estado.vistaUrl = url;
-          const img = Object.assign(document.createElement('img'), { src: url, alt: `Página 1 de ${s.nombre}` });
-          caja.replaceChildren(img, Object.assign(document.createElement('span'), { className: 'ayuda', textContent: 'Página 1 · guarde el PDF para verlo completo' }));
-        } catch (e) {
-          caja.replaceChildren(Object.assign(document.createElement('p'), { className: 'vacio', textContent: `No hay vista previa de PDF en este dispositivo (${mensaje(e)}).` }));
-        }
+        await vistaPaginada(s, cuerpo);
       }
     } else if (IMAGENES.has(s.ext)) {
       const caja = document.createElement('div');
@@ -509,7 +565,24 @@
 
   // ---------------------------------------------------------------- Arranque
   $('#aviso-sin-tauri').hidden = nucleo.disponible;
+  if (esMovil) $('.zona-titulo').textContent = 'Elija sus archivos';
   pintar();
+
+  /** Recoge los archivos que el sistema mandó abrir («Abrir en…», «Compartir»). */
+  async function recogerAbiertos() {
+    for (;;) {
+      const b = comoBytes(await tauri.core.invoke('abierto'));
+      if (b.length < 4) return;
+      const n = new DataView(b.buffer, b.byteOffset).getUint32(0, true);
+      const nombre = new TextDecoder().decode(b.subarray(4, 4 + n));
+      await agregar([new File([b.subarray(4 + n)], nombre)]);
+    }
+  }
+  if (nucleo.disponible) {
+    // Primero se escucha y luego se mira la cola: la app pudo arrancar por uno de esos archivos.
+    Promise.resolve(tauri.event?.listen('ucx-abierto', () => recogerAbiertos().catch(() => {})))
+      .catch(() => {}).then(recogerAbiertos).catch(() => {});
+  }
 
   // Para pruebas automáticas.
   window.ucxUi = { estado, leerPaginas, describirSalida };

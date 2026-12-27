@@ -1,0 +1,72 @@
+name: App iOS
+
+# A mano (Actions → App iOS → Run workflow): en un repositorio privado, cada minuto de macOS
+# descuenta 10 del cupo.
+on:
+  workflow_dispatch:
+    inputs:
+      probar:
+        description: Probar también en el simulador
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ipa:
+    name: IPA sin firmar
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+          key: app-ios
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compilar
+        run: sh app/scripts/ios.sh ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa-sin-firmar
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  simulador:
+    name: Prueba en el simulador
+    if: inputs.probar
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+          key: app-ios-sim
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sh app/scripts/ios.sh simulador
+      - run: sh app/scripts/probar_ios.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-captura
+          path: dist/captura-ios.png
+          if-no-files-found: ignore

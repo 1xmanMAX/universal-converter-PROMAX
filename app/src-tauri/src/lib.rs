@@ -8,16 +8,19 @@
 //! | `destinos` | `{ext}` (JSON) | — | `["pdf", ...]` |
 //! | `convertir` | bytes crudos | `x-ucx-nombre`, `x-ucx-destino`, `x-ucx-opciones` | bytes crudos |
 //! | `guardar` | bytes crudos | `x-ucx-nombre` | ruta elegida o `null` (cancelado) |
+//! | `abierto` | — | — | un archivo que el sistema pidió abrir (ver [`empaquetar`]), o nada |
 //! | `version` | — | — | `"0.1.0"` |
 //!
 //! Los bytes viajan crudos (sin JSON) para que un PDF de 100 MB no se convierta en un arreglo de
 //! números. Las cabeceras de texto van codificadas con `encodeURIComponent`. Las conversiones se
 //! hacen en el grupo de hilos bloqueantes (`spawn_blocking`) para no congelar la interfaz.
 
+use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Mutex;
 
 use serde::Deserialize;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_fs::{FsExt, OpenOptions};
@@ -180,8 +183,11 @@ async fn convertir(request: Request<'_>) -> Result<Response, String> {
 #[tauri::command]
 async fn guardar<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Result<Option<String>, String> {
     let bytes = cuerpo(&request)?;
-    let nombre = cabecera(&request, "x-ucx-nombre").unwrap_or_else(|| "resultado".into());
+    let nombre = nombre_seguro(&cabecera(&request, "x-ucx-nombre").unwrap_or_default());
     en_segundo_plano(move || {
+        if cfg!(target_os = "ios") {
+            return guardar_exportando(&app, &nombre, &bytes);
+        }
         let mut dialogo = app.dialog().file().set_file_name(&nombre);
         if let Some((_, ext)) = nombre.rsplit_once('.') {
             dialogo = dialogo.add_filter(ext.to_uppercase(), &[ext]);
@@ -197,6 +203,75 @@ async fn guardar<R: Runtime>(app: AppHandle<R>, request: Request<'_>) -> Result<
     .await
 }
 
+/// Guardar en iOS. El sistema no da una ruta donde escribir: **exporta** un archivo que ya existe
+/// en la app (el complemento de diálogos usa `Documents/<nombre>`, y lo crea vacío si no está).
+/// Por eso se escribe antes el contenido completo: así llega entero también a iCloud Drive,
+/// Google Drive y demás proveedores, que no siempre dejan escribir después en la URL devuelta.
+fn guardar_exportando<R: Runtime>(app: &AppHandle<R>, nombre: &str, bytes: &[u8]) -> Result<Option<String>, String> {
+    let carpeta = app.path().document_dir().map_err(|e| format!("no hay carpeta de documentos: {e}"))?;
+    let origen = carpeta.join(nombre);
+    std::fs::create_dir_all(&carpeta).and_then(|_| std::fs::write(&origen, bytes)).map_err(|e| format!("no se pudo preparar «{nombre}»: {e}"))?;
+    let elegido = app.dialog().file().set_file_name(nombre).blocking_save_file();
+    let _ = std::fs::remove_file(&origen);
+    // La URL (`file:///private/var/mobile/…`) no le dice nada al usuario: solo el nombre final.
+    Ok(elegido.map(|r| r.to_string()).map(|u| u.rsplit('/').next().map(decodificar_uri).filter(|n| !n.is_empty()).unwrap_or_else(|| nombre.to_string())))
+}
+
+/// Un nombre de archivo sin separadores ni caracteres de control, y que no quede vacío.
+pub fn nombre_seguro(s: &str) -> String {
+    let n: String = s.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '_' } else { c }).collect();
+    let n = n.trim().trim_start_matches('.');
+    if n.is_empty() { "resultado".into() } else { n.to_string() }
+}
+
+/// Los archivos que el sistema ha pedido abrir («Abrir en…», «Compartir», doble clic en macOS) y
+/// que la interfaz aún no ha recogido.
+#[derive(Default)]
+struct Abiertos(Mutex<VecDeque<(String, Vec<u8>)>>);
+
+/// `[largo del nombre: u32 LE][nombre UTF-8][contenido]`.
+pub fn empaquetar(nombre: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + nombre.len() + bytes.len());
+    v.extend_from_slice(&(nombre.len() as u32).to_le_bytes());
+    v.extend_from_slice(nombre.as_bytes());
+    v.extend_from_slice(bytes);
+    v
+}
+
+/// El siguiente archivo abierto desde fuera, o un cuerpo vacío si no quedan.
+#[tauri::command]
+fn abierto(cola: State<'_, Abiertos>) -> Response {
+    let sig = cola.0.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    Response::new(sig.map(|(n, b)| empaquetar(&n, &b)).unwrap_or_default())
+}
+
+/// Lee los archivos que manda el sistema, los pone en la cola y avisa a la interfaz.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn abrir_urls<R: Runtime>(app: &AppHandle<R>, urls: Vec<tauri::Url>) {
+    use std::io::Read;
+    use tauri::Emitter;
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        for url in urls {
+            let Ok(ruta) = url.to_file_path() else { continue };
+            let nombre = ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archivo".into());
+            let mut opciones = OpenOptions::new();
+            opciones.read(true);
+            let mut b = Vec::new();
+            // `fs().open` pide el acceso al archivo de fuera de la app (security-scoped).
+            if app.fs().open(url, opciones).and_then(|mut f| f.read_to_end(&mut b)).is_err() {
+                continue;
+            }
+            // iOS deja una copia en Documents/Inbox por cada archivo abierto: ya está leída.
+            if cfg!(target_os = "ios") && ruta.parent().is_some_and(|p| p.ends_with("Documents/Inbox")) {
+                let _ = std::fs::remove_file(&ruta);
+            }
+            app.state::<Abiertos>().0.lock().unwrap_or_else(|e| e.into_inner()).push_back((nombre, b));
+        }
+        let _ = app.emit("ucx-abierto", ());
+    });
+}
+
 #[tauri::command]
 fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -204,14 +279,20 @@ fn version() -> &'static str {
 
 /// Registra las órdenes de la interfaz (también lo usan las pruebas con el runtime simulado).
 pub fn con_ordenes<R: Runtime>(b: tauri::Builder<R>) -> tauri::Builder<R> {
-    b.invoke_handler(tauri::generate_handler![detectar, destinos, convertir, guardar, version])
+    b.manage(Abiertos::default()).invoke_handler(tauri::generate_handler![detectar, destinos, convertir, guardar, abierto, version])
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     con_ordenes(tauri::Builder::default().plugin(tauri_plugin_fs::init()).plugin(tauri_plugin_dialog::init()))
-        .run(tauri::generate_context!())
-        .expect("no se pudo iniciar Universal Converter PROMAX");
+        .build(tauri::generate_context!())
+        .expect("no se pudo iniciar Universal Converter PROMAX")
+        .run(|_app, _evento| {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if let tauri::RunEvent::Opened { urls } = _evento {
+                abrir_urls(_app, urls);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -223,6 +304,14 @@ mod pruebas {
         assert_eq!(decodificar_uri("informe%20final%C3%B1.pdf"), "informe finalñ.pdf");
         assert_eq!(decodificar_uri("100%"), "100%");
         assert_eq!(decodificar_uri("%zz"), "%zz");
+    }
+
+    #[test]
+    fn nombres_seguros() {
+        assert_eq!(nombre_seguro("informe año.docx"), "informe año.docx");
+        assert_eq!(nombre_seguro("../../a/b.pdf"), "_.._a_b.pdf");
+        assert_eq!(nombre_seguro("  "), "resultado");
+        assert_eq!(nombre_seguro(""), "resultado");
     }
 
     #[test]
@@ -323,6 +412,18 @@ mod pruebas_ipc {
         let op = "%7B%22paginas%22%3A%221%22%2C%22ppp%22%3A72%7D";
         let png = crudo(invocar(&w, "convertir", InvokeBody::Raw(docx.clone()), &[("x-ucx-nombre", nombre), ("x-ucx-destino", "png"), ("x-ucx-opciones", op)]).unwrap());
         assert!(png.starts_with(b"\x89PNG"), "no es un PNG");
+    }
+
+    /// Lo que el sistema manda abrir sale una sola vez y en orden, con su nombre.
+    #[test]
+    fn archivos_abiertos_desde_fuera() {
+        let (app, w) = app();
+        for (n, b) in [("año.pdf", &b"%PDF"[..]), ("b.txt", b"hola")] {
+            app.state::<super::Abiertos>().0.lock().unwrap().push_back((n.into(), b.to_vec()));
+        }
+        assert_eq!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()), super::empaquetar("año.pdf", b"%PDF"));
+        assert_eq!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()), super::empaquetar("b.txt", b"hola"));
+        assert!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()).is_empty());
     }
 
     #[test]

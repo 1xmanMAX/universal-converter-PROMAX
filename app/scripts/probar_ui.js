@@ -4,7 +4,8 @@
 //
 // Comprueba: aviso sin Tauri, detección, botones de destino válidos, conversión por lotes con un
 // error, omitidos, vista previa HTML/imagen y validación de páginas; y hace capturas de
-// escritorio (1280x800) y teléfono (390x844), en claro y oscuro.
+// escritorio (1280x800) y teléfono (390x844), en claro y oscuro. Con el agente de usuario de un
+// iPhone y un iPad comprueba además lo propio de iOS (es Chromium: imita, no es WebKit).
 const { chromium } = require('playwright');
 const path = require('path');
 const fs = require('fs');
@@ -163,6 +164,69 @@ function afirmar(c, m) { if (!c) { throw new Error('FALLO: ' + m); } console.log
     const ancho = await p.evaluate(() => document.documentElement.scrollWidth);
     afirmar(ancho <= vista.width, `${nombre}: sin desplazamiento horizontal (${ancho}px)`);
     await p.screenshot({ path: path.join(SALIDA, `${nombre}-final.png`), fullPage: vista.width < 500 });
+    await ctx.close();
+  }
+  // iPhone / iPad: lo que cambia en iOS.
+  const { devices } = require('playwright');
+  for (const [nombre, disp] of [['iphone', devices['iPhone 14']], ['ipad', devices['iPad Pro 11']]]) {
+    const { defaultBrowserType, ...op } = disp;
+    const ctx = await nav.newContext(op);
+    await ctx.addInitScript(simulacion);
+    await ctx.addInitScript(() => {
+      // Dos archivos llegan por «Abrir en…» antes de cargar la interfaz; un PDF de 3 páginas.
+      const emp = (n, t) => { const a = new TextEncoder().encode(n), b = new TextEncoder().encode(t), v = new Uint8Array(4 + a.length + b.length); new DataView(v.buffer).setUint32(0, a.length, true); v.set(a, 4); v.set(b, 4 + a.length); return v.buffer; };
+      window.__cola = [emp('año fiscal.pdf', '%PDF-1.7 uno'), emp('dos.pdf', '%PDF-1.7 dos')];
+      window.__compartidos = [];
+      const antes = window.__TAURI__.core.invoke;
+      window.__TAURI__.event = { listen: async (n, f) => { window.__avisar = f; } };
+      window.__TAURI__.core.invoke = async (o, a, op) => {
+        if (o === 'abierto') return window.__cola.shift() || new ArrayBuffer(0);
+        if (o === 'convertir') {
+          const opc = JSON.parse(decodeURIComponent(op.headers['x-ucx-opciones']));
+          if (decodeURIComponent(op.headers['x-ucx-destino']) === 'png' && opc.paginas[0] > 3) throw 'no existe la página ' + opc.paginas[0];
+          window.__enCurso = (window.__enCurso || 0) + 1; window.__maximo = Math.max(window.__maximo || 0, window.__enCurso);
+          try { return await antes(o, a, op); } finally { window.__enCurso--; }
+        }
+        if (o === 'guardar') return decodeURIComponent(op.headers['x-ucx-nombre']);
+        return antes(o, a, op);
+      };
+      navigator.canShare = (d) => !!d.files?.length;
+      navigator.share = async (d) => { window.__compartidos.push([d.files[0].name, d.files[0].type, d.files[0].size]); };
+    });
+    const p = await ctx.newPage();
+    p.on('pageerror', (e) => errores.push(e.message));
+    await p.goto(UI);
+    const listos = (n) => p.waitForFunction((n) => window.ucxUi.estado.archivos.filter((a) => a.fase === 'listo').length === n, n);
+    await listos(2);
+    afirmar(await p.isVisible('text=año fiscal.pdf'), `${nombre}: aparecen los archivos con que se abrió la app`);
+    await p.evaluate(() => { const v = new Uint8Array(4 + 5 + 5); new DataView(v.buffer).setUint32(0, 5, true); v.set(new TextEncoder().encode('t.pdf%PDF-'), 4); window.__cola.push(v.buffer); window.__avisar(); });
+    await listos(3);
+    afirmar(true, `${nombre}: y los que llegan con la app ya abierta`);
+    afirmar(!(await p.getAttribute('#paginas', 'inputmode')), `${nombre}: el teclado de «Páginas» tiene guion y coma`);
+    const chicos = await p.$$eval('#paginas, #contrasena', (n) => n.filter((x) => parseFloat(getComputedStyle(x).fontSize) < 16).length);
+    afirmar(chicos === 0, `${nombre}: los campos no provocan el zoom de iOS`);
+    await p.click('#destinos [data-destino="pdf"]');
+    await p.click('#convertir');
+    await p.waitForFunction(() => window.ucxUi.estado.archivos.every((a) => a.fase === 'hecho'));
+    afirmar((await p.evaluate(() => window.__maximo)) === 1, `${nombre}: convierte de uno en uno (memoria)`);
+    const tactil = await p.$$eval('button', (n) => n.filter((x) => x.offsetParent && x.getBoundingClientRect().height < 40).map((x) => x.textContent || x.id));
+    afirmar(tactil.length === 0, `${nombre}: botones de tamaño táctil ${tactil}`);
+    await p.click('.archivo.hecho >> nth=0 >> button:text-is("Ver")');
+    await p.waitForSelector('text="Página 1"');
+    afirmar(!(await p.$('#vista-cuerpo object')), `${nombre}: el PDF se ve por páginas, no incrustado`);
+    for (const n of [2, 3]) { await p.click('[aria-label="Página siguiente"]'); await p.waitForSelector(`text="Página ${n}"`); }
+    await p.click('[aria-label="Página siguiente"]');
+    await p.waitForSelector('text="Página 3 de 3"');
+    afirmar(await p.isDisabled('[aria-label="Página siguiente"]'), `${nombre}: se detiene en la última página`);
+    await p.screenshot({ path: path.join(SALIDA, `${nombre}-pdf.png`) });
+    if (await p.isVisible('#vista-cerrar')) await p.click('#vista-cerrar');
+    await p.click('.archivo.hecho >> nth=0 >> button:text-is("Compartir")');
+    const comp = await p.evaluate(() => window.__compartidos);
+    afirmar(comp.length === 1 && comp[0][0] === 'año fiscal.pdf' && comp[0][1] === 'application/pdf' && comp[0][2] > 0, `${nombre}: Compartir entrega el archivo ${JSON.stringify(comp[0])}`);
+    await p.click('.archivo.hecho >> nth=0 >> button:text-is("Guardar…")');
+    await p.waitForSelector('text=Guardado: año fiscal.pdf');
+    afirmar((await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth)), `${nombre}: sin desplazamiento horizontal`);
+    await p.screenshot({ path: path.join(SALIDA, `${nombre}-final.png`) });
     await ctx.close();
   }
   await nav.close();

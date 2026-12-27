@@ -207,9 +207,11 @@ jobs:
         # Con `npm run tauri`, el proyecto de Gradle generado llama a la CLI con `npm run -- tauri`
         # (con una CLI global llamaría a `node tauri`, que no existe).
         run: |
+          sh ../tools/ocr/obtener.sh
           npm ci
           npm run tauri -- android init --ci
-          npm run tauri -- android build --apk --ci
+          sh scripts/iconos_movil.sh
+          npm run tauri -- android build --apk --ci --features ocr-incrustado
       - uses: actions/upload-artifact@v4
         with:
           name: app-android

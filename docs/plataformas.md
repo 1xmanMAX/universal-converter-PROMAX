@@ -20,7 +20,7 @@ dispositivos. Rust 1.97, Tauri CLI 2.12, NDK r28c (28.2.13676358), JDK 21.
 | **Android, biblioteca JNI** | ✅ arm64-v8a y x86_64 | ✅ en la JVM del anfitrión (x86_64 Linux) | Exportaciones `Java_com_forge_ucx_Ucx_*` comprobadas con `llvm-nm`; las 4 funciones llamadas desde Java. |
 | **Android, app (APK)** | ✅ arm64, 39,2 MB (firmado con clave de prueba) | ❌ sin emulador | Sin KVM no arranca un emulador; `apksigner verify` y `aapt2` lo dan por bueno. |
 | **Windows, CLI y DLL** | ✅ `x86_64-pc-windows-gnu` (MinGW) | ✅ con wine 9.0 | `ucx.exe informe.docx informe.pdf`: PDF **idéntico byte a byte** al de Linux; la DLL desde un programa en C. |
-| **iOS** | ✅ `cargo check` `aarch64-apple-ios` | ❌ | Sin Xcode no se puede enlazar ni empaquetar. |
+| **iOS** | ✅ `cargo check` `aarch64-apple-ios` (núcleo y app) | ❌ | La `.ipa` se hace en un Mac o en Actions (`ios.yml`), ver §5. |
 | macOS | ❌ | ❌ | Necesita un Mac (o el CI). |
 
 ## 1. Linux: la app de escritorio (Tauri 2)
@@ -139,7 +139,8 @@ Sí se compila y se empaqueta (solo arm64, `--target aarch64`):
 cd app
 npm ci                                            # la CLI de Tauri de app/package.json
 npm run tauri -- android init --ci                # crea src-tauri/gen/android (no va al repositorio)
-npm run tauri -- android build --apk --target aarch64 --ci
+sh scripts/iconos_movil.sh                        # el icono de la app (init deja el de Tauri)
+npm run tauri -- android build --apk --target aarch64 --ci --features ocr-incrustado
 ```
 
 | Pieza | Tamaño |
@@ -216,16 +217,54 @@ de unidad y nombres con acentos en la consola de Windows, y Windows en ARM64.
 
 ## 5. iOS y macOS
 
+Apple solo deja compilar y firmar apps de iPhone en un Mac con Xcode. Desde Linux se comprueba
+que el código es válido para iOS; la `.ipa` sale de un Mac propio o de GitHub Actions.
+
+### Compilar la app
+
+En un Mac con Xcode (el script instala lo demás):
+
 ```sh
-rustup target add aarch64-apple-ios
-cargo check --target aarch64-apple-ios -p ucx-ffi      # ✅ 5 min, sin errores ni avisos
+sh app/scripts/ios.sh simulador    # dist/UCX-simulador.app
+sh app/scripts/ios.sh ipa          # dist/UniversalConverterPROMAX-ios-sin-firmar.ipa
+APPLE_DEVELOPMENT_TEAM=ABCDE12345 sh app/scripts/ios.sh firmada   # dist/UniversalConverterPROMAX-ios.ipa
+sh app/scripts/probar_ios.sh       # convierte dentro del simulador, compara con macOS y arranca la app
 ```
 
-El núcleo entero (hayro, krilla, rten/ocrs, acadrust…) compila para iOS. Enlazar la
-`staticlib`, crear el XCFramework, `tauri ios build` y todo lo de macOS necesitan Xcode: lo hace
-el CI (`release.yml`, trabajos `ios` y `app` en `macos-latest`) y queda por probar en un
-iPhone/iPad y en un Mac (diálogos del sistema, vista previa de PDF con WKWebView, firma y
-notarización).
+Sin Mac: en GitHub, **Actions → App iOS → Run workflow** (`.github/workflows/ios.yml`). Deja la
+`.ipa` sin firmar y una captura de la app en el simulador. Se lanza a mano porque en un repositorio
+privado cada minuto de macOS descuenta 10 del cupo.
+
+### Instalarla en un iPhone
+
+| Vía | Hace falta | Dura |
+|---|---|---|
+| `.ipa` sin firmar + [Sideloadly](https://sideloadly.io) o AltStore, desde Windows o Mac | un Apple ID gratuito | 7 días; se renueva con el mismo programa |
+| `ios.sh firmada` | cuenta de Apple Developer (de pago) | 1 año |
+| TestFlight / App Store (`UCX_EXPORTAR=app-store-connect`) | la misma cuenta | sin límite en la App Store |
+
+### Lo que la app hace distinto en iOS
+
+- **Guardar**: iOS no da una ruta donde escribir, exporta un archivo ya hecho. Se prepara entero
+  antes de abrir el selector, así llega completo también a iCloud Drive o Google Drive.
+- **Abrir en…**: `src-tauri/Info.ios.plist` declara los formatos (también MPP, DWG, DXF, BC3, que iOS
+  no conoce) y `RunEvent::Opened` los pasa a la interfaz por la orden `abierto`.
+- **Vista previa de PDF** por páginas (WKWebView solo enseña la primera de un PDF incrustado).
+- **Compartir** cuando el sistema lo ofrece, campos de 16 px (sin zoom al tocarlos), botones de 44 px,
+  y conversiones de una en una por el límite de memoria.
+- El OCR va dentro del binario (`--features ocr-incrustado`).
+
+### Qué está comprobado
+
+| | Desde Linux | Queda para un Mac / iPhone |
+|---|---|---|
+| Núcleo (`ucx-ffi`) y app (`ucx_app_lib`) | ✅ `cargo check` para `aarch64-apple-ios` | compilar, enlazar |
+| Órdenes nuevas | ✅ pruebas por IPC con el runtime simulado | |
+| Interfaz | ✅ Chromium imitando iPhone 14 e iPad Pro (`probar_ui.js`) | WebKit de verdad |
+| Selector de archivos, «Abrir en…», Compartir, firma | — | todo |
+
+El `cargo check` de la app usa un compilador de C vacío para un archivo Objective-C de una dependencia
+(necesita el SDK de Apple); el código Rust sí se comprueba entero.
 
 ## 6. CI
 

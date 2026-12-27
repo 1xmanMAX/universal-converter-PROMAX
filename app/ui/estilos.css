@@ -68,6 +68,7 @@
 [hidden] { display: none !important; }
 
 html, body { margin: 0; height: 100%; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 body {
   background: var(--fondo);
   color: var(--texto);
@@ -227,6 +228,23 @@ code { font-size: .9em; background: var(--superficie-2); padding: 1px 5px; borde
 .vista-cuerpo .imagen { margin: auto; padding: 16px; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .vista-cuerpo img { max-width: 100%; height: auto; box-shadow: var(--sombra); background: #fff; }
 .vista-cuerpo pre { margin: 0; padding: 16px; flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, "Cascadia Code", Menlo, monospace; }
+
+.paginador {
+  position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 14px;
+  padding: 6px; background: var(--superficie); border-bottom: 1px solid var(--borde); font-size: 14px;
+}
+.paginador button { width: 44px; height: 44px; border: 1px solid var(--borde); border-radius: 10px; background: var(--superficie-2); font-size: 22px; line-height: 1; }
+.paginador button:disabled { opacity: .35; }
+.vista-cuerpo:has(.paginador) { flex-direction: column; }
+
+/* --- Android y iOS --- */
+/* Con menos de 16px, iOS amplía la página al tocar un campo. Y 44px es el tamaño mínimo táctil. */
+.movil .opcion input, .movil .opcion select { font-size: 16px; height: 44px; }
+.movil .boton-icono, .movil .archivo .quitar { width: 44px; height: 44px; }
+.movil .acciones button, .movil .archivo-acciones button, .movil .destino { min-height: 44px; }
+.movil .segmentado button { height: 40px; }
+.movil button, .movil label.zona { touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+.movil .vista-cuerpo { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
 
 /* --- Teléfonos y ventanas estrechas --- */
 @media (max-width: 860px) {
