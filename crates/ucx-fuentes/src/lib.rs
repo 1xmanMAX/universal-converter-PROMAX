@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub use pixpin_office::medidor::{Medidor, Metricas};
 pub use pixpin_office::pagina::Letra;
+pub use ttf_parser::OutlineBuilder as Contorno;
 
 /// Los bytes de una cara: integrados (`'static`) o mapeados del disco (también `'static`: el
 /// mapa vive lo que el proceso).
@@ -143,6 +144,17 @@ pub fn equivalente_metrico(familia: &str) -> Option<&'static str> {
     })
 }
 
+/// Las letras de Office que aquí se miden con otra que no mide igual (Verdana con Liberation Sans,
+/// Georgia con Caladea): en Word están, así que un texto de un PDF con ellas mide en Word lo que
+/// medía en el PDF, no lo que dé esta librería.
+pub fn metrica_aproximada(familia: &str) -> bool {
+    let f = familia.trim().to_lowercase();
+    matches!(
+        f.as_str(),
+        "aptos" | "aptos display" | "aptos narrow" | "aptos light" | "segoe ui" | "candara" | "corbel" | "georgia" | "constantia" | "verdana" | "tahoma" | "book antiqua" | "garamond" | "palatino linotype" | "consolas" | "lucida console"
+    ) && !Libreria::global().existe(&f)
+}
+
 /// El nombre con que Office conoce una familia: las sustitutas libres vuelven a su original
 /// (un PDF hecho con LibreOffice trae «Carlito», pero en Word debe decir «Calibri»).
 pub fn nombre_office(familia: &str) -> String {
@@ -164,9 +176,33 @@ pub fn nombre_office(familia: &str) -> String {
     }
 }
 
+/// De qué clase es una familia: de remates, de palo seco o de ancho fijo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clase {
+    Remates,
+    PaloSeco,
+    Fija,
+}
+
+/// La clase de las familias cuyo nombre no la dice («AdvOT483a8203», «Minion»), aprendida del
+/// dibujo de sus letras al leer el PDF.
+static CLASES: RwLock<Option<HashMap<String, Clase>>> = RwLock::new(None);
+
+/// Apunta la clase de una familia (medida en el documento) para [`es_serif`] y [`es_fija`].
+pub fn anotar_clase(familia: &str, clase: Clase) {
+    CLASES.write().unwrap().get_or_insert_with(HashMap::new).insert(familia.trim().to_lowercase(), clase);
+}
+
+fn clase_anotada(f: &str) -> Option<Clase> {
+    CLASES.read().unwrap().as_ref()?.get(f.trim()).copied()
+}
+
 /// Si una familia desconocida es de las de remates (la heurística del PC de PixPin).
 pub fn es_serif(familia: &str) -> bool {
     let f = familia.to_ascii_lowercase();
+    if let Some(c) = clase_anotada(&f) {
+        return c == Clase::Remates;
+    }
     ["times", "serif", "georgia", "garamond", "cambria", "book", "roman", "palatino", "bodoni", "minion", "century", "baskerville", "mincho", "song"]
         .iter()
         .any(|k| f.contains(k))
@@ -176,6 +212,9 @@ pub fn es_serif(familia: &str) -> bool {
 /// Si una familia desconocida es de ancho fijo.
 pub fn es_fija(familia: &str) -> bool {
     let f = familia.to_ascii_lowercase();
+    if let Some(c) = clase_anotada(&f) {
+        return c == Clase::Fija;
+    }
     ["mono", "consolas", "courier", "code", "lucida console", "fixed"].iter().any(|k| f.contains(k))
 }
 
@@ -186,9 +225,24 @@ pub fn familia_de_nombre_ps(ps: &str) -> (String, bool, bool) {
     if s.len() > 7 && s.as_bytes()[6] == b'+' && s[..6].bytes().all(|b| b.is_ascii_uppercase()) {
         s = &s[7..];
     }
+    // Las letras con que las revistas reescriben las suyas («AdvOT483a8203.I+22»): el trozo de la
+    // fuente («+22») no es otra letra, y el estilo va tras un punto.
+    let mut adv = "";
+    if s.starts_with("Adv") {
+        s = s.split('+').next().unwrap_or(s);
+        if let Some((base, e @ ("B" | "I" | "BI"))) = s.split_once('.') {
+            s = base;
+            adv = e;
+        }
+    }
     let bajo = s.to_ascii_lowercase();
-    let negrita = ["bold", "black", "heavy", "semibold", "demi", "extrabold"].iter().any(|k| bajo.contains(k));
-    let cursiva = ["italic", "oblique", "ital", "-it", "slanted"].iter().any(|k| bajo.contains(k));
+    // (Abreviado tras el guion, como en las de Linotype y Adobe: «FranklinGothicLTPro-Dm».)
+    let estilo = bajo.split('-').skip(1).any(|e| {
+        let e = e.trim_end_matches("it").trim_end_matches("ob").trim_end_matches("cn");
+        matches!(e, "dm" | "db" | "hv" | "blk" | "bd" | "xbd" | "eb" | "ub")
+    });
+    let negrita = estilo || adv.contains('B') || ["bold", "black", "heavy", "semibold", "demi", "extrabold"].iter().any(|k| bajo.contains(k));
+    let cursiva = adv.contains('I') || ["italic", "oblique", "ital", "-it", "slanted"].iter().any(|k| bajo.contains(k));
     let base = s.split([',', '-']).next().unwrap_or(s);
     // «TimesNewRomanPSMT» → «Times New Roman»; «ArialMT» → «Arial».
     let base = base.trim_end_matches("MT").trim_end_matches("PS").trim_end_matches("PSMT");
@@ -208,7 +262,19 @@ pub fn familia_de_nombre_ps(ps: &str) -> (String, bool, bool) {
         .replace("Deja Vu", "DejaVu")
         .trim()
         .to_string();
-    (if fam.is_empty() { s.to_string() } else { fam }, negrita, cursiva)
+    let mut fam = if fam.is_empty() { s.to_string() } else { fam };
+    // El peso intermedio o fino es otra familia («Franklin Gothic Medium», «Roboto Light», como
+    // las nombra Windows): no mide ni pesa como la normal.
+    for e in bajo.split('-').skip(1) {
+        let e = e.trim_end_matches("italic").trim_end_matches("it");
+        let peso = match e {
+            "md" | "medium" | "med" => " Medium",
+            "lt" | "light" | "lg" => " Light",
+            _ => continue,
+        };
+        fam.push_str(peso);
+    }
+    (fam, negrita, cursiva)
 }
 
 /// Los caracteres de las letras de símbolos de Windows (Symbol, Wingdings), que Word escribe en
@@ -248,6 +314,260 @@ pub fn simbolo(c: char) -> char {
     }
 }
 
+/// La codificación de Symbol (la de Adobe, la misma de Windows), de 0x21 a 0x7E y de 0xA0 a 0xFE.
+const SYMBOL_BAJA: &str = "!∀#∃%&∋()∗+,−./0123456789:;<=>?≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_‾αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼";
+const SYMBOL_ALTA: &str = "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…⏐⎯↵ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓◊⟨®©™∑⎛⎜⎝⎡⎢⎣⎧⎨⎩⎪\u{F0F0}⟩∫⌠⎮⌡⎞⎟⎠⎤⎥⎦⎫⎬⎭";
+
+/// El carácter Unicode del código `b` de una letra de símbolos de Windows por su nombre
+/// PostScript: la misma casilla es «≤» en Symbol y un círculo en Wingdings, así que sin mirar la
+/// letra se confunden. `None`: no es una de esas letras, o el código no se conoce.
+pub fn simbolo_de(ps: &str, b: u8) -> Option<char> {
+    let n: String = ps.rsplit('+').next().unwrap_or(ps).chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    if n == "symbol" || n == "symbolmt" || n.starts_with("symbolmt") || n.starts_with("symbolbold") || n.starts_with("symbolitalic") {
+        let c = match b {
+            0x21..=0x7E => SYMBOL_BAJA.chars().nth(b as usize - 0x21),
+            0xA0..=0xFE => SYMBOL_ALTA.chars().nth(b as usize - 0xA0),
+            _ => None,
+        };
+        return c.filter(|c| *c != '\u{F0F0}');
+    }
+    if n.starts_with("wingdings2") {
+        return Some(match b {
+            0x4F => '✗',
+            0x50 => '✓',
+            0x51 | 0x53 | 0x54 => '☒',
+            0x52 => '☑',
+            0x97 => '•',
+            0x98 => '●',
+            0xA2 => '■',
+            0xA3 => '□',
+            _ => return None,
+        });
+    }
+    if n.starts_with("wingdings3") {
+        return Some(match b {
+            0x66 => '←',
+            0x67 => '→',
+            0x68 => '↑',
+            0x69 => '↓',
+            0x70 => '▲',
+            0x71 => '▼',
+            0x74 | 0x77 => '◀',
+            0x75 | 0x7D => '▶',
+            _ => return None,
+        });
+    }
+    if n.starts_with("webdings") {
+        return Some(match b {
+            0x33 => '◀',
+            0x34 => '▶',
+            0x35 => '▲',
+            0x36 => '▼',
+            0x61 => '✓',
+            0x63 => '□',
+            0x67 => '■',
+            0x6E => '●',
+            0x72 => '✗',
+            _ => return None,
+        });
+    }
+    if !n.starts_with("wingdings") {
+        return None;
+    }
+    let desde = |ini: u32, b0: u8| char::from_u32(ini + (b - b0) as u32);
+    Some(match b {
+        0x22 => '✂',
+        0x23 => '✁',
+        0x28 => '☎',
+        0x29 => '✆',
+        0x2A | 0x2B => '✉',
+        0x36 => '⌛',
+        0x3E => '✇',
+        0x3F | 0x40 => '✍',
+        0x41 => '✌',
+        0x45 => '☜',
+        0x46 => '☞',
+        0x47 => '☝',
+        0x48 => '☟',
+        0x4A => '☺',
+        0x4C => '☹',
+        0x4F => '⚐',
+        0x51 => '✈',
+        0x52 => '☼',
+        0x54 => '❄',
+        0x56 => '✞',
+        0x58 => '✠',
+        0x59 => '✡',
+        0x5A => '☪',
+        0x5B => '☯',
+        0x5D => '☸',
+        0x5E..=0x69 => return desde(0x2648, 0x5E),
+        0x6C => '●',
+        0x6D => '❍',
+        0x6E => '■',
+        0x6F | 0x70 => '□',
+        0x71 => '❑',
+        0x72 => '❒',
+        0x73 => '⬧',
+        0x74 | 0x75 => '◆',
+        0x76 => '❖',
+        0x77 => '⬥',
+        0x78 => '☒',
+        0x7A => '⌘',
+        0x80 => '⓪',
+        0x81..=0x8A => return desde(0x2460, 0x81),
+        0x8B => '⓿',
+        0x8C..=0x95 => return desde(0x2776, 0x8C),
+        0x9E => '·',
+        0x9F => '•',
+        0xA0 | 0xA7 => '▪',
+        0xA1 | 0xA2 | 0xA6 => '○',
+        0xA3 => '◯',
+        0xA4 => '◉',
+        0xA5 => '◎',
+        0xA8 => '◻',
+        0xAA => '✦',
+        0xAB => '★',
+        0xAC => '✶',
+        0xAD => '✴',
+        0xAE => '✹',
+        0xAF => '✵',
+        0xB1 => '⌖',
+        0xB2 => '⟡',
+        0xB5 => '✪',
+        0xB6 => '✰',
+        0xD5 => '⌫',
+        0xD6 => '⌦',
+        0xD8 => '➢',
+        0xDF | 0xE7 => '←',
+        0xE0 => '→',
+        0xE1 | 0xE9 => '↑',
+        0xE2 | 0xEA => '↓',
+        0xE3 => '↖',
+        0xE4 => '↗',
+        0xE5 => '↙',
+        0xE6 => '↘',
+        0xE8 => '➔',
+        0xEF => '⇦',
+        0xF0 => '⇨',
+        0xF1 => '⇧',
+        0xF2 => '⇩',
+        0xF3 => '⬄',
+        0xF4 => '⇳',
+        0xFB => '✗',
+        0xFC => '✓',
+        0xFD => '☒',
+        0xFE => '☑',
+        _ => return None,
+    })
+}
+
+/// Las mayúsculas de las fuentes matemáticas de TeX cuyos nombres de glifo son letras corrientes
+/// pero cuyo dibujo es otro carácter: la pizarra de `msbm` (ℝ), la caligráfica de `cmsy` (𝒩) y
+/// la gótica de `eufm` (𝔤). Sin esto, `\mathcal{N}` y `\mathbb{N}` salían iguales («ℕ» o «N»).
+pub fn letra_de_tex(ps: &str, c: char) -> Option<char> {
+    let b = ps.rsplit('+').next().unwrap_or(ps).to_ascii_lowercase();
+    let sin = |p: &[&str]| p.iter().any(|x| b.starts_with(x));
+    let n = c as u32;
+    let en = |may: u32, min: Option<u32>| match c {
+        'A'..='Z' => char::from_u32(may + n - 'A' as u32),
+        'a'..='z' => min.and_then(|m| char::from_u32(m + n - 'a' as u32)),
+        _ => None,
+    };
+    if sin(&["msbm", "txsyb", "pxsyb", "bbm", "bbold", "dsrom", "dsss"]) {
+        return match c {
+            'C' => Some('ℂ'),
+            'H' => Some('ℍ'),
+            'N' => Some('ℕ'),
+            'P' => Some('ℙ'),
+            'Q' => Some('ℚ'),
+            'R' => Some('ℝ'),
+            'Z' => Some('ℤ'),
+            // (En msbm solo hay mayúsculas y la k.)
+            _ => en(0x1D538, Some(0x1D552)),
+        };
+    }
+    if sin(&["cmsy", "cmbsy", "lmsy", "lmmathsymbols", "rsfs", "eusm", "txsy", "pxsy", "tex_cm_maths_symbols"]) {
+        return match c {
+            'B' => Some('ℬ'),
+            'E' => Some('ℰ'),
+            'F' => Some('ℱ'),
+            'H' => Some('ℋ'),
+            'I' => Some('ℐ'),
+            'L' => Some('ℒ'),
+            'M' => Some('ℳ'),
+            'R' => Some('ℛ'),
+            _ => en(0x1D49C, None),
+        };
+    }
+    if sin(&["eufm", "eufb"]) {
+        return match c {
+            'C' => Some('ℭ'),
+            'H' => Some('ℌ'),
+            'I' => Some('ℑ'),
+            'R' => Some('ℜ'),
+            'Z' => Some('ℨ'),
+            _ => en(0x1D504, Some(0x1D51E)),
+        };
+    }
+    None
+}
+
+/// Los signos de las fuentes matemáticas de TeX por su código, para lo que el nombre del glifo no
+/// da o da mal: `c` es el carácter que se había leído.
+///
+/// * Las tres letras griegas con dos dibujos (`\epsilon` ϵ y `\varepsilon` ε, `\phi` ϕ y
+///   `\varphi` φ): la lista de glifos de Adobe pone `phi` y `phi1` al revés que TeX.
+/// * Copias de CMSY sin nombres de glifo («TeX_CM_Maths_Symbols»), que quedaban sin carácter.
+pub fn signo_de_tex(ps: &str, codigo: u32, c: char) -> Option<char> {
+    let b = ps.rsplit('+').next().unwrap_or(ps).to_ascii_lowercase();
+    let sin = |p: &[&str]| p.iter().any(|x| b.starts_with(x));
+    if sin(&["cmmi", "cmmib"]) {
+        return match (codigo, c) {
+            (15, 'ε' | 'ϵ') => Some('ϵ'),
+            (30, 'φ' | 'ϕ') => Some('ϕ'),
+            (39, 'φ' | 'ϕ') => Some('φ'),
+            _ => None,
+        };
+    }
+    // (3B2, el programa de muchas revistas.)
+    if c == '\u{FFFD}' && sin(&["advp4c4e74", "advp4c4e46"]) {
+        return match codigo {
+            1 => Some('['),
+            2 | 3 => Some(']'),
+            _ => None,
+        };
+    }
+    // (CMEX sin nombres: el código de los operadores grandes es el de una mayúscula.)
+    if sin(&["tex_cm_maths_extension"]) {
+        return "PQRSTUVWXYZ[".chars().position(|x| x as u32 == codigo).filter(|_| c as u32 == codigo).and_then(|i| "∑∏∫⋃⋂⨄⋀⋁∑∏∫⋃".chars().nth(i));
+    }
+    // Las letras de estas son las griegas, en el orden de Symbol.
+    if sin(&["pi_chars", "universalgreek"]) && c.is_ascii_alphabetic() {
+        return SYMBOL_BAJA.chars().nth(c as usize - 0x21);
+    }
+    // Las fórmulas de LibreOffice: paréntesis y griegas en su zona de uso privado.
+    if sin(&["opensymbol", "starsymbol"]) {
+        return match c as u32 {
+            0xE085 => Some('>'),
+            0xE09E => Some('('),
+            0xE09F => Some(')'),
+            n @ 0xE0AC..=0xE0B6 => "ΓΔΘΛΞΠΣΥΦΨΩ".chars().nth((n - 0xE0AC) as usize),
+            n @ 0xE0B7..=0xE0CE => "αβγδεζηθικλμνξοπρστυφχψω".chars().nth((n - 0xE0B7) as usize),
+            _ => None,
+        };
+    }
+    let desconocido = c == '\u{FFFD}' || (c as u32) < 0x20;
+    if sin(&["cmsy", "cmbsy", "tex_cm_maths_symbols"]) {
+        if matches!(c, '〈' | '〉') {
+            return Some(if c == '〈' { '⟨' } else { '⟩' });
+        }
+        const OMS: &str = "−·×∗÷⋄±∓⊕⊖⊗⊘⊙◯∘•≍≡⊆⊇≤≥≼≽∼≈⊂⊃≪≫≺≻←→↑↓↔↗↘≃⇐⇒⇑⇓⇔↖↙∝′∞∈∋△▽̸";
+        return if desconocido { OMS.chars().nth(codigo as usize) } else { None };
+    }
+    None
+}
+
 /// [`simbolo`] sobre un texto entero (sin copiar si no hay nada que cambiar).
 pub fn sin_pua(s: &str) -> std::borrow::Cow<'_, str> {
     if s.chars().any(|c| ('\u{F020}'..='\u{F0FF}').contains(&c)) {
@@ -283,6 +603,9 @@ pub fn interpretar_fuente_pdf(ps: &str, flags: u32, peso: Option<u32>, angulo: f
     let serif = flags & 2 != 0;
     let familia = if sin("times") || sin("nimbusrom") || sin("nimbus roman") || sin("ptmr") || sin("dutch") || sin("tex gyre termes") || sin("texgyretermes") {
         "Times New Roman".to_string()
+    } else if (sin("helvetica") || sin("nimbussan") || sin("arial") || sin("swiss")) && ["narrow", "cond", "-cn", "compressed"].iter().any(|k| b.contains(k)) {
+        // (Las estrechas de la familia, que no miden como Arial.)
+        "Arial Narrow".to_string()
     } else if sin("helvetica") || sin("nimbussan") || sin("nimbus sans") || sin("phvr") || sin("swiss") || sin("texgyreheros") || sin("arialmt") {
         "Arial".to_string()
     } else if sin("courier") || sin("nimbusmon") || sin("pcrr") || sin("texgyrecursor") {
@@ -329,6 +652,15 @@ const INTEGRADAS: &[&[u8]] = &[
     include_bytes!("../../../assets/fuentes/LiberationSerif-Bold.ttf"),
     include_bytes!("../../../assets/fuentes/LiberationMono-Regular.ttf"),
     include_bytes!("../../../assets/fuentes/LiberationMono-Bold.ttf"),
+    // Las cursivas: sin ellas un renglón en cursiva se medía con la redonda (en Times es un 3 %
+    // más ancha o más estrecha según las letras) y en Word se partía donde no debía.
+    include_bytes!("../../../assets/fuentes/LiberationSerif-Italic.ttf"),
+    include_bytes!("../../../assets/fuentes/LiberationSerif-BoldItalic.ttf"),
+    include_bytes!("../../../assets/fuentes/LiberationSans-BoldItalic.ttf"),
+    include_bytes!("../../../assets/fuentes/Caladea-Italic.ttf"),
+    include_bytes!("../../../assets/fuentes/Caladea-BoldItalic.ttf"),
+    include_bytes!("../../../assets/fuentes/Carlito-Italic.ttf"),
+    include_bytes!("../../../assets/fuentes/Carlito-BoldItalic.ttf"),
 ];
 #[cfg(not(feature = "integradas"))]
 const INTEGRADAS: &[&[u8]] = &[];
@@ -596,6 +928,66 @@ impl Medidor for Libreria {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn cada_letra_de_simbolos_tiene_su_tabla() {
+        assert_eq!(SYMBOL_BAJA.chars().count(), 0x7E - 0x21 + 1);
+        assert_eq!(SYMBOL_ALTA.chars().count(), 0xFE - 0xA0 + 1);
+        for (b, s, w) in [(0xA3, '≤', '◯'), (0x6D, 'μ', '❍'), (0xB1, '±', '⌖'), (0xE0, '◊', '→'), (0xA7, '♣', '▪')] {
+            assert_eq!(simbolo_de("ABCDEF+SymbolMT", b), Some(s));
+            assert_eq!(simbolo_de("Wingdings-Regular", b), Some(w));
+        }
+        assert_eq!(simbolo_de("Symbol", 0x2A), Some('∗'));
+        assert_eq!(simbolo_de("Symbol", 0xB9), Some('≠'));
+        assert_eq!(simbolo_de("Symbol", 0xE5), Some('∑'));
+        assert_eq!(simbolo_de("Symbol", 0xFE), Some('⎭'));
+        assert_eq!(simbolo_de("SymbolGreekU-Italic", 0x61), None);
+        assert_eq!(simbolo_de("ArialMT", 0xA3), None);
+    }
+
+    #[test]
+    fn las_mayusculas_de_tex_son_las_de_su_dibujo() {
+        assert_eq!(letra_de_tex("MSBM10", 'N'), Some('ℕ'));
+        assert_eq!(letra_de_tex("CMSY10", 'N'), Some('𝒩'));
+        assert_eq!(letra_de_tex("CMSY7", 'L'), Some('ℒ'));
+        assert_eq!(letra_de_tex("EUFM10", 'g'), Some('𝔤'));
+        assert_eq!(letra_de_tex("CMMI10", 'N'), None);
+        assert_eq!(letra_de_tex("CMSY10", '∗'), None);
+        assert_eq!(signo_de_tex("CMMI10", 39, 'ϕ'), Some('φ'));
+        assert_eq!(signo_de_tex("CMMI10", 30, 'φ'), Some('ϕ'));
+        for (n, c) in [(0, '−'), (2, '×'), (24, '∼'), (3, '∗'), (47, '∝'), (50, '∈'), (54, '\u{338}')] {
+            assert_eq!(signo_de_tex("TeX_CM_Maths_Symbols", n, '\u{FFFD}'), Some(c), "{n}");
+        }
+        assert_eq!(signo_de_tex("CMSY10", 3, '∗'), None);
+        assert_eq!(signo_de_tex("TeX_CM_Maths_Extension", 88, 'X'), Some('∑'));
+        assert_eq!(signo_de_tex("PI_chars_2", 115, 's'), Some('σ'));
+        assert_eq!(signo_de_tex("OpenSymbol", 9, '\u{E0C1}'), Some('λ'));
+    }
+
+    #[test]
+    fn la_cursiva_se_mide_con_la_cursiva() {
+        let l = Libreria::nueva(false);
+        for f in ["Times New Roman", "Arial", "Calibri", "Cambria"] {
+            for negrita in [false, true] {
+                let mut letra = Letra::nueva(f, 10.0);
+                letra.cursiva = true;
+                letra.negrita = negrita;
+                let e = l.elegir(&letra);
+                assert!(!e.cursiva_falsa && !e.negrita_falsa, "{f} {negrita}");
+            }
+        }
+    }
+
+    #[test]
+    fn los_pesos_abreviados_son_negrita() {
+        assert!(familia_de_nombre_ps("YFHZRH+FranklinGothicLTPro-Dm").1);
+        assert!(familia_de_nombre_ps("Avenir-Heavy").1);
+        assert!(!familia_de_nombre_ps("FranklinGothicLTPro-Bk").1);
+        assert!(!familia_de_nombre_ps("Gotham-Book").1);
+        assert_eq!(familia_de_nombre_ps("Gotham-Medium"), ("Gotham Medium".into(), false, false));
+        assert_eq!(familia_de_nombre_ps("CMCIMI+AdvOTb748f40a.I+20"), ("Adv OTb748f40a".into(), false, true));
+        assert_eq!(familia_de_nombre_ps("CMCIGP+AdvOT19ee2aa8.B").1, true);
+    }
 
     #[test]
     fn calibri_se_mide_con_carlito() {

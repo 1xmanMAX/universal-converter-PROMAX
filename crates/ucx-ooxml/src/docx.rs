@@ -102,6 +102,8 @@ struct Escritor<'a> {
     imagenes: HashMap<Arc<str>, String>,
     n_imagen: usize,
     n_dibujo: usize,
+    /// La altura (de abajo arriba) del dibujo que se ancla, por el orden en que se pintó en la hoja.
+    capa: usize,
     /// Anclas que van en el próximo párrafo (las flotantes de la hoja).
     anclas: String,
     formatos: Vec<FormatoLista>,
@@ -113,7 +115,14 @@ struct Escritor<'a> {
     fuentes: HashMap<String, usize>,
     /// Ancho original / ancho con la letra de Office, por letra (familia, negrita, cursiva):
     /// lo que hay que estirar o encoger los renglones justificados para que midan lo mismo.
-    proporciones: HashMap<(String, bool, bool), f32>,
+    proporciones: HashMap<ClaveLetra, f32>,
+    /// La escala horizontal (`w:w`, en %) de las letras que se escriben con una sustituta más
+    /// ancha o más estrecha (ver [`Escritor::medir_proporciones`]).
+    escalas: HashMap<ClaveLetra, i32>,
+    /// Lo que mide de verdad cada letra de Office que solo se mide por aproximación (Verdana,
+    /// Georgia…), según el original: con esa proporción se calcula lo que ocupará en Word, y se
+    /// escribe tal cual, sin interletrado que la corrija.
+    medidas: HashMap<ClaveLetra, f32>,
     /// Factor del espacio antes de los párrafos del flujo (< 1 cuando la hoja no cabe).
     k_antes: f32,
     /// Se está escribiendo el contenido de una celda (sus sangrías no pueden sacar el texto).
@@ -180,6 +189,7 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
         imagenes: HashMap::new(),
         n_imagen: 0,
         n_dibujo: 0,
+        capa: 0,
         anclas: String::new(),
         formatos: Vec::new(),
         numeros: Vec::new(),
@@ -187,6 +197,8 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
         exacto: op.exacto,
         fuentes: HashMap::new(),
         proporciones: HashMap::new(),
+        escalas: HashMap::new(),
+        medidas: HashMap::new(),
         k_antes: 1.0,
         en_celda: false,
         renglones_hoja: Vec::new(),
@@ -198,6 +210,8 @@ pub fn documento_a_docx(d: &Documento, op: &OpcionesDocx, lib: &Libreria) -> Res
     let cuerpo = e.cuerpo();
     e.terminar(cuerpo)
 }
+
+const ARIAL_NARROW: &str = "arial narrow";
 
 fn familia(t: &Tramo) -> String {
     familia_escrita(&t.letra.familia)
@@ -218,7 +232,16 @@ fn familia_escrita(familia: &str) -> String {
         return v.clone();
     }
     let bajo = n.to_lowercase();
-    let asiatica = ["mincho", "gothic", "song", "hei", "kai", "ming", "simsun", "yahei", "batang", "gulim", "dotum", "malgun", "meiryo", "arab", "naskh", "noto", "cjk", "symbol", "dingbat", "wingding", "math"]
+    // Arial Narrow es Arial al 82 % (lo pone `w:w`): así se ve igual en Word, que solo la tiene si
+    // la trajo Office, y en LibreOffice, Google Docs o un teléfono, que no la tienen y la cambian
+    // por una un cuarto más ancha.
+    if bajo == ARIAL_NARROW {
+        return "Arial".to_string();
+    }
+    // («Gothic» es una letra japonesa o coreana, salvo en las americanas que se llaman así.)
+    let gotica = bajo.contains("gothic")
+        && !["franklin", "century", "trade", "news", "letter", "copperplate", "bell", "itc", "avant"].iter().any(|k| bajo.contains(k));
+    let asiatica = gotica || ["mincho", "song", "hei", "kai", "ming", "simsun", "yahei", "batang", "gulim", "dotum", "malgun", "meiryo", "arab", "naskh", "noto", "cjk", "symbol", "dingbat", "wingding", "math"]
         .iter()
         .any(|k| bajo.contains(k))
         || !n.is_ascii();
@@ -432,7 +455,9 @@ impl Escritor<'_> {
         // Las formas sencillas de todos los dibujos de la hoja, juntas: la punta de una flecha
         // puede haber quedado en otro dibujo que su línea.
         let mut formas: Vec<Forma> = Vec::new();
-        for b in &h.flotantes {
+        let mut capas: Vec<(Rect, usize)> = Vec::new();
+        for (i, b) in h.flotantes.iter().enumerate() {
+            self.capa = i;
             match b {
                 Bloque::Imagen(im) => {
                     let detras = im.caja.ancho > h.ancho * 0.8 && im.caja.alto > h.alto * 0.8;
@@ -448,6 +473,7 @@ impl Escritor<'_> {
                     // Lo sencillo (rectángulos, elipses, líneas, flechas, trayectos sueltos) va
                     // como formas de Word, editables; lo complejo, como una imagen.
                     if let Some(fs) = formas_sencillas(&d.elementos) {
+                        capas.extend(fs.iter().map(|f| (f.caja, i)));
                         formas.extend(fs);
                         continue;
                     }
@@ -470,9 +496,12 @@ impl Escritor<'_> {
             if std::env::var_os("UCX_DEPURAR").is_some() {
                 eprintln!("forma {:?} {:?}", f.caja, f.geo);
             }
+            // (Una línea a la que se le ha juntado su punta puede haber cambiado de caja.)
+            self.capa = capas.iter().find(|c| c.0 == f.caja).or_else(|| capas.iter().find(|c| solape(&c.0, &f.caja) > 0.0)).map_or(h.flotantes.len(), |c| c.1);
             let a = self.ancla_forma(f);
             self.anclas.push_str(&a);
         }
+        self.capa = h.flotantes.len();
     }
 
     /// Escribe un bloque en su columna `c` (izquierda, derecha); `previo` es dónde está el
@@ -657,9 +686,10 @@ impl Escritor<'_> {
     fn ancla_imagen(&mut self, rid: &str, caja: Rect, detras: bool) -> String {
         self.n_imagen += 1;
         let n = self.n_imagen + 1000;
+        let capa = self.capa.min(20_000) * 100_000 + n;
         let (w, h) = (emu(caja.ancho), emu(caja.alto));
         format!(
-            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{n}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{w}" cy="{h}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Imagen {n}"/><wp:cNvGraphicFramePr/>{}</wp:anchor>"#,
+            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{capa}" behindDoc="{}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{w}" cy="{h}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Imagen {n}"/><wp:cNvGraphicFramePr/>{}</wp:anchor>"#,
             detras as u8,
             emu(caja.x),
             emu(caja.y),
@@ -676,9 +706,10 @@ impl Escritor<'_> {
         let f = &girada;
         self.n_imagen += 1;
         let n = self.n_imagen + 1000;
+        let capa = self.capa.min(20_000) * 100_000 + n;
         let (sppr, _) = sppr_forma(f);
         let forma = format!(
-            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{n}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="{}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Forma {n}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr>{sppr}</wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#,
+            r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{capa}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="{}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{n}" name="Forma {n}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr>{sppr}</wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor>"#,
             emu(f.caja.x),
             emu(f.caja.y),
             emu(f.caja.ancho).max(0),
@@ -811,10 +842,25 @@ impl Escritor<'_> {
             let col0 = x_izq - p.sangria;
             tabs = tabs.iter().map(|t| t - (m.x - col0)).filter(|t| *t > 0.5).collect();
         }
+        // Una entrada de índice: sus puntos de guía son los de una tabulación a la derecha, que
+        // llegan justo hasta el número de página mida lo que mida la letra.
+        let origen = marco.map_or(c.0, |m| m.x);
+        let indice = if rtl || es_lista { None } else { renglones.last_mut().and_then(|r| self.separar_indice(r)).map(|(x, der, guia)| (x - origen, der - origen, guia)) };
+        if let Some((x, ..)) = indice {
+            tabs.retain(|t| *t < x - 2.0);
+            tabs.push(x);
+        }
         if !tabs.is_empty() {
             ppr.push_str("<w:tabs>");
             for t in &tabs {
-                let _ = write!(ppr, r#"<w:tab w:val="left" w:pos="{}"/>"#, tw(*t));
+                match indice {
+                    Some((x, der, guia)) if x == *t => {
+                        let _ = write!(ppr, r#"<w:tab w:val="right"{} w:pos="{}"/>"#, if guia { r#" w:leader="dot""# } else { "" }, tw(der));
+                    }
+                    _ => {
+                        let _ = write!(ppr, r#"<w:tab w:val="left" w:pos="{}"/>"#, tw(*t));
+                    }
+                }
             }
             ppr.push_str("</w:tabs>");
         }
@@ -891,9 +937,6 @@ impl Escritor<'_> {
         } else {
             String::new()
         };
-        if izq > 0.05 || der > 0.05 || !pri_xml.is_empty() {
-            let _ = write!(ppr, r#"<w:ind w:left="{}" w:right="{}"{pri_xml}/>"#, tw(izq), tw(der));
-        }
         let jc = match p.alineacion {
             Alineacion::Centro => "center",
             Alineacion::Derecha if rtl => "left",
@@ -902,7 +945,6 @@ impl Escritor<'_> {
             Alineacion::Justificada => "both",
             Alineacion::Izquierda => "left",
         };
-        let _ = write!(ppr, r#"<w:jc w:val="{jc}"/>"#);
         // El ancho de los renglones en Word (las sangrías en veinteavos, como las redondea Word).
         // (En un marco, el ancho con que se escribe, holgura incluida: si en él cabe la primera
         // palabra del renglón siguiente, Word la sube, así que el corte va como salto de línea.)
@@ -918,6 +960,17 @@ impl Escritor<'_> {
             Medida { disp1: disp - pri_w, disp, x1: izq_w + pri_w, x: izq_w, tabs }
         };
         let (piezas, lineas) = self.piezas(&renglones, p.alineacion == Alineacion::Justificada, &m);
+        // Con los renglones cortados a mano, un poco más de sitio a la derecha: si en Word alguno
+        // mide algo más de lo previsto, sigue siendo un renglón (sin él, su última palabra se iba
+        // sola al siguiente). En uno justificado estiraría los renglones, y centrado los movería.
+        let forzado = piezas.iter().any(|p| matches!(p, Pieza::Texto { salto: true, .. }));
+        if forzado && marco.is_none() && !self.en_celda && !rtl && p.alineacion == Alineacion::Izquierda {
+            der -= (0.04 * disp).clamp(2.0, 14.0);
+        }
+        if izq > 0.05 || der.abs() > 0.05 || !pri_xml.is_empty() {
+            let _ = write!(ppr, r#"<w:ind w:left="{}" w:right="{}"{pri_xml}/>"#, tw(izq), tw(der));
+        }
+        let _ = write!(ppr, r#"<w:jc w:val="{jc}"/>"#);
         s.push_str("<w:p><w:pPr>");
         s.push_str(&ppr);
         s.push_str("</w:pPr>");
@@ -928,13 +981,121 @@ impl Escritor<'_> {
     }
 
     fn lib_ancho(&self, t: &str, tramo: &Tramo) -> f32 {
+        self.natural(t, tramo)
+    }
+
+    /// Quita de un renglón los puntos de guía de una entrada de índice («Título ........ 12»):
+    /// quedan el título y el número de página, y se devuelve dónde empieza y dónde acaba este, y
+    /// si los puntos los pone la tabulación.
+    fn separar_indice(&self, r: &mut Renglon) -> Option<(f32, f32, bool)> {
+        if r.tramos.iter().any(|t| t.formula.is_some()) {
+            return None;
+        }
+        let todo: String = r.tramos.iter().map(|t| t.texto.as_str()).collect();
+        let (a, b) = ucx_modelo::puntos_de_guia(&todo)?;
+        let der = r.caja.derecha();
+        // Los de TeX, «. . . .», muy separados, se quedan como texto (los de Word van pegados),
+        // pero aparte del título: el espaciado que los ajusta no debe separar sus letras.
+        let guia = &todo[a..b];
+        if guia.matches(' ').count() * 3 > guia.chars().count() {
+            // (El número de página también aparte.)
+            for (corte, a_la_derecha) in [(b, true), (a, false)] {
+                let mut pos = 0;
+                let Some(i) = r.tramos.iter().position(|t| {
+                    pos += t.texto.len();
+                    pos > corte
+                }) else {
+                    continue;
+                };
+                let t = r.tramos[i].clone();
+                let (izq, dcha) = t.texto.split_at(corte - (pos - t.texto.len()));
+                if izq.is_empty() {
+                    continue;
+                }
+                let propio = |s: &str| self.natural(s.trim_end(), &t) * self.proporciones.get(&clave_letra(&t)).copied().unwrap_or(1.0);
+                let ancho_izq = if a_la_derecha { t.ancho - propio(dcha) } else { propio(izq) };
+                if ancho_izq > 0.0 && ancho_izq < t.ancho {
+                    let uno = Tramo { texto: izq.to_string(), ancho: ancho_izq, ..t.clone() };
+                    let otro = Tramo { texto: dcha.to_string(), x: t.x + ancho_izq, ancho: t.ancho - ancho_izq, ..t.clone() };
+                    r.tramos.splice(i..=i, [uno, otro]);
+                }
+            }
+            // El número, en su tabulación a la derecha: así acaban todos en el mismo sitio. Los
+            // puntos que le quitan el hueco sobran.
+            let j = r.tramos.len() - 1;
+            let ancho_n = r.tramos[j].ancho;
+            let x_pagina = der - ancho_n;
+            if j == 0 || r.tramos[j].texto.contains('.') || !r.tramos[j - 1].texto.trim_end().ends_with('.') {
+                return None;
+            }
+            r.tramos[j].x = x_pagina;
+            let hueco = 1.6 * tam(r);
+            let p = &mut r.tramos[j - 1];
+            let n = p.texto.matches('.').count();
+            let paso = p.ancho / n.max(1) as f32;
+            let sobran = ((p.x + p.ancho - (x_pagina - hueco)) / paso.max(0.1)).ceil().max(0.0) as usize;
+            if sobran + 3 >= n {
+                return None;
+            }
+            for _ in 0..sobran {
+                p.texto.truncate(p.texto.trim_end().len() - 1);
+            }
+            p.texto.truncate(p.texto.trim_end().len());
+            p.ancho -= sobran as f32 * paso;
+            return Some((x_pagina, der, false));
+        }
+        let mut out: Vec<Tramo> = Vec::new();
+        let mut pos = 0;
+        let mut x_pagina = f32::MAX;
+        for t in &r.tramos {
+            let (ini, fin) = (pos, pos + t.texto.len());
+            pos = fin;
+            // Lo que mide en el original un trozo de este tramo: lo de su letra, no en proporción al
+            // tramo entero, cuyos puntos pueden ir más o menos separados que las letras.
+            let mide = |s: &str| self.natural(s, t) * self.proporciones.get(&clave_letra(t)).copied().unwrap_or(1.0);
+            if ini < a {
+                let mut n = t.clone();
+                n.texto = t.texto[..a.min(fin) - ini].trim_end_matches(if fin > a { ' ' } else { '\0' }).to_string();
+                if fin > a {
+                    n.ancho = mide(&n.texto);
+                }
+                out.push(n);
+            }
+            if fin > b {
+                let mut n = t.clone();
+                n.texto = t.texto[b.max(ini) - ini..].trim_end().to_string();
+                if n.texto.is_empty() {
+                    continue;
+                }
+                n.ancho = mide(&n.texto);
+                n.x = if x_pagina == f32::MAX { der - n.ancho } else { t.x };
+                x_pagina = x_pagina.min(n.x);
+                out.push(n);
+            }
+        }
+        // El título tiene que acabar antes que los puntos: si no, la tabulación no cabe.
+        let previo = out.iter().take_while(|t| t.x < x_pagina).last()?;
+        if previo.x + previo.ancho + 1.5 * tam(r) >= x_pagina {
+            return None;
+        }
+        r.tramos = out;
+        Some((x_pagina, der, true))
+    }
+
+    /// Lo que mide un texto en Word con la letra (y la escala) con que se escribe, sin interletrado.
+    fn natural(&self, texto: &str, t: &Tramo) -> f32 {
         use ucx_fuentes::Medidor;
-        self.lib.ancho(t, &tramo.letra)
+        let k = self.medidas.get(&clave_letra(t)).copied().unwrap_or(self.escala(t) as f32 / 100.0);
+        self.lib.ancho(texto, &letra_office(t)) * k
+    }
+
+    /// La escala horizontal con que se escribe un tramo (en %).
+    fn escala(&self, t: &Tramo) -> i32 {
+        self.escalas.get(&clave_letra(t)).copied().unwrap_or(100)
     }
 
     /// Lo que mide un texto en Word con la letra de Office y un interletrado.
     fn ancho_word(&self, texto: &str, t: &Tramo, extra: f32) -> f32 {
-        use ucx_fuentes::Medidor;
         if texto.is_empty() {
             return 0.0;
         }
@@ -948,7 +1109,7 @@ impl Escritor<'_> {
             // cabe en Word y en LibreOffice; en Word el texto de al lado puede ir algo apretado.)
             let k = (13.0 / t.letra.tam.max(1.0)).clamp(1.1, 1.4);
             let ancho = (t.ancho * k).max(t.formula.as_deref().map_or(0.0, |f| crate::omml::ancho_en_linea(f, t.letra.tam.max(12.0))));
-            return ancho * nucleo.chars().count() as f32 / total as f32 + self.lib.ancho(&" ".repeat(espacios), &letra_office(t));
+            return ancho * nucleo.chars().count() as f32 / total as f32 + self.natural(&" ".repeat(espacios), t);
         }
         if ucx_modelo::bidi::tiene_rtl(texto) && t.ancho > 0.0 {
             // Árabe o hebreo: la medida de la librería no une las letras (las mide sueltas, más
@@ -956,22 +1117,24 @@ impl Escritor<'_> {
             let total = t.texto.chars().count().max(1);
             return t.ancho * texto.chars().count() as f32 / total as f32;
         }
-        self.lib.ancho(texto, &letra_office(t)) + extra * texto.chars().count() as f32
+        self.natural(texto, t) + extra * texto.chars().count() as f32
     }
 
     /// El interletrado de un tramo para que mida en Word lo que medía en el original (como
     /// `letter-spacing` en pdf2htmlEX). En un renglón justificado (`ajustar` falso) el ancho
     /// incluye el estiramiento: se usa la proporción de la letra medida en el resto del documento.
     fn interletrado(&self, t: &Tramo, ajustar: bool) -> f32 {
-        use ucx_fuentes::Medidor;
         let base = t.texto.trim_end();
         let n = base.chars().count();
         // (Ni en la escritura árabe, cuyas letras van unidas, ni en la hebrea.)
         if n < 2 || t.ancho <= 0.0 || t.formula.is_some() || ucx_modelo::bidi::tiene_rtl(base) {
             return 0.0;
         }
-        let natural = self.lib.ancho(base, &letra_office(t));
-        let extra = if ajustar {
+        let natural = self.natural(base, t);
+        let extra = if self.medidas.contains_key(&clave_letra(t)) {
+            // (Lo que se aparta de la media son las letras de este trozo, no un espaciado.)
+            0.0
+        } else if ajustar {
             (t.ancho - natural) / n as f32
         } else {
             match self.proporciones.get(&clave_letra(t)) {
@@ -984,15 +1147,28 @@ impl Escritor<'_> {
 
     /// La proporción entre el ancho original y el de la letra de Office de cada letra, medida en
     /// los renglones que no están justificados (su ancho es el natural).
+    ///
+    /// Si la letra se escribe con una sustituta de otras proporciones (Franklin Gothic, Impact o
+    /// Arial Narrow como Arial), lo que se diferencian va a la escala horizontal del texto
+    /// (`w:w`): las letras salen estrechas o anchas como las del original, no apretadas ni
+    /// sueltas, y los renglones miden lo mismo en cualquier programa. El interletrado solo pone
+    /// el resto.
     fn medir_proporciones(&mut self) {
         use ucx_fuentes::Medidor;
-        let mut sumas: HashMap<(String, bool, bool), (f32, f32)> = HashMap::new();
-        let ver = |p: &Parrafo, sumas: &mut HashMap<(String, bool, bool), (f32, f32)>| {
+        /// Lo que miden en el original y con la sustituta: los renglones sueltos (la suma), y la
+        /// proporción de cada trozo con lo que pesa.
+        #[derive(Default)]
+        struct Suma {
+            original: f32,
+            natural: f32,
+            trozos: Vec<(f32, f32)>,
+        }
+        type Sumas = HashMap<ClaveLetra, Suma>;
+        let mut sumas = Sumas::new();
+        let ver = |p: &Parrafo, sumas: &mut Sumas| {
             let n = p.renglones.len();
             for (ri, r) in p.renglones.iter().enumerate() {
-                if p.alineacion == Alineacion::Justificada && ri + 1 < n {
-                    continue;
-                }
+                let estirado = p.alineacion == Alineacion::Justificada && ri + 1 < n;
                 for t in &r.tramos {
                     let base = t.texto.trim_end();
                     if base.chars().count() < 4 || t.ancho <= 0.0 || t.formula.is_some() {
@@ -1000,8 +1176,11 @@ impl Escritor<'_> {
                     }
                     let natural = self.lib.ancho(base, &letra_office(t));
                     let e = sumas.entry(clave_letra(t)).or_default();
-                    e.0 += t.ancho;
-                    e.1 += natural;
+                    if !estirado {
+                        e.original += t.ancho;
+                        e.natural += natural;
+                    }
+                    e.trozos.push((t.ancho / natural.max(0.1), natural));
                 }
             }
         };
@@ -1020,7 +1199,31 @@ impl Escritor<'_> {
                 }
             }
         }
-        for (k, (o, n)) in sumas {
+        for (k, Suma { original: o, natural: n, mut trozos }) in sumas {
+            let estrecha = k.0.eq_ignore_ascii_case(ARIAL_NARROW);
+            let aproximada = ucx_fuentes::metrica_aproximada(&k.0);
+            if estrecha || aproximada || familia_sustituida(&k.0) {
+                // La proporción de los trozos menos estirados (el tercio más bajo): los renglones
+                // justificados, que no siempre se reconocen como tales, solo la suben.
+                trozos.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let total: f32 = trozos.iter().map(|t| t.1).sum();
+                let mut suma = 0.0;
+                let baja = trozos.iter().find(|t| {
+                    suma += t.1;
+                    suma >= 0.3 * total
+                });
+                let r = if estrecha { 0.82 } else { baja.filter(|_| total > 40.0).map_or(1.0, |t| t.0) };
+                if aproximada {
+                    self.medidas.insert(k, r.clamp(0.6, 1.6));
+                    continue;
+                }
+                let escala = (r * 100.0).round().clamp(50.0, 160.0);
+                if (escala - 100.0).abs() >= 3.0 {
+                    self.escalas.insert(k.clone(), escala as i32);
+                    self.proporciones.insert(k, r * 100.0 / escala);
+                    continue;
+                }
+            }
             if n > 60.0 {
                 self.proporciones.insert(k, (o / n).clamp(0.85, 1.15));
             }
@@ -1284,7 +1487,9 @@ impl Escritor<'_> {
         if t.letra.negrita {
             rpr.push_str("<w:b/><w:bCs/>");
         }
-        if t.letra.cursiva {
+        // (Los signos sueltos, rectos: las fuentes de signos de TeX se declaran inclinadas, pero no
+        // lo son, y un «∗» inclinado parece un «≠».)
+        if t.letra.cursiva && !texto.trim().chars().all(|c| matches!(c, '†' | '‡' | '×' | '·' | '±' | '÷' | '\u{2190}'..='\u{22FF}' | ',' | ' ')) {
             rpr.push_str("<w:i/><w:iCs/>");
         }
         if t.tachado {
@@ -1297,6 +1502,10 @@ impl Escritor<'_> {
         // sustituya: así los renglones se parten igual.
         if tw(extra) != 0 {
             let _ = write!(rpr, r#"<w:spacing w:val="{}"/>"#, tw(extra));
+        }
+        let escala = self.escala(t);
+        if escala != 100 {
+            let _ = write!(rpr, r#"<w:w w:val="{escala}"/>"#);
         }
         if t.sube.abs() > 0.5 {
             let _ = write!(rpr, r#"<w:position w:val="{}"/>"#, (t.sube * 2.0).round() as i32);
@@ -1860,8 +2069,17 @@ fn letra_office(t: &Tramo) -> ucx_modelo::Letra {
     l
 }
 
-fn clave_letra(t: &Tramo) -> (String, bool, bool) {
-    (familia(t), t.letra.negrita, t.letra.cursiva)
+/// Una letra del documento: su familia original (dos que se escriben con la misma sustituta no
+/// miden igual), negrita y cursiva.
+type ClaveLetra = (Arc<str>, bool, bool);
+
+fn clave_letra(t: &Tramo) -> ClaveLetra {
+    (t.letra.familia.clone(), t.letra.negrita, t.letra.cursiva)
+}
+
+/// Si una familia se escribe con otra que no mide como ella.
+fn familia_sustituida(familia: &str) -> bool {
+    !ucx_fuentes::nombre_office(familia).eq_ignore_ascii_case(&familia_escrita(familia))
 }
 
 /// Los párrafos de un renglón seguidos que comparten línea base (el título de un índice y su
@@ -2128,6 +2346,41 @@ mod pruebas {
         assert!(x.contains(r#"<w:spacing w:val="-"#));
     }
 
+    /// Un texto con otra letra, que mide `k` veces lo que mide en Arial.
+    fn con_letra(x: f32, y: f32, s: &str, familia: &str, k: f32) -> Elemento {
+        let Elemento::Texto(mut t) = texto(x, y, s, 10.0, Libreria::global().ancho(s, &Letra::nueva("Arial", 10.0)) * k) else { unreachable!() };
+        t.letra.familia = Arc::from(familia);
+        Elemento::Texto(t)
+    }
+
+    #[test]
+    fn una_letra_estrecha_se_escribe_con_arial_a_escala() {
+        let rs = ["Los censos de población constituyen la fuente de datos por excelencia para", "conocer las características de la población de un país y de sus regiones."];
+        for (familia, k, escala) in [("Arial Narrow", 0.82, 82), ("Franklin Gothic Inventada", 0.9, 90), ("Muy Ancha Inventada", 1.2, 120)] {
+            let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+            for (i, r) in rs.iter().enumerate() {
+                p.elementos.push(con_letra(100.0, 100.0 + i as f32 * 12.0, r, familia, k));
+            }
+            let x = docx(vec![p]);
+            assert!(x.contains(r#"w:ascii="Arial""#) && !x.contains(familia), "{x}");
+            assert!(x.contains(&format!(r#"<w:w w:val="{escala}"/>"#)), "{familia}: {x}");
+            assert!(!x.contains("<w:br/>"), "{x}");
+        }
+    }
+
+    #[test]
+    fn una_entrada_de_indice_lleva_tabulacion_con_puntos_de_guia() {
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        for (i, (t, n)) in [("Resumen nacional", "1"), ("Distrito de Boston", "5"), ("Distrito de San Francisco", "46")].into_iter().enumerate() {
+            let total = 400.0;
+            let puntos = ((total - natural(t, 10.0) - natural(n, 10.0) - 5.0) / natural(".", 10.0)) as usize;
+            p.elementos.push(texto(100.0, 100.0 + i as f32 * 14.0, &format!("{t} {} {n}", ".".repeat(puntos)), 10.0, total));
+        }
+        let x = docx(vec![p]);
+        assert_eq!(x.matches(r#"<w:tab w:val="right" w:leader="dot""#).count(), 3, "{x}");
+        assert!(!x.contains("....") && x.contains(">46</w:t>"), "{x}");
+    }
+
     #[test]
     fn un_parrafo_que_cabe_fluye_sin_saltos() {
         let rs = ["Un párrafo corto que fluye en Word como en el original porque sus renglones", "miden lo mismo con la letra de Office y se parten donde se partían."];
@@ -2223,6 +2476,7 @@ mod pruebas {
             imagenes: HashMap::new(),
             n_imagen: 0,
             n_dibujo: 0,
+            capa: 0,
             anclas: String::new(),
             formatos: Vec::new(),
             numeros: Vec::new(),
@@ -2230,6 +2484,8 @@ mod pruebas {
             exacto: false,
             fuentes: HashMap::new(),
             proporciones: HashMap::new(),
+            escalas: HashMap::new(),
+            medidas: HashMap::new(),
             k_antes: 1.0,
             en_celda: false,
             renglones_hoja: Vec::new(),

@@ -103,6 +103,12 @@ fn simbolo_matematico(c: char) -> bool {
         | '<' | '>' | '÷' | '⌊' | '⌋' | '⌈' | '⌉')
         || ('\u{391}'..='\u{3C9}').contains(&c)
         || ('\u{1D400}'..='\u{1D7FF}').contains(&c)
+        || letra_de_mate(c)
+}
+
+/// Las letras de pizarra, caligráficas y góticas que Unicode puso fuera del bloque matemático.
+fn letra_de_mate(c: char) -> bool {
+    matches!(c, 'ℂ' | 'ℍ' | 'ℙ' | 'ℚ' | 'ℬ' | 'ℰ' | 'ℱ' | 'ℋ' | 'ℐ' | 'ℒ' | 'ℳ' | 'ℛ' | 'ℭ' | 'ℌ' | 'ℑ' | 'ℜ' | 'ℨ')
 }
 
 fn relacion(c: char) -> bool {
@@ -1215,7 +1221,12 @@ fn en_linea(p: &mut Parrafo, rayas: &[(usize, Raya)], usadas: &mut Vec<usize>) {
         }
         // Solo las que tienen estructura (índices, barras, raíz, operador grande).
         let mut nuevos: Vec<(usize, usize, Tramo)> = Vec::new();
-        for (i, j) in rachas {
+        for (mut i, j) in rachas {
+            // Un índice cuya base es la palabra de texto de antes («Pr(Class_i|Object)») se queda
+            // con ella, como texto bajado: en la fórmula perdería su sitio.
+            while i + 1 < j && i > 0 && r.tramos[i].sube.abs() > 0.5 && !bajo_raya(&r.tramos[i]) && r.tramos[i].x - (r.tramos[i - 1].x + r.tramos[i - 1].ancho) < 0.15 * tam {
+                i += 1;
+            }
             let ts = &r.tramos[i..j];
             // Un índice con su base en la racha.
             let con_indice = ts.iter().any(|t| t.sube.abs() > 0.5) && ts.iter().any(|t| t.sube.abs() <= 0.5);
@@ -1297,6 +1308,23 @@ mod pruebas {
         }
     }
 
+    fn parrafo_de(r: Renglon) -> Parrafo {
+        Parrafo {
+            caja: r.caja,
+            renglones: vec![r],
+            alineacion: ucx_modelo::Alineacion::Izquierda,
+            sangria: 0.0,
+            sangria_primera: 0.0,
+            sangria_derecha: 0.0,
+            antes: 0.0,
+            interlineado: 11.0,
+            titulo: None,
+            lista: None,
+            tabulaciones: Vec::new(),
+            fondo: None,
+        }
+    }
+
     fn at(t: &Tramo, base: f32) -> Vec<Atomo> {
         atomos_de(t, base)
     }
@@ -1375,25 +1403,24 @@ mod pruebas {
                 tramo(" end", 215.0, 20.0, 10.0, false, 0.0),
             ],
         };
-        let mut p = Parrafo {
-            caja: r.caja,
-            renglones: vec![r],
-            alineacion: ucx_modelo::Alineacion::Izquierda,
-            sangria: 0.0,
-            sangria_primera: 0.0,
-            sangria_derecha: 0.0,
-            antes: 0.0,
-            interlineado: 11.0,
-            titulo: None,
-            lista: None,
-            tabulaciones: Vec::new(),
-            fondo: None,
-        };
+        let mut p = parrafo_de(r);
         en_linea(&mut p, &[], &mut Vec::new());
         let ts = &p.renglones[0].tramos;
         assert_eq!(ts.len(), 5, "{ts:#?}");
         assert_eq!(ts[1].formula.as_ref().unwrap().texto(), "d_k");
         assert!(ts[3].formula.is_none() && ts[3].texto == "4");
+    }
+
+    #[test]
+    fn un_indice_de_una_palabra_se_queda_con_ella() {
+        // «Pr(Class_i|Object)»: la i, un tramo bajado tras la palabra; la barra, texto.
+        let ts = vec![tramo("Pr(Class", 10.0, 40.0, 10.0, false, 0.0), tramo("i", 50.2, 2.8, 7.0, true, -1.5), tramo("|", 53.5, 2.8, 10.0, true, 0.0), tramo("Object)", 56.5, 32.0, 10.0, false, 0.0)];
+        let mut p = parrafo_de(Renglon { base: 100.0, caja: Rect::nuevo(10.0, 90.0, 78.5, 12.0), tramos: ts });
+        en_linea(&mut p, &[], &mut Vec::new());
+        let r = &p.renglones[0];
+        assert!(r.tramos.iter().all(|t| t.formula.is_none()));
+        assert_eq!(r.texto(), "Pr(Class".to_string() + "i|Object)");
+        assert!(r.tramos[1].sube < -0.5);
     }
 
     #[test]
