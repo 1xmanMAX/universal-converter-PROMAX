@@ -13,6 +13,7 @@ pub mod consenso;
 pub mod escribir;
 pub mod formulas;
 pub mod leer;
+mod pintado;
 pub mod perfil;
 pub mod rasterizar;
 

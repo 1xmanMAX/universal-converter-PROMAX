@@ -17,6 +17,9 @@
 //! Las páginas se leen en paralelo: cada hilo abre el PDF por su cuenta (abrir solo lee la tabla
 //! de referencias) y se queda con su trozo de páginas.
 //!
+//! * **Lo que no tiene equivalente** (degradados, tramas, máscaras, recortes con forma, fusiones) →
+//!   se pinta y sale como imagen de su zona (ver [`crate::pintado`]).
+//!
 //! **Segunda opinión** ([`crate::consenso`]): si hayro no abre el documento, entra en pánico en una
 //! página, no saca glifos de ella o deja glifos con Unicode malo (U+FFFD, uso privado, vacío), se consulta el lector propio
 //! (`lector-pdf`) para rescatar el texto o reparar esos caracteres.
@@ -28,12 +31,13 @@ use std::sync::Arc;
 
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_syntax::Pdf;
-use hayro_interpret::kurbo::{Affine, BezPath, PathEl, Point, Rect as KRect, Shape};
+use hayro_interpret::kurbo::{Affine, BezPath, ParamCurve, PathEl, Point, Rect as KRect, Shape};
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageData, ImageDrawProps, InterpreterCache, InterpreterSettings, Paint,
     SoftMask, interpret_page,
 };
 
+use crate::pintado::Lote;
 use crate::perfil::Perfiles;
 use crate::consenso::{self, Calidad, GlifoAjeno, Modo, Segundo};
 use ucx_modelo::{Color, Elemento, Figura, Hojas, Letra, Meta, Origen, Pagina, Rect, Recursos, Relleno, Texto, TramoTrayecto, Trazo};
@@ -173,6 +177,17 @@ fn leer_pagina<'a>(
     }))
     .is_err();
     consultar(&mut d, segundo, indice, panico);
+    // Lo que no se puede dibujar con los elementos del modelo, como imágenes en su sitio.
+    let lotes = std::mem::take(&mut d.lotes);
+    if !lotes.is_empty() {
+        for (k, hecho) in crate::pintado::pintar(p, w, h, &lotes, &d.ops_texto).into_iter().enumerate() {
+            if let Some((png, rect)) = hecho {
+                // (Un dibujo a toda página no es un escaneo: el OCR lo sabe por el nombre.)
+                let id = d.guardar_imagen(if lotes[k].con_imagen { "img" } else { ucx_modelo::PREFIJO_PINTADO }, png);
+                d.pintados.insert(k, Elemento::Imagen { id, rect, recorte: None, opacidad: 1.0 });
+            }
+        }
+    }
     *perfiles = std::mem::take(&mut d.perfiles);
     let elementos = d.terminar();
     Pagina { ancho: w, alto: h, fondo: None, elementos, numero: indice as u32 + 1 }
@@ -267,6 +282,8 @@ fn rescatar_documento(segundo: &Segundo, op: &OpcionesLectura) -> Option<Hojas> 
 enum Pieza {
     Glifo(usize),
     Elemento(usize),
+    /// Una zona que se pinta como imagen (ver [`crate::pintado`]).
+    Lote(usize),
 }
 
 struct Recolector {
@@ -274,7 +291,21 @@ struct Recolector {
     estilos: Vec<Estilo>,
     elementos: Vec<Elemento>,
     recursos: Arc<Recursos>,
+    /// Ancho y alto de la hoja.
+    hoja: (f32, f32),
     recortes: Vec<KRect>,
+    /// La forma de cada recorte de `recortes`, si no es un rectángulo.
+    formas: Vec<Option<BezPath>>,
+    /// Lo que hay que pintar como imagen, y (al final) las imágenes que han salido.
+    lotes: Vec<Lote>,
+    pintados: HashMap<usize, Elemento>,
+    /// Por cada operación de la página, si es de texto.
+    ops_texto: Vec<bool>,
+    /// Lo que ocupa cada elemento, y cuántos había al tocar por última vez el último lote.
+    cajas: Vec<KRect>,
+    cajas_al_lote: usize,
+    /// Los grupos de transparencia abiertos: si llevan máscara y si su fusión no es la normal.
+    grupos: Vec<(bool, bool)>,
     opacidades: Vec<f32>,
     sin_imagenes: bool,
     /// Imágenes ya vistas (por su contenido): un logotipo en cada hoja se guarda una vez.
@@ -305,9 +336,82 @@ fn color_de(p: &Paint<'_>, opacidad: f32) -> Color {
             let [r, g, b, a] = c.to_rgba().to_rgba8();
             Color { r, g, b, a: (a as f32 * opacidad).round() as u8 }
         }
-        // Un patrón (degradado, trama): su color medio no se sabe sin pintarlo; gris claro.
+        // Un patrón (degradado, trama) donde no se puede pintar como imagen: gris claro.
         Paint::Pattern(_) => Color { r: 200, g: 200, b: 200, a: (255.0 * opacidad) as u8 },
     }
+}
+
+/// Un sombreado que en la caja `r` es un degradado recto (de izquierda a derecha o de arriba abajo) u
+/// opaco y liso, como relleno del modelo: así sigue siendo un dibujo. `None` si hay que pintarlo.
+fn degradado_recto(p: &Paint<'_>, r: KRect, opacidad: f32) -> Option<Relleno> {
+    let Paint::Pattern(patron) = p else { return None };
+    let hayro_interpret::pattern::Pattern::Shading(s) = &**patron else { return None };
+    if r.width() < 1.0 || r.height() < 1.0 || s.shading.clip_path.is_some() {
+        return None;
+    }
+    let sombra = s.encode();
+    let color = |u: f64, v: f64| -> Option<Color> {
+        let (x, y) = (r.x0 + 0.25 + u * (r.width() - 0.5), r.y0 + 0.25 + v * (r.height() - 0.5));
+        let mut c = None;
+        sombra.sample_texture(KRect::new(x - 0.5, y - 0.5, x + 0.5, y + 0.5), 1.0, |m| {
+            c.get_or_insert(m);
+        });
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        c.filter(|m| m[3] > 0.98).map(|m| Color { r: q(m[0]), g: q(m[1]), b: q(m[2]), a: (opacidad * 255.0).round() as u8 })
+    };
+    let igual = |a: Color, b: Color, tol: u8| a.r.abs_diff(b.r) <= tol && a.g.abs_diff(b.g) <= tol && a.b.abs_diff(b.b) <= tol;
+    const N: usize = 16;
+    const LADOS: [f64; 4] = [0.0, 0.37, 0.71, 1.0];
+    'eje: for horizontal in [true, false] {
+        let mut paradas: Vec<(f32, Color)> = Vec::with_capacity(N + 1);
+        for i in 0..=N {
+            let t = i as f64 / N as f64;
+            let cs: Vec<Color> = LADOS.iter().map(|&o| if horizontal { color(t, o) } else { color(o, t) }).collect::<Option<_>>()?;
+            if cs.iter().any(|c| !igual(*c, cs[0], 3)) {
+                continue 'eje;
+            }
+            paradas.push((t as f32, cs[0]));
+        }
+        if paradas.iter().all(|p| igual(p.1, paradas[0].1, 3)) {
+            return Some(Relleno::Solido(paradas[N / 2].1));
+        }
+        // Un salto brusco entre dos paradas (un degradado a rayas) no se puede dar así.
+        if paradas.windows(2).any(|p| !igual(p[0].1, p[1].1, 70)) {
+            return None;
+        }
+        // Fuera las paradas que ya da la recta entre sus vecinas.
+        let mut k = 1;
+        while k + 1 < paradas.len() {
+            let ((t0, a), (t, m), (t1, b)) = (paradas[k - 1], paradas[k], paradas[k + 1]);
+            let f = (t - t0) / (t1 - t0);
+            let entre = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
+            if igual(Color { r: entre(a.r, b.r), g: entre(a.g, b.g), b: entre(a.b, b.b), a: a.a }, m, 1) {
+                paradas.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        return Some(Relleno::Lineal { paradas, angulo: if horizontal { 0.0 } else { 90.0 } });
+    }
+    None
+}
+
+/// El color de un texto (que sigue siendo texto): el de un degradado, en el punto `en` de la hoja; el
+/// de una trama, un gris oscuro.
+fn color_de_texto(p: &Paint<'_>, opacidad: f32, en: Point) -> Color {
+    let Paint::Pattern(patron) = p else { return color_de(p, opacidad) };
+    let mut c = Color { r: 90, g: 90, b: 90, a: (255.0 * opacidad) as u8 };
+    if let hayro_interpret::pattern::Pattern::Shading(s) = &**patron {
+        let caja = KRect::new(en.x - 0.5, en.y - 0.5, en.x + 0.5, en.y + 0.5);
+        let mut primero = true;
+        s.encode().sample_texture(caja, 1.0, |m| {
+            if std::mem::take(&mut primero) && m[3] > 0.05 {
+                let v = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+                c = Color { r: v(m[0]), g: v(m[1]), b: v(m[2]), a: (m[3].clamp(0.0, 1.0) * 255.0 * opacidad) as u8 };
+            }
+        });
+    }
+    c
 }
 
 impl Recolector {
@@ -317,7 +421,15 @@ impl Recolector {
             estilos: Vec::new(),
             elementos: Vec::new(),
             recursos: recursos.clone(),
+            hoja: (w, h),
             recortes: vec![KRect::new(-1.0, -1.0, w as f64 + 1.0, h as f64 + 1.0)],
+            formas: vec![None],
+            lotes: Vec::new(),
+            pintados: HashMap::new(),
+            ops_texto: Vec::new(),
+            cajas: Vec::new(),
+            cajas_al_lote: 0,
+            grupos: Vec::new(),
             opacidades: vec![1.0],
             sin_imagenes,
             imagenes: HashMap::new(),
@@ -355,12 +467,64 @@ impl Recolector {
         (self.estilos.len() - 1) as u32
     }
 
+    /// Apunta la operación en curso (la última de `ops_texto`), que ocupa `caja`, para pintarla como
+    /// imagen: con el último lote si nada de lo puesto entre medias la pisa, o en uno nuevo.
+    fn apuntar(&mut self, caja: KRect, con_fondo: bool) {
+        let op = self.ops_texto.len() as u32 - 1;
+        let caja = caja.intersect(self.recorte());
+        if caja.width() <= 0.0 && caja.height() <= 0.0 {
+            return;
+        }
+        let interior = caja.inset(-1.0);
+        let sobre_papel = !con_fondo && self.cajas.len() <= 5000 && !self.cajas.iter().any(|c| c.overlaps(interior)) && !self.lotes.iter().any(|l| !l.sobre_papel && l.caja.overlaps(interior));
+        let entre = &self.cajas[self.cajas_al_lote.min(self.cajas.len())..];
+        let libre = entre.len() <= 400 && !entre.iter().any(|c| c.overlaps(caja));
+        match self.lotes.last_mut() {
+            Some(l) if libre && l.con_fondo == con_fondo && l.admite(caja) => {
+                l.anadir(caja, op);
+                l.sobre_papel &= sobre_papel;
+            }
+            _ => {
+                self.lotes.push(Lote { sobre_papel, ..Lote::nuevo(caja, op, con_fondo) });
+                self.orden.push(Pieza::Lote(self.lotes.len() - 1));
+                self.cajas_al_lote = self.cajas.len();
+            }
+        }
+    }
+
+    fn apuntar_imagen(&mut self, caja: KRect, con_fondo: bool) {
+        self.apuntar(caja, con_fondo);
+        if let Some(l) = self.lotes.last_mut() {
+            l.con_imagen = true;
+        }
+    }
+
+    /// `true` si un recorte que no es rectangular quita algo de lo que se pinta (por sus puntos: si
+    /// caen todos dentro del recorte, no lo quita).
+    fn recortado(&self, puntos: &[Point]) -> bool {
+        // (Los que caen en el mismo borde, dentro: se mira un poco hacia el centro del recorte.)
+        let dentro = |f: &BezPath, p: Point| {
+            let v = f.bounding_box().center() - p;
+            f.winding(p) != 0 || f.winding(p + v * (0.6 / v.hypot().max(0.6))) != 0
+        };
+        self.formas.iter().flatten().any(|f| f.elements().len() <= 600 && puntos.iter().any(|&p| !dentro(f, p)))
+    }
+
+    /// `true` si se funde (con otro modo que el normal) con algo que ya está pintado debajo.
+    fn se_funde(&self, modo: BlendMode, caja: KRect) -> bool {
+        (modo != BlendMode::Normal || self.grupos.iter().any(|g| g.1))
+            && self.cajas.len() <= 5000
+            && (self.cajas.iter().any(|c| c.overlaps(caja)) || self.lotes.iter().any(|l| l.caja.overlaps(caja)))
+            // Con texto debajo no: la imagen lo taparía.
+            && !self.glifos.iter().any(|g| caja.contains(Point::new(g.x as f64, g.y as f64)))
+    }
+
     fn poner(&mut self, e: Elemento) {
         self.elementos.push(e);
         self.orden.push(Pieza::Elemento(self.elementos.len() - 1));
     }
 
-    fn guardar_imagen(&mut self, bytes: Vec<u8>) -> Arc<str> {
+    fn guardar_imagen(&mut self, prefijo: &str, bytes: Vec<u8>) -> Arc<str> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bytes.len().hash(&mut h);
         bytes[..bytes.len().min(65536)].hash(&mut h);
@@ -369,7 +533,7 @@ impl Recolector {
         if let Some(id) = self.imagenes.get(&k) {
             return id.clone();
         }
-        let id: Arc<str> = Arc::from(format!("img{k:016x}"));
+        let id: Arc<str> = Arc::from(format!("{prefijo}{k:016x}"));
         self.recursos.poner(id.clone(), Arc::from(bytes));
         self.imagenes.insert(k, id.clone());
         id
@@ -377,7 +541,7 @@ impl Recolector {
 
     /// Junta los glifos en textos y lo deja todo en el orden en que se pintó.
     fn terminar(self) -> Vec<Elemento> {
-        let Recolector { mut glifos, estilos, elementos, orden, .. } = self;
+        let Recolector { mut glifos, estilos, elementos, orden, mut pintados, .. } = self;
         let mut out: Vec<Elemento> = Vec::with_capacity(elementos.len() + glifos.len() / 4);
         let mut elementos: Vec<Option<Elemento>> = elementos.into_iter().map(Some).collect();
         let mut actual: Option<(Texto, f32, u32, f32, f32, f32)> = None; // (texto, fin x, estilo, ángulo, fin sin espacios, fin a la antigua)
@@ -408,6 +572,12 @@ impl Recolector {
                 Pieza::Elemento(i) => {
                     cerrar(&mut actual, &mut out);
                     if let Some(e) = elementos[i].take() {
+                        out.push(e);
+                    }
+                }
+                Pieza::Lote(i) => {
+                    if let Some(e) = pintados.remove(&i) {
+                        cerrar(&mut actual, &mut out);
                         out.push(e);
                     }
                 }
@@ -682,6 +852,7 @@ fn escala(t: &Affine) -> f32 {
 
 impl<'a> Device<'a> for Recolector {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        self.ops_texto.push(false);
         let path = props.transform * path.clone();
         let caja = path.bounding_box();
         if !caja.overlaps(self.recorte().inflate(1.0, 1.0)) {
@@ -691,6 +862,76 @@ impl<'a> Device<'a> for Recolector {
         if figuras.is_empty() {
             return;
         }
+        if matches!(draw_mode, DrawMode::Invisible) {
+            return;
+        }
+        let ancho_trazo = match draw_mode {
+            DrawMode::Stroke(s) | DrawMode::FillAndStroke(_, s) => (s.line_width * escala(&props.transform)) as f64,
+            _ => 0.0,
+        };
+        let caja = caja.inflate(ancho_trazo / 2.0, ancho_trazo / 2.0);
+        if !self.sin_imagenes {
+            let patron = matches!(props.paint, Paint::Pattern(_));
+            let enmascarado = props.soft_mask.is_some() || self.grupos.iter().any(|g| g.0);
+            if patron
+                && !enmascarado
+                && matches!(draw_mode, DrawMode::Fill(_))
+                && props.blend_mode == BlendMode::Normal
+                && self.grupos.iter().all(|g| !g.1)
+                && self.formas.iter().all(Option::is_none)
+                && let Some(r) = es_rectangulo(&figuras)
+                && let rc = self.recorte()
+                && let zona = KRect::new(r.x as f64, r.y as f64, r.derecha() as f64, r.abajo() as f64).intersect(rc)
+                // (Un fondo de casi toda la hoja, como imagen: el análisis sabe ponerla detrás.)
+                && !(zona.width() > self.hoja.0 as f64 * 0.8 && zona.height() > self.hoja.1 as f64 * 0.8)
+                && let Some(relleno) = degradado_recto(&props.paint, zona, self.opacidad())
+            {
+                self.cajas.push(zona);
+                let (x0, y0, x1, y1) = (zona.x0 as f32, zona.y0 as f32, zona.x1 as f32, zona.y1 as f32);
+                // Las barras de una gráfica y las celdas, como rectángulos: el análisis las necesita así
+                // para entender la gráfica o la tabla (al Word llegan con su color medio). Las zonas
+                // grandes, como trayectos, que conservan su degradado.
+                let menudo = (x1 - x0).min(y1 - y0) < 30.0;
+                self.poner(match relleno {
+                    _ if menudo || matches!(relleno, Relleno::Solido(_)) => Elemento::Rect { rect: Rect::nuevo(x0, y0, x1 - x0, y1 - y0), relleno: Some(relleno), borde: None },
+                    _ => {
+                        let tramos = vec![TramoTrayecto::Linea(x1, y0), TramoTrayecto::Linea(x1, y1), TramoTrayecto::Linea(x0, y1)];
+                        let f = Figura { inicio: (x0, y0), tramos, cerrada: true, rellenar: true, trazar: false, ..Default::default() };
+                        Elemento::Trayecto { figuras: vec![f], relleno: Some(relleno), borde: None }
+                    }
+                });
+                return;
+            }
+            if patron || enmascarado {
+                self.apuntar(caja, false);
+                return;
+            }
+            let puntos: Vec<Point> = if self.formas.iter().any(Option::is_some) { path.segments().flat_map(|s| [s.start(), s.eval(0.5)]).collect() } else { Vec::new() };
+            // (Un filete no: sus esquinas en inglete no se ven, y como dibujo es el borde de una tabla.)
+            if caja.width().min(caja.height()) >= 3.0 && self.recortado(&puntos) {
+                // Un relleno liso que tapa el recorte entero es la forma del recorte.
+                let mut formas = self.formas.iter().flatten();
+                if let (Some(f), None, DrawMode::Fill(_)) = (formas.next(), formas.next(), draw_mode)
+                    && es_rectangulo(&figuras).is_some_and(|r| r.x as f64 <= f.bounding_box().x0 + 0.1 && r.y as f64 <= f.bounding_box().y0 + 0.1 && r.derecha() as f64 >= f.bounding_box().x1 - 0.1 && r.abajo() as f64 >= f.bounding_box().y1 - 0.1)
+                    && self.recorte().inflate(0.1, 0.1).contains_rect(f.bounding_box())
+                    && !self.se_funde(props.blend_mode, f.bounding_box())
+                {
+                    let mut figuras = a_figuras(f);
+                    figuras.iter_mut().for_each(|f| f.trazar = false);
+                    let relleno = Some(Relleno::Solido(color_de(&props.paint, self.opacidad())));
+                    self.cajas.push(f.bounding_box());
+                    self.poner(Elemento::Trayecto { figuras, relleno, borde: None });
+                    return;
+                }
+                self.apuntar(caja, false);
+                return;
+            }
+            if self.se_funde(props.blend_mode, caja.intersect(self.recorte())) {
+                self.apuntar(caja, true);
+                return;
+            }
+        }
+        self.cajas.push(caja.intersect(self.recorte()));
         let op = self.opacidad();
         let color = color_de(&props.paint, op);
         let (relleno, borde) = match draw_mode {
@@ -732,16 +973,23 @@ impl<'a> Device<'a> for Recolector {
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         let c = clip_path.path.bounding_box().intersect(self.recorte());
         self.recortes.push(c);
+        // (O casi: un filete con las esquinas en inglete o redondeadas un poco. Lo que quita no se ve.)
+        let b = clip_path.path.bounding_box();
+        let rectangular = b.width().min(b.height()) < 3.0 || clip_path.path.area().abs() >= b.area() * 0.92;
+        self.formas.push((!rectangular).then(|| clip_path.path.clone()));
     }
 
-    fn push_transparency_group(&mut self, opacity: f32, _mask: Option<SoftMask<'a>>, _blend_mode: BlendMode) {
+    fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: BlendMode) {
+        self.grupos.push((mask.is_some(), blend_mode != BlendMode::Normal));
         let o = self.opacidad() * opacity;
         self.opacidades.push(o);
     }
 
     fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        self.ops_texto.push(true);
         let invisible = matches!(draw_mode, DrawMode::Invisible);
-        let color = color_de(&props.paint, self.opacidad());
+        let en = glyph_run.glyphs().first().map(|g| props.transform * g.transform() * Point::new(300.0, 300.0)).unwrap_or_default();
+        let color = color_de_texto(&props.paint, self.opacidad(), en);
         let recorte = self.recorte().inflate(2.0, 2.0);
         // El contorno del texto que se acaba de rellenar (`2 Tr`): no es texto nuevo sino el mismo
         // engordado; sus glifos se marcan en negrita en vez de repetirse.
@@ -851,11 +1099,15 @@ impl<'a> Device<'a> for Recolector {
             let estilo = self.estilo(Estilo { familia, negrita, cursiva, color });
             self.glifos.push(GlifoPuesto { c, x: o.x as f32, y: o.y as f32, ancho, tam, angulo, estilo, invisible, calidad });
             self.orden.push(Pieza::Glifo(self.glifos.len() - 1));
+            if !invisible {
+                self.cajas.push(KRect::new(o.x - 0.5, o.y - tam as f64 * 0.8, o.x + ancho as f64, o.y + tam as f64 * 0.2));
+            }
         }
         self.ultimo_relleno = if matches!(draw_mode, DrawMode::Fill(_)) { Some((inicio, self.glifos.len() - inicio)) } else { None };
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.ops_texto.push(false);
         if self.sin_imagenes {
             return;
         }
@@ -868,17 +1120,34 @@ impl<'a> Device<'a> for Recolector {
             return;
         }
         let c = t.as_coeffs();
+        // Un cuarto de vuelta (una página escaneada de lado): la imagen se gira y se guarda entera.
+        // Inclinada, enmascarada, recortada con una forma o fundida con lo de debajo: se pinta.
+        let (diagonal, cruzada) = (c[0].abs().max(c[3].abs()), c[1].abs().max(c[2].abs()));
+        let de_lado = diagonal < cruzada * 0.01;
+        let inclinada = !de_lado && cruzada > diagonal * 0.01;
+        let esquinas: Vec<Point> = unidad.segments().map(|s| s.start().lerp(caja.center(), 0.01)).collect();
+        if inclinada || props.soft_mask.is_some() || self.grupos.iter().any(|g| g.0) || self.recortado(&esquinas) {
+            self.apuntar_imagen(visible, false);
+            return;
+        }
+        if self.se_funde(props.blend_mode, visible) {
+            self.apuntar_imagen(visible, true);
+            return;
+        }
+        self.cajas.push(visible);
         // hayro deja la fila 0 de la imagen en y = 0 de su espacio: va del revés si «abajo» sube.
-        let volteada_v = c[3] < 0.0;
-        let volteada_h = c[0] < 0.0;
+        // (De lado, las filas de la imagen son las columnas de la hoja: ver `trasponer`.)
+        let (volteada_v, volteada_h) = if de_lado { (c[2] < 0.0, c[1] < 0.0) } else { (c[3] < 0.0, c[0] < 0.0) };
         let opacidad = self.opacidad();
         let (w, h) = (image.width(), image.height());
         if w == 0 || h == 0 {
             return;
         }
         // Una imagen enorme pintada pequeña no hace falta a resolución completa: a 300 ppp basta.
-        let objetivo = (((caja.width() / 72.0 * 300.0) as u32).clamp(1, w), ((caja.height() / 72.0 * 300.0) as u32).clamp(1, h));
+        let (ancho_pt, alto_pt) = if de_lado { (caja.height(), caja.width()) } else { (caja.width(), caja.height()) };
+        let objetivo = (((ancho_pt / 72.0 * 300.0) as u32).clamp(1, w), ((alto_pt / 72.0 * 300.0) as u32).clamp(1, h));
         let mut png: Option<Vec<u8>> = None;
+        let mut patron = false;
         match &image {
             Image::Raster(r) => {
                 let s = r.stream();
@@ -888,12 +1157,12 @@ impl<'a> Device<'a> for Recolector {
                     Some(n) => matches!(n.as_ref(), b"DeviceRGB" | b"DeviceGray"),
                     None => false,
                 };
-                if es_jpeg && s.filters().len() == 1 && sin_mascara && cs_simple && !volteada_v && !volteada_h {
+                if es_jpeg && s.filters().len() == 1 && sin_mascara && cs_simple && !volteada_v && !volteada_h && !de_lado {
                     png = Some(s.raw_data().to_vec());
                 } else {
                     r.with_rgba(
                         |datos, alfa| {
-                            png = codificar_png(datos, alfa.map(|a| a.data), volteada_v, volteada_h);
+                            png = codificar_png(datos, alfa.map(|a| a.data), volteada_v, volteada_h, de_lado);
                         },
                         Some(objetivo),
                     );
@@ -902,20 +1171,30 @@ impl<'a> Device<'a> for Recolector {
             Image::Stencil(st) => {
                 st.with_stencil(
                     |luma, paint| {
+                        // Una plantilla rellena con un degradado o una trama se pinta.
+                        if matches!(paint, Paint::Pattern(_)) {
+                            patron = true;
+                            return;
+                        }
                         let col = color_de(paint, 1.0);
                         let (w, h) = (luma.width, luma.height);
                         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
                         for v in &luma.data {
                             rgba.extend_from_slice(&[col.r, col.g, col.b, *v]);
                         }
-                        png = codificar_png_rgba(rgba, w, h, volteada_v, volteada_h);
+                        png = codificar_png_rgba(rgba, w, h, volteada_v, volteada_h, de_lado);
                     },
                     Some(objetivo),
                 );
             }
         }
+        if patron {
+            self.cajas.pop();
+            self.apuntar(visible, false);
+            return;
+        }
         let Some(bytes) = png else { return };
-        let id = self.guardar_imagen(bytes);
+        let id = self.guardar_imagen("img", bytes);
         let r = Rect::nuevo(caja.x0 as f32, caja.y0 as f32, caja.width() as f32, caja.height() as f32);
         // Recorte: lo que queda fuera de la zona visible, en fracciones.
         let recorte = if visible != caja {
@@ -941,10 +1220,12 @@ impl<'a> Device<'a> for Recolector {
     fn pop_clip(&mut self) {
         if self.recortes.len() > 1 {
             self.recortes.pop();
+            self.formas.pop();
         }
     }
 
     fn pop_transparency_group(&mut self) {
+        self.grupos.pop();
         if self.opacidades.len() > 1 {
             self.opacidades.pop();
         }
@@ -1108,7 +1389,20 @@ fn voltear(px: &mut [u8], w: usize, h: usize, canales: usize, v: bool, hz: bool)
     }
 }
 
-fn codificar_png(datos: ImageData, alfa: Option<Vec<u8>>, v: bool, hz: bool) -> Option<Vec<u8>> {
+/// Cambia filas por columnas: la imagen de `w × h` pasa a `h × w`.
+fn trasponer(px: &[u8], w: usize, h: usize, canales: usize) -> Vec<u8> {
+    let mut out = vec![0u8; px.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = ((y * w + x) * canales, (x * h + y) * canales);
+            out[b..b + canales].copy_from_slice(&px[a..a + canales]);
+        }
+    }
+    out
+}
+
+/// La imagen, volteada en vertical (`v`) y en horizontal (`hz`) y luego, si `tras`, traspuesta.
+fn codificar_png(datos: ImageData, alfa: Option<Vec<u8>>, v: bool, hz: bool, tras: bool) -> Option<Vec<u8>> {
     let (w, h) = (datos.width(), datos.height());
     let (mut px, canales) = match datos {
         ImageData::Rgb(d) => (d.data, 3usize),
@@ -1117,6 +1411,7 @@ fn codificar_png(datos: ImageData, alfa: Option<Vec<u8>>, v: bool, hz: bool) -> 
     let opaca = alfa.as_ref().is_none_or(|a| a.iter().all(|&x| x == 255) || a.len() != (w * h) as usize);
     if opaca {
         voltear(&mut px, w as usize, h as usize, canales, v, hz);
+        let (px, w, h) = if tras { (trasponer(&px, w as usize, h as usize, canales), h, w) } else { (px, w, h) };
         return png_de(&px, w, h, if canales == 3 { png::ColorType::Rgb } else { png::ColorType::Grayscale });
     }
     let a = alfa.unwrap();
@@ -1129,15 +1424,16 @@ fn codificar_png(datos: ImageData, alfa: Option<Vec<u8>>, v: bool, hz: bool) -> 
         }
         rgba.push(a[i]);
     }
-    codificar_png_rgba(rgba, w, h, v, hz)
+    codificar_png_rgba(rgba, w, h, v, hz, tras)
 }
 
-fn codificar_png_rgba(mut rgba: Vec<u8>, w: u32, h: u32, v: bool, hz: bool) -> Option<Vec<u8>> {
+fn codificar_png_rgba(mut rgba: Vec<u8>, w: u32, h: u32, v: bool, hz: bool, tras: bool) -> Option<Vec<u8>> {
     voltear(&mut rgba, w as usize, h as usize, 4, v, hz);
+    let (rgba, w, h) = if tras { (trasponer(&rgba, w as usize, h as usize, 4), h, w) } else { (rgba, w, h) };
     png_de(&rgba, w, h, png::ColorType::Rgba)
 }
 
-fn png_de(px: &[u8], w: u32, h: u32, tipo: png::ColorType) -> Option<Vec<u8>> {
+pub(crate) fn png_de(px: &[u8], w: u32, h: u32, tipo: png::ColorType) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     {
         let mut e = png::Encoder::new(&mut out, w, h);

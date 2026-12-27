@@ -1498,7 +1498,8 @@ fn figuras(r: &Recogido, segs: &[Seg], crudas: &[TablaCruda], hoja: (f32, f32), 
     for g in grupos {
         let curvos: usize = g.iter().map(|&i| piezas[i].2).sum();
         let con_curvas = g.iter().filter(|&&i| piezas[i].2 > 0).count();
-        let imagenes = g.iter().filter(|&&i| matches!(piezas[i].1, Origen::Imagen(_))).count();
+        // (Un degradado o una trama que el lector ha pintado es un relleno más, no una foto.)
+        let imagenes = g.iter().filter(|&&i| matches!(piezas[i].1, Origen::Imagen(k) if !r.imagenes[k].id.starts_with(ucx_modelo::PREFIJO_PINTADO))).count();
         let caja = caja_de(&g);
         if caja.ancho < 40.0 || caja.alto < 25.0 {
             continue;

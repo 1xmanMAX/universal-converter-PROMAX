@@ -29,6 +29,10 @@ pub use pixpin_office::pagina::{
     Texto, Tramo as TramoTrayecto, Trazo,
 };
 
+/// Con esto empieza el nombre (en [`Recursos`]) de las imágenes que no estaban en el original: dibujos
+/// que un lector tuvo que pintar porque no caben en los elementos de la hoja (degradados, tramas…).
+pub const PREFIJO_PINTADO: &str = "pintado";
+
 /// Lo que se sabe del documento.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
