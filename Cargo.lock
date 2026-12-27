@@ -521,8 +521,6 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d3977ae664ab6eea015be3024379c83c6a3580f67d51be6884f1992bf683ba"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -1256,8 +1254,6 @@ checksum = "413dc975c7a3d0e6da0b146cd0387e3d389cceab0fc48328bfa716c7f2ae1b1e"
 [[package]]
 name = "rten-gemm"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8efc07c654d4b3f8d81e2efd8b13aea7475568395289e5bb35393411aa6a451e"
 dependencies = [
  "rayon",
  "rten-base",
@@ -1731,6 +1727,7 @@ dependencies = [
  "ocrs",
  "rayon",
  "rten",
+ "rten-gemm",
  "rten-imageproc",
  "rten-tensor",
  "ucx-fuentes",

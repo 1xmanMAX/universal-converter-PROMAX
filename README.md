@@ -187,7 +187,8 @@ crates/
   ucx-cad        DWG y DXF: lectura, hojas vectoriales, visor HTML, DXF
   ucx-legado     DOC, PPT, ODT/ODS/ODP, RTF, HTML y Markdown a OOXML
   ucx-ffi        ABI en C, JNI para Android
-vendor/          motores de PixPin (oficina, hojas, lector-project, lector-cad, lector-pdf, lector-ecw) y hayro-font parcheado
+vendor/          motores de PixPin (oficina, hojas, lector-project, lector-cad, lector-pdf, lector-ecw) y hayro-font, hayro y rten-gemm
+                 parcheados (ver los comentarios de `[patch.crates-io]` en Cargo.toml)
 app/             la app Tauri 2
 bindings/        envoltorios Kotlin y Swift
 pruebas/         generadores de documentos de prueba y comparador visual
@@ -225,7 +226,7 @@ Los modelos de `ocrs` (CC-BY-SA 4.0, 12 MB) no van en el repositorio: `tools/ocr
 
 ## Licencia
 
-MIT. Incluye código de PixPin (MIT), hayro-font (MIT/Apache-2.0) y las letras Carlito, Caladea y
+MIT. Incluye código de PixPin (MIT), hayro-font, hayro y rten-gemm (MIT/Apache-2.0) y las letras Carlito, Caladea y
 Liberation (SIL OFL 1.1, ver `assets/fuentes/LICENCIA-*`), las letras SHX Hershey de PixPin y
 `acadrust` (MPL-2.0) para leer DWG, y `lector-project` y `lector-cad` de PinDesk (propietarios, del mismo
 autor, ver `vendor/lector-*/LICENSE`); los modelos de OCR (CC-BY-SA 4.0) se descargan aparte. MPXJ (LGPL-2.1) no se incluye: se

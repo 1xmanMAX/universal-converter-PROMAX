@@ -76,6 +76,12 @@ opt-level = 2
 # Type1 y estándar), para conservar familia, negrita y cursiva al leer un PDF.
 [patch.crates-io]
 hayro-font = { path = "vendor/hayro-font" }
+# hayro con un parche: `render_filtered` pinta solo algunas de las operaciones de la página (lo
+# que no se puede llevar a Word como dibujo: degradados, tramas, máscaras) para sacarlas como imagen.
+hayro = { path = "vendor/hayro" }
+# rten-gemm con un parche: al preparar una convolución copia de golpe los píxeles seguidos en vez de
+# uno a uno (el OCR tarda bastante menos).
+rten-gemm = { path = "vendor/rten-gemm" }
 
 [profile.dev]
 debug = "line-tables-only"
