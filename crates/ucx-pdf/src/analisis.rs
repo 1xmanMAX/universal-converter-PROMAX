@@ -2210,7 +2210,11 @@ fn es_tabular(b: &Banda) -> bool {
         let ancho = c.1 - c.0;
         let rs: Vec<&Renglon> = b.bloques.iter().flat_map(|bl| bl.renglones.iter()).filter(|r| col_de(r.caja.x) == i).collect();
         let llenos = rs.iter().filter(|r| r.caja.derecha() > c.1 - ancho * 0.15).count();
-        if ancho > 100.0 && rs.len() >= 2 && llenos * 2 >= rs.len() {
+        // (Una ecuación de varias alturas suelta docenas de trocitos en su columna, que siguen sin
+        // hacerla tabular: mandan sus renglones largos.)
+        let largos = rs.iter().filter(|r| r.caja.ancho > 0.6 * ancho).count();
+        let prosa = largos >= 10 && llenos * 10 >= largos * 7;
+        if ancho > 100.0 && rs.len() >= 2 && (llenos * 2 >= rs.len() || prosa) {
             llenas += 1;
         }
         larga |= rs.len() >= 12 && llenos * 10 >= rs.len() * 6;
@@ -2343,7 +2347,9 @@ fn parrafos_ltr(b: &BloqueTexto, col: (f32, f32), rtl: bool) -> Vec<Parrafo> {
             let corto = p.caja.derecha() + ancho_primera_palabra(r, rtl) + 0.25 * tam < der_b - 1.0;
             let sangrado = r.caja.x > izq_b + 0.8 * tam && (i + 1 >= rs.len() || (rs[i + 1].caja.x - izq_b).abs() < 2.0);
             let lista = !rtl && rotulo_de_lista(&r.texto()).is_some();
-            hueco || cambia_letra || lista || sangrado && corto || corto && (r.caja.x - izq_b).abs() < 2.0 && rotulo_de_lista(&p.texto()).is_none() && (p.caja.x - izq_b).abs() < 2.0
+            // Una entrada de un índice («Título ........ 12») acaba en su número de página.
+            let entrada = !rtl && ucx_modelo::puntos_de_guia(&p.texto()).is_some();
+            hueco || cambia_letra || lista || entrada || sangrado && corto || corto && (r.caja.x - izq_b).abs() < 2.0 && rotulo_de_lista(&p.texto()).is_none() && (p.caja.x - izq_b).abs() < 2.0
         };
         if nuevo {
             grupos.push(Vec::new());
@@ -2743,6 +2749,8 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
                     }
                 }
             }
+            // (Una foto con cuadros de color encima, no debajo.)
+            en_orden_de_pintura(&mut els, &p.elementos);
             for &i in &f.rotulos {
                 fuera.4[i] = true;
                 els.push(Elemento::Texto(r.textos[i].clone()));
@@ -3069,6 +3077,9 @@ fn analizar_hoja_recta(p: &Pagina, cuerpo: f32) -> HojaFlujo {
             resto.push(Elemento::Rect { rect: rc, relleno: Some(Relleno::Solido(c)), borde: None });
         }
     }
+    // (Los fondos y los dibujos, en el orden en que se pintaron: una banda de color bajo un mapa
+    // no debe acabar encima.)
+    en_orden_de_pintura(&mut resto, &p.elementos);
     for s in segs.iter().filter(|s| !en_alguna_tabla(s, &franjas)) {
         let (desde, hasta) = if s.h { ((s.a, s.pos), (s.b, s.pos)) } else { ((s.pos, s.a), (s.pos, s.b)) };
         resto.push(Elemento::Linea { desde, hasta, trazo: ucx_modelo::Trazo::solido(s.color, s.grosor) });
@@ -3310,6 +3321,39 @@ fn caja_elemento(e: &Elemento) -> Rect {
 }
 
 /// Junta lo vectorial que está cerca en dibujos (un logotipo, un diagrama).
+/// Ordena unos elementos de la hoja (ya trasladados) como se pintaron en ella.
+fn en_orden_de_pintura(els: &mut [Elemento], hoja: &[Elemento]) {
+    if els.len() < 2 || !els.iter().any(|e| matches!(e, Elemento::Rect { .. } | Elemento::Imagen { .. })) {
+        return;
+    }
+    let clave = |e: &Elemento, dx: f32, dy: f32| {
+        let c = caja_elemento(e);
+        let k = |v: f32| (v * 20.0).round() as i64;
+        (std::mem::discriminant(e), k(c.x + dx), k(c.y + dy), k(c.ancho), k(c.alto))
+    };
+    type Lugares = std::collections::HashMap<(std::mem::Discriminant<Elemento>, i64, i64, i64, i64), usize>;
+    fn ver(els: &[Elemento], dx: f32, dy: f32, n: &mut usize, poner: &mut impl FnMut(&Elemento, f32, f32, usize)) {
+        for e in els {
+            *n += 1;
+            poner(e, dx, dy, *n);
+            match e {
+                Elemento::Grupo { transformada: m, elementos, .. } => ver(elementos, dx + m[4], dy + m[5], n, poner),
+                Elemento::Efecto { elementos, .. } => ver(elementos, dx, dy, n, poner),
+                _ => {}
+            }
+        }
+    }
+    let mut lugares = Lugares::new();
+    ver(hoja, 0.0, 0.0, &mut 0, &mut |e, dx, dy, n| {
+        lugares.entry(clave(e, dx, dy)).or_insert(n);
+    });
+    // Lo que no se encuentra (los bordes, sacados de rectángulos y caminos) queda encima.
+    let mut orden: Vec<(usize, usize)> = els.iter().enumerate().map(|(i, e)| (lugares.get(&clave(e, 0.0, 0.0)).copied().unwrap_or(usize::MAX), i)).collect();
+    orden.sort();
+    let copia: Vec<Elemento> = orden.iter().map(|&(_, i)| els[i].clone()).collect();
+    els.clone_from_slice(&copia);
+}
+
 fn agrupar_dibujos(els: Vec<Elemento>) -> Vec<Dibujo> {
     let caja_de = caja_elemento;
     let mut ds: Vec<Dibujo> = Vec::new();
@@ -3448,6 +3492,37 @@ mod pruebas {
         assert_eq!((tablas[0].filas(), tablas[0].cols()), (3, 3));
         assert_eq!(tablas[0].celda(0, 1).unwrap().texto(), "Precio");
         assert_eq!(tablas[0].celda(1, 2).unwrap().texto(), "12,50");
+    }
+
+    #[test]
+    fn una_ecuacion_en_trozos_no_hace_tabla_de_dos_columnas() {
+        // Dos columnas de prosa; en la de la izquierda, arriba, una ecuación en trocitos.
+        let mut p = Pagina { ancho: 612.0, alto: 792.0, ..Default::default() };
+        let mut renglon = |x: f32, y: f32| p.elementos.push(texto(x, y, "texto corrido que llena el renglón de su columna", 10.0));
+        for i in 0..40 {
+            renglon(320.0, 100.0 + 12.0 * i as f32);
+        }
+        for i in 14..40 {
+            renglon(60.0, 100.0 + 12.0 * i as f32);
+        }
+        for i in 0..13 {
+            for k in 0..4 {
+                p.elementos.push(texto(70.0 + 30.0 * k as f32, 100.0 + 12.0 * i as f32 + 3.0 * k as f32, "x+", 7.0));
+            }
+        }
+        let d = analizar(&hojas_de(p));
+        assert!(tablas_de(&d).is_empty());
+        assert!(d.hojas[0].franjas.iter().any(|f| f.columnas.len() == 2));
+    }
+
+    #[test]
+    fn los_dibujos_y_fondos_van_en_el_orden_en_que_se_pintaron() {
+        let banda = Elemento::Rect { rect: Rect::nuevo(50.0, 300.0, 400.0, 200.0), relleno: Some(Relleno::Solido(Color { r: 200, g: 180, b: 130, a: 255 })), borde: None };
+        let mapa = curva(100.0, 350.0, 12, 10.0);
+        let hoja = vec![banda.clone(), mapa.clone()];
+        let mut els = vec![mapa, banda];
+        en_orden_de_pintura(&mut els, &hoja);
+        assert!(matches!(els[0], Elemento::Rect { .. }) && matches!(els[1], Elemento::Trayecto { .. }));
     }
 
     #[test]

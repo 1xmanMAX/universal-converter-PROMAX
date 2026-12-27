@@ -26,6 +26,53 @@ fn contenido(f: &Formula, tam: f32, en_linea: bool) -> String {
     let mut o = String::new();
     let rpr = format!(r#"<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/><w:sz w:val="{0}"/><w:szCs w:val="{0}"/></w:rPr>"#, (tam * 2.0).round().max(2.0) as i32);
     escribir(f, &rpr, en_linea, &mut o);
+    signos_en_el_borde(&o)
+}
+
+const RECTO: &str = r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#;
+const NORMAL: &str = "<m:rPr><m:nor/></m:rPr>";
+
+/// LibreOffice exige dos lados a `=`, `<`, `>`, `/` y (detrás) `+`: si la fórmula, o una de sus
+/// partes, empieza o acaba en uno («= 64», «x +»), pinta un «¿» donde falta el otro. En ese sitio
+/// van como texto normal, que en Word se ve igual.
+fn signos_en_el_borde(xml: &str) -> String {
+    let abre = ["<m:e>", "<m:num>", "<m:den>", "<m:sub>", "<m:sup>", "<m:deg>"];
+    let cierra = ["</m:e>", "</m:num>", "</m:den>", "</m:sub>", "</m:sup>", "</m:deg>"];
+    let mut o = String::with_capacity(xml.len() + 64);
+    let mut resto = xml;
+    while let Some(i) = resto.find("<m:r>") {
+        o.push_str(&resto[..i]);
+        let fin = resto[i..].find("</m:r>").map_or(resto.len(), |j| i + j + "</m:r>".len());
+        let run = &resto[i..fin];
+        resto = &resto[fin..];
+        let partes = run.strip_prefix("<m:r>").and_then(|x| x.strip_prefix(RECTO)).and_then(|x| x.strip_suffix("</m:t></m:r>")).and_then(|x| x.split_once(r#"<m:t xml:space="preserve">"#));
+        let Some((rpr, texto)) = partes else {
+            o.push_str(run);
+            continue;
+        };
+        let mut texto = texto;
+        let mut trozo = |mpr: &str, t: &str| {
+            if !t.is_empty() {
+                let _ = write!(o, r#"<m:r>{mpr}{rpr}<m:t xml:space="preserve">{t}</m:t></m:r>"#);
+            }
+        };
+        let previo = &xml[..xml.len() - resto.len() - run.len()];
+        if previo.is_empty() || abre.iter().any(|a| previo.ends_with(a)) {
+            if let Some(g) = ["=", "&lt;", "&gt;", "/"].into_iter().find(|g| texto.starts_with(g)) {
+                trozo(NORMAL, g);
+                texto = &texto[g.len()..];
+            }
+        }
+        let ultimo = resto.is_empty() || cierra.iter().any(|c| resto.starts_with(c));
+        match ["=", "&lt;", "&gt;", "/", "+"].into_iter().find(|g| ultimo && texto.ends_with(g)) {
+            Some(g) => {
+                trozo(RECTO, &texto[..texto.len() - g.len()]);
+                trozo(NORMAL, g);
+            }
+            None => trozo(RECTO, texto),
+        }
+    }
+    o.push_str(resto);
     o
 }
 
@@ -173,17 +220,21 @@ fn run(s: &str, italica: bool, rpr: &str, o: &mut String) {
     // Word y en LibreOffice); los signos, números y letras sueltas, recto matemático (`m:sty p`).
     let mut trozos: Vec<(bool, String)> = Vec::new();
     for c in s.chars() {
-        let normal = c.is_alphabetic() || c == ' ';
+        // La barra, como signo matemático: LibreOffice lee `|` como «o» y pinta «∨» (P(y∨x)).
+        let c = if c == '|' { '∣' } else { c };
+        // (Y los de su lenguaje de fórmulas, como texto: `a&b` saldría «a∧b», y `#` o `_`, nada.)
+        let literal = matches!(c, '&' | '#' | '\\' | '_' | '^' | '"' | '~');
+        let normal = c.is_alphabetic() || c == ' ' || literal;
         match trozos.last_mut() {
             Some((n, t)) if *n == normal => t.push(c),
             _ => trozos.push((normal, c.to_string())),
         }
     }
     for (normal, t) in trozos {
-        let mpr = if normal && (t.chars().filter(|c| c.is_alphabetic()).count() > 1 || t.trim().is_empty()) {
-            "<m:rPr><m:nor/></m:rPr>"
+        let mpr = if normal && (t.chars().filter(|c| c.is_alphabetic()).count() > 1 || t.trim().is_empty() || t.chars().any(|c| !c.is_alphabetic() && c != ' ')) {
+            NORMAL
         } else {
-            r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#
+            RECTO
         };
         let _ = write!(o, r#"<m:r>{mpr}{rpr}<m:t xml:space="preserve">{}</m:t></m:r>"#, esc(&t));
     }
@@ -214,6 +265,19 @@ mod pruebas {
         for etq in ["m:d", "m:f", "m:e", "m:r", "m:rad", "m:sSub", "m:sSup", "m:num", "m:den"] {
             assert_eq!(x.matches(&format!("<{etq}>")).count() + x.matches(&format!("<{etq} ")).count(), x.matches(&format!("</{etq}>")).count(), "{etq}");
         }
+    }
+
+    #[test]
+    fn los_signos_del_borde_van_como_texto() {
+        // «y = » y «|» sueltos: LibreOffice pintaría «y = ¿» y «∨».
+        let x = omml(&Formula::Fila(vec![Formula::variable("y"), Formula::texto_recto("=")]), 10.0);
+        assert!(x.ends_with(r#"<m:t xml:space="preserve">=</m:t></m:r>"#) && x.contains("<m:nor/>"), "{x}");
+        let x = omml(&Formula::Fila(vec![Formula::variable("y"), Formula::texto_recto("="), Formula::variable("x")]), 10.0);
+        assert!(!x.contains("<m:nor/>"), "{x}");
+        let x = omml(&Formula::texto_recto("=2"), 10.0);
+        assert!(x.contains(">=</m:t>") && x.contains(">2</m:t>"), "{x}");
+        let x = omml(&Formula::Fila(vec![Formula::variable("y"), Formula::texto_recto("|"), Formula::variable("x")]), 10.0);
+        assert!(x.contains('∣') && !x.contains('|'), "{x}");
     }
 
     #[test]

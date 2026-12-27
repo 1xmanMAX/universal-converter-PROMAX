@@ -18,6 +18,7 @@ licencia de cada uno, y `preparar_corpus.py` los descarga o genera.
 | `medir.py` | Convierte con ucx, renderiza con LibreOffice, calcula métricas, resume y compara ejecuciones. |
 | `palabras_perdidas.py` | Palabras del original que ni están en el texto del docx renderizado ni tienen tinta en su sitio (texto perdido de verdad), por documento. |
 | `lado_a_lado.py` | PNG con original y resultado, página a página, para mirar los defectos. |
+| `auditar_caracteres.py` | Compara glifo a glifo el carácter que lee ucx con pdfium y pdftotext: una línea por (fuente, código) en que discrepan. |
 | `resultados/` | Ejecuciones de referencia (JSON) que conviene guardar. |
 
 ## Uso

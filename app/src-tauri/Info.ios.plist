@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- La CLI de Tauri lo mezcla con el Info.plist del proyecto de Xcode generado (gen/apple). -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>es</string>
+  <key>CFBundleDisplayName</key>
+  <string>Convertidor</string>
+  <!-- Solo usa el cifrado de los propios PDF: sin trámite de exportación al subir a la App Store. -->
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <false/>
+  <!-- «Abrir en…» y «Compartir»: el sistema deja una copia en Documents/Inbox. -->
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <false/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Documento</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.adobe.pdf</string>
+        <string>org.openxmlformats.wordprocessingml.document</string>
+        <string>org.openxmlformats.spreadsheetml.sheet</string>
+        <string>org.openxmlformats.presentationml.presentation</string>
+        <string>com.microsoft.word.doc</string>
+        <string>com.microsoft.excel.xls</string>
+        <string>com.microsoft.powerpoint.ppt</string>
+        <string>org.oasis-open.opendocument.text</string>
+        <string>org.oasis-open.opendocument.spreadsheet</string>
+        <string>org.oasis-open.opendocument.presentation</string>
+        <string>org.idpf.epub-container</string>
+        <string>public.rtf</string>
+        <string>public.html</string>
+        <string>public.plain-text</string>
+        <string>public.comma-separated-values-text</string>
+        <string>net.daringfireball.markdown</string>
+        <string>public.image</string>
+        <string>com.forge.ucx.proyecto</string>
+        <string>com.forge.ucx.cad</string>
+      </array>
+    </dict>
+  </array>
+  <!-- iOS no conoce estos formatos: sin declararlos no ofrece la app para abrirlos. -->
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.forge.ucx.proyecto</string>
+      <key>UTTypeDescription</key>
+      <string>Proyecto (Microsoft Project, Primavera)</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>mpp</string><string>mpx</string><string>xer</string><string>bc3</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>com.forge.ucx.cad</string>
+      <key>UTTypeDescription</key>
+      <string>Plano CAD</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>dwg</string><string>dxf</string></array>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>

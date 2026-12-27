@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["integradas"]
-# Carlito, Caladea y Liberation dentro del binario (4 MB): miden como Calibri, Cambria, Arial,
+# Carlito, Caladea y Liberation dentro del binario (7 MB, con sus cursivas): miden como Calibri, Cambria, Arial,
 # Times New Roman y Courier New, así una conversión sale igual en cualquier sistema.
 integradas = []
 

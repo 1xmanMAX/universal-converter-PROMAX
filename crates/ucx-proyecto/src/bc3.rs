@@ -1162,7 +1162,7 @@ mod pruebas {
         assert!((expresion_valor("2*(a+b)", 3.0, 4.0, 0.0, 0.0).unwrap() - 14.0).abs() < 1e-9);
         assert!((expresion_valor("p*a^2", 2.0, 0.0, 0.0, 0.0).unwrap() - std::f64::consts::PI * 4.0).abs() < 1e-9);
         assert!((expresion_valor("SIN(90)", 0.0, 0.0, 0.0, 0.0).unwrap() - 1.0).abs() < 1e-9);
-        assert!((expresion_valor("ROUND(3.14159,2)", 0.0, 0.0, 0.0, 0.0).unwrap() - 3.14).abs() < 1e-9);
+        assert!((expresion_valor("ROUND(5.14159,2)", 0.0, 0.0, 0.0, 0.0).unwrap() - 5.14).abs() < 1e-9);
         assert_eq!(expresion_valor("muro norte", 1.0, 1.0, 1.0, 1.0), None);
     }
 
