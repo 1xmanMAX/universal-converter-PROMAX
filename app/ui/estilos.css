@@ -238,6 +238,9 @@ code { font-size: .9em; background: var(--superficie-2); padding: 1px 5px; borde
 .vista-cuerpo:has(.paginador) { flex-direction: column; }
 
 /* --- Android y iOS --- */
+/* En WKWebView el 100% de alto descuenta los márgenes del sistema y dejaba una franja abajo. */
+html.movil { height: auto; min-height: 100vh; background: var(--fondo); }
+.movil body { height: auto; min-height: 100vh; }
 /* Con menos de 16px, iOS amplía la página al tocar un campo. Y 44px es el tamaño mínimo táctil. */
 .movil .opcion input, .movil .opcion select { font-size: 16px; height: 44px; }
 .movil .boton-icono, .movil .archivo .quitar { width: 44px; height: 44px; }

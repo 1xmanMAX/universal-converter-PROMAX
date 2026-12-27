@@ -35,7 +35,8 @@ echo "iOS frente a macOS: $bien idénticos, $distintos distintos, $mal fallos"
 APP="$RAIZ/dist/UCX-simulador.app"
 if [ -d "$APP" ]; then
   xcrun simctl install "$ID" "$APP"
-  xcrun simctl launch "$ID" com.forge.ucx
+  # Con dos archivos, como si se abrieran desde fuera: la captura enseña si el motor los reconoce.
+  xcrun simctl launch "$ID" com.forge.ucx "$RAIZ/pruebas/corpus/fijos/tabla_densa.pdf" "$RAIZ/pruebas/archivos/informe.docx"
   sleep 12
   mkdir -p "$RAIZ/dist"
   xcrun simctl io "$ID" screenshot "$RAIZ/dist/captura-ios.png"

@@ -245,6 +245,16 @@ fn abierto(cola: State<'_, Abiertos>) -> Response {
     Response::new(sig.map(|(n, b)| empaquetar(&n, &b)).unwrap_or_default())
 }
 
+/// Los archivos que llegan como argumentos: «Abrir con…» en Windows y Linux.
+fn abrir_argumentos(cola: &Abiertos, args: impl Iterator<Item = std::ffi::OsString>) {
+    for ruta in args.map(std::path::PathBuf::from).filter(|r| r.is_file()) {
+        let nombre = ruta.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archivo".into());
+        if let Ok(b) = std::fs::read(&ruta) {
+            cola.0.lock().unwrap_or_else(|e| e.into_inner()).push_back((nombre, b));
+        }
+    }
+}
+
 /// Lee los archivos que manda el sistema, los pone en la cola y avisa a la interfaz.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn abrir_urls<R: Runtime>(app: &AppHandle<R>, urls: Vec<tauri::Url>) {
@@ -285,6 +295,11 @@ pub fn con_ordenes<R: Runtime>(b: tauri::Builder<R>) -> tauri::Builder<R> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     con_ordenes(tauri::Builder::default().plugin(tauri_plugin_fs::init()).plugin(tauri_plugin_dialog::init()))
+        .setup(|app| {
+            // Antes de que cargue la interfaz, que mira la cola al arrancar.
+            abrir_argumentos(&app.state::<Abiertos>(), std::env::args_os().skip(1));
+            Ok(())
+        })
         .build(tauri::generate_context!())
         .expect("no se pudo iniciar Universal Converter PROMAX")
         .run(|_app, _evento| {
@@ -424,6 +439,16 @@ mod pruebas_ipc {
         assert_eq!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()), super::empaquetar("año.pdf", b"%PDF"));
         assert_eq!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()), super::empaquetar("b.txt", b"hola"));
         assert!(crudo(invocar(&w, "abierto", InvokeBody::default(), &[]).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn archivos_de_los_argumentos() {
+        let cola = super::Abiertos::default();
+        super::abrir_argumentos(&cola, ["--opcion", INFORME, "/no/existe.pdf"].into_iter().map(Into::into));
+        let c = cola.0.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, "informe.docx");
+        assert!(c[0].1.starts_with(b"PK"));
     }
 
     #[test]
