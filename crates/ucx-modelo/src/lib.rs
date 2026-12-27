@@ -603,9 +603,9 @@ fn tex_delimitador(d: &str) -> &str {
 /// Un carácter en LaTeX: su orden si la tiene (`\alpha`, `\sum`, `\le`).
 pub fn tex_simbolo(c: char) -> Option<&'static str> {
     Some(match c {
-        'α' => "\\alpha", 'β' => "\\beta", 'γ' => "\\gamma", 'δ' => "\\delta", 'ε' => "\\epsilon", 'ϵ' => "\\epsilon", 'ζ' => "\\zeta",
+        'α' => "\\alpha", 'β' => "\\beta", 'γ' => "\\gamma", 'δ' => "\\delta", 'ε' => "\\varepsilon", 'ϵ' => "\\epsilon", 'ζ' => "\\zeta",
         'η' => "\\eta", 'θ' => "\\theta", 'ι' => "\\iota", 'κ' => "\\kappa", 'λ' => "\\lambda", 'μ' => "\\mu", 'ν' => "\\nu",
-        'ξ' => "\\xi", 'π' => "\\pi", 'ρ' => "\\rho", 'σ' => "\\sigma", 'τ' => "\\tau", 'υ' => "\\upsilon", 'φ' => "\\phi",
+        'ξ' => "\\xi", 'π' => "\\pi", 'ρ' => "\\rho", 'σ' => "\\sigma", 'τ' => "\\tau", 'υ' => "\\upsilon", 'φ' => "\\varphi",
         'ϕ' => "\\phi", 'χ' => "\\chi", 'ψ' => "\\psi", 'ω' => "\\omega", 'Γ' => "\\Gamma", 'Δ' => "\\Delta", 'Θ' => "\\Theta",
         'Λ' => "\\Lambda", 'Ξ' => "\\Xi", 'Π' => "\\Pi", 'Σ' => "\\Sigma", 'Φ' => "\\Phi", 'Ψ' => "\\Psi", 'Ω' => "\\Omega",
         '∑' => "\\sum", '∏' => "\\prod", '∫' => "\\int", '∮' => "\\oint", '⋃' => "\\bigcup", '⋂' => "\\bigcap",
@@ -619,6 +619,43 @@ pub fn tex_simbolo(c: char) -> Option<&'static str> {
         '{' => "\\{", '}' => "\\}", '%' => "\\%", '#' => "\\#", '&' => "\\&", '$' => "\\$", '_' => "\\_",
         _ => return None,
     })
+}
+
+/// Los puntos de guía de una entrada de índice («Título ........ 12»): dónde empiezan y dónde
+/// acaban en el texto (en bytes; el título queda antes y el número de página, después).
+pub fn puntos_de_guia(s: &str) -> Option<(usize, usize)> {
+    let t = s.trim_end();
+    let pagina = t.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '–'))).map_or(0, |i| i + t[i..].chars().next().map_or(1, char::len_utf8));
+    let n = t[pagina..].chars().count();
+    let titulo = t[..pagina].trim_end_matches(['.', '…', '·', ' ', '\t']);
+    let guia = &t[titulo.len()..pagina];
+    let puntos: usize = guia.chars().map(|c| match c { '.' | '·' => 1, '…' => 3, _ => 0 }).sum();
+    let valido = (1..=8).contains(&n) && puntos >= 5 && titulo.chars().any(char::is_alphabetic);
+    // (El espacio que sigue al título se queda con él.)
+    valido.then_some((titulo.len(), pagina))
+}
+
+/// Una letra de pizarra, caligráfica o gótica: su orden de LaTeX (abierta) y la letra.
+fn letra_matematica(c: char) -> Option<(&'static str, char)> {
+    let suelta = |s: &str, l: &str| s.chars().position(|x| x == c).and_then(|i| l.chars().nth(i));
+    if let Some(l) = suelta("ℂℍℕℙℚℝℤ", "CHNPQRZ") {
+        return Some(("\\mathbb{", l));
+    }
+    if let Some(l) = suelta("ℬℰℱℋℐℒℳℛ", "BEFHILMR") {
+        return Some(("\\mathcal{", l));
+    }
+    if let Some(l) = suelta("ℭℌℑℜℨ", "CHIRZ") {
+        return Some(("\\mathfrak{", l));
+    }
+    let n = c as u32;
+    let (orden, ini) = match n {
+        0x1D49C..=0x1D4CF => ("\\mathcal{", 0x1D49C),
+        0x1D504..=0x1D537 => ("\\mathfrak{", 0x1D504),
+        0x1D538..=0x1D56B => ("\\mathbb{", 0x1D538),
+        _ => return None,
+    };
+    let k = (n - ini) as u8;
+    Some((orden, if k < 26 { b'A' + k } else { b'a' + k - 26 } as char))
 }
 
 fn tex_texto(s: &str, italica: bool, o: &mut String) {
@@ -648,6 +685,12 @@ fn tex_texto(s: &str, italica: bool, o: &mut String) {
             let n = c as u32 - 0x1D400;
             let l = if n < 26 { (b'A' + n as u8) as char } else { (b'a' + (n - 26) as u8) as char };
             o.push_str("\\mathbf{");
+            o.push(l);
+            o.push('}');
+            continue;
+        }
+        if let Some((orden, l)) = letra_matematica(c) {
+            o.push_str(orden);
             o.push(l);
             o.push('}');
             continue;

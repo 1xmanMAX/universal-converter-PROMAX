@@ -17,6 +17,7 @@ licencia de cada uno, y `preparar_corpus.py` los descarga o genera.
 | `generar_sinteticos.py` | PDF de estructura conocida: ReportLab (`sint_*`), Word/Excel/PowerPoint → LibreOffice (`lo_*`), HTML → Chrome (`cr_*`). |
 | `medir.py` | Convierte con ucx, renderiza con LibreOffice, calcula métricas, resume y compara ejecuciones. |
 | `lado_a_lado.py` | PNG con original y resultado, página a página, para mirar los defectos. |
+| `auditar_caracteres.py` | Compara glifo a glifo el carácter que lee ucx con pdfium y pdftotext: una línea por (fuente, código) en que discrepan. |
 | `resultados/` | Ejecuciones de referencia (JSON) que conviene guardar. |
 
 ## Uso

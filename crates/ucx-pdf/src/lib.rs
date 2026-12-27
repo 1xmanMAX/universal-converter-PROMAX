@@ -13,6 +13,7 @@ pub mod consenso;
 pub mod escribir;
 pub mod formulas;
 pub mod leer;
+pub mod perfil;
 pub mod rasterizar;
 
 pub use escribir::hojas_a_pdf;
