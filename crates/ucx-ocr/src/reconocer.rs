@@ -92,12 +92,32 @@ pub struct PaginaOcr {
     pub angulo: f32,
     /// La imagen enderezada (`None` si no hizo falta girarla: vale la original).
     pub enderezada: Option<GrayImage>,
+    /// Cuartos de vuelta (en el sentido del reloj) que hubo que dar a la imagen para que el texto
+    /// quedara derecho: 1 y 3, una página escaneada de lado; 2, boca abajo. `enderezada` ya los
+    /// lleva dados (con 1 y 3 su ancho es el alto de la original).
+    pub cuartos: u8,
 }
 
 impl PaginaOcr {
     /// Lleva las cajas del marco enderezado al de la imagen original (solo se mueven los centros
     /// de las cajas: el texto de cada renglón sigue horizontal).
     pub fn al_marco_original(mut self, ancho: u32, alto: u32) -> Vec<LineaOcr> {
+        if self.cuartos % 4 != 0 {
+            let cuartos = std::mem::take(&mut self.cuartos) % 4;
+            let (aw, ah) = if cuartos % 2 == 1 { (alto, ancho) } else { (ancho, alto) };
+            let mut lineas = self.al_marco_original(aw, ah);
+            for l in &mut lineas {
+                let (x, y) = (l.caja.x + l.caja.ancho / 2.0, l.caja.y + l.caja.alto / 2.0);
+                let (w, h) = (ancho as f32, alto as f32);
+                let (ox, oy) = match cuartos {
+                    1 => (y, h - x),
+                    2 => (w - x, h - y),
+                    _ => (w - y, x),
+                };
+                desplazar(l, ox - x, oy - y);
+            }
+            return lineas;
+        }
         if self.angulo == 0.0 || self.enderezada.is_none() {
             return self.lineas;
         }
@@ -132,22 +152,40 @@ const GIRO_MINIMO: f32 = 0.2;
 
 /// Reconoce una página y la devuelve en su marco enderezado (ver [`PaginaOcr`]).
 pub fn reconocer_pagina(img: &GrayImage, idioma: bool) -> Result<PaginaOcr, String> {
-    reconocer_pagina_ruido(img, idioma, CONFIANZA_RUIDO)
+    reconocer_orientando(img, idioma, CONFIANZA_RUIDO, true)
 }
 
 /// Como [`reconocer_pagina`], descartando como ruido los renglones con menos confianza que `ruido`
 /// (para releer un recorte pequeño donde se sabe que hay algo: una cifra suelta da poca confianza).
 pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) -> Result<PaginaOcr, String> {
+    reconocer_orientando(img, idioma, ruido, false)
+}
+
+/// Lo que hace [`reconocer_pagina`]; con `orientar`, una página escaneada de lado o boca abajo se
+/// pone derecha antes de leerla (ver [`PaginaOcr::cuartos`]).
+fn reconocer_orientando(img: &GrayImage, idioma: bool, ruido: f32, orientar: bool) -> Result<PaginaOcr, String> {
     let m = motor()?;
     let (w, h) = img.dimensions();
     if w < 8 || h < 8 {
-        return Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None });
+        return Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None, cuartos: 0 });
     }
     // 1. Sonda: una imagen grande se mide ya reducida a la mitad (detectar cuesta en proporción a
     //    los píxeles). De ella salen la altura de las palabras (la escala) y el giro.
     let f_sonda = if w.max(h) > 2000 { 0.5 } else { 1.0 };
     let sonda: std::borrow::Cow<GrayImage> = if f_sonda < 1.0 { std::borrow::Cow::Owned(redimensionar(img, f_sonda)) } else { std::borrow::Cow::Borrowed(img) };
     let (palabras, renglones) = detectar(m, &sonda)?;
+    if orientar {
+        let cuartos = orientacion(m, &sonda, &palabras, &renglones)?;
+        if cuartos != 0 {
+            depurar(|| format!("página girada: {cuartos} cuartos de vuelta"));
+            drop(sonda);
+            let derecha = girar_cuartos(img, cuartos);
+            let mut p = reconocer_orientando(&derecha, idioma, ruido, false)?;
+            p.cuartos = cuartos;
+            p.enderezada.get_or_insert(derecha);
+            return Ok(p);
+        }
+    }
     let escala = escala_lectura(&palabras, f_sonda);
     // 2. El giro: la página entera se endereza (a su resolución) y todo sigue en ese marco, así
     //    las celdas de una fila de tabla y las columnas quedan alineadas de verdad.
@@ -157,15 +195,327 @@ pub(crate) fn reconocer_pagina_ruido(img: &GrayImage, idioma: bool, ruido: f32) 
     let (palabras, renglones, actual) = if enderezada.is_none() && escala == f_sonda {
         (palabras, renglones, sonda)
     } else {
+        // El detector siempre mira la imagen reducida a su entrada fija (800×600): si la página no
+        // se ha girado y es mayor que eso a las dos escalas, volver a detectar daría lo mismo.
+        let reutilizar = enderezada.is_none() && [f_sonda, escala].iter().all(|f| w as f32 * f >= ENTRADA_DETECTOR.0 && h as f32 * f >= ENTRADA_DETECTOR.1);
+        drop(sonda);
         let actual: std::borrow::Cow<GrayImage> = if escala == 1.0 { std::borrow::Cow::Borrowed(base) } else { std::borrow::Cow::Owned(redimensionar(base, escala)) };
-        let (p, r) = detectar(m, &actual)?;
-        (p, r, actual)
+        if reutilizar {
+            let p = reescalar(&palabras, escala / f_sonda);
+            let r = ocrs_renglones(m, &p.iter().map(|p| p.rect).collect::<Vec<_>>());
+            (p, r, actual)
+        } else {
+            let (p, r) = detectar(m, &actual)?;
+            (p, r, actual)
+        }
     };
+    let (renglones, canales) = partir_en_canales(partir_saltos(renglones));
     let lineas = leer(m, &actual, &palabras, &renglones, 0.0, (0.0, 0.0))?;
     drop(actual);
     let girada = enderezada.is_some();
-    let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(img), escala, if girada { angulo } else { 0.0 }, idioma, ruido);
-    Ok(PaginaOcr { lineas, angulo: if girada { angulo } else { 0.0 }, enderezada })
+    let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(img), escala, if girada { angulo } else { 0.0 }, idioma, ruido, &canales);
+    Ok(PaginaOcr { lineas, angulo: if girada { angulo } else { 0.0 }, enderezada, cuartos: 0 })
+}
+
+/// Una imagen girada `cuartos` cuartos de vuelta en el sentido del reloj.
+pub fn girar_cuartos<P: image::Pixel + 'static>(img: &image::ImageBuffer<P, Vec<P::Subpixel>>, cuartos: u8) -> image::ImageBuffer<P, Vec<P::Subpixel>> {
+    match cuartos % 4 {
+        1 => image::imageops::rotate90(img),
+        2 => image::imageops::rotate180(img),
+        3 => image::imageops::rotate270(img),
+        _ => img.clone(),
+    }
+}
+
+/// Los cuartos de vuelta que hay que dar a la página para que el texto quede derecho.
+///
+/// De lado o no: las palabras detectadas son más altas que anchas. Derecha o boca abajo: en las
+/// letras latinas sobresale mucha más tinta por arriba (mayúsculas, b, d, h, l, t, tildes) que por
+/// abajo (g, p, q, y); si eso no lo deja claro, se leen unos pocos renglones de las dos maneras y
+/// gana la que da palabras.
+fn orientacion(m: &OcrEngine, sonda: &GrayImage, palabras: &[Detectada], renglones: &Renglones) -> Result<u8, String> {
+    let (mut horizontales, mut verticales) = (0usize, 0usize);
+    for p in palabras.iter().filter(|p| p.prob > 0.4) {
+        let c = caja_de(&p.rect);
+        let (w, h) = (c.x1 - c.x0, c.y1 - c.y0);
+        if w > h * 1.8 {
+            horizontales += 1;
+        } else if h > w * 1.8 {
+            verticales += 1;
+        }
+    }
+    let de_lado = verticales >= 12 && verticales > horizontales * 3;
+    if !de_lado && horizontales < 12 {
+        return Ok(0);
+    }
+    if !de_lado {
+        return Ok(if boca_abajo(m, sonda, palabras, renglones)? { 2 } else { 0 });
+    }
+    let girada = girar_cuartos(sonda, 1);
+    let (p, r) = detectar(m, &girada)?;
+    Ok(if boca_abajo(m, &girada, &p, &r)? { 3 } else { 1 })
+}
+
+/// `true` si los renglones (horizontales) de `img` están boca abajo. Ver [`orientacion`].
+fn boca_abajo(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Renglones) -> Result<bool, String> {
+    let (arriba, abajo) = tinta_que_sobresale(img, palabras);
+    depurar(|| format!("tinta que sobresale: {arriba} por arriba, {abajo} por abajo"));
+    if arriba as f32 > abajo as f32 * 1.4 {
+        return Ok(false);
+    }
+    // Unos renglones ni cortos ni larguísimos, repartidos por la página.
+    let ancho = |r: &Vec<RotatedRect>| r.iter().map(|w| w.width().max(w.height())).sum::<f32>();
+    let mut cuales: Vec<&Vec<RotatedRect>> = renglones.iter().filter(|r| (3..=14).contains(&r.len())).collect();
+    cuales.sort_by(|a, b| ancho(b).total_cmp(&ancho(a)));
+    cuales.truncate(cuales.len().div_ceil(2));
+    let paso = cuales.len().div_ceil(6).max(1);
+    let elegidos: Renglones = cuales.into_iter().step_by(paso).cloned().collect();
+    if elegidos.is_empty() {
+        return Ok(false);
+    }
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let al_reves: Renglones = elegidos
+        .iter()
+        .map(|r| {
+            r.iter()
+                .rev()
+                .map(|p| {
+                    let c = p.center();
+                    RotatedRect::new(rten_imageproc::Point::from_yx(h - c.y, w - c.x), p.up_axis(), p.width(), p.height())
+                })
+                .collect()
+        })
+        .collect();
+    let nota = |img: &GrayImage, r: &Renglones| -> Result<f32, String> {
+        let textos = reconocer_renglones(m, img, r)?;
+        Ok(textos.iter().flatten().map(|t| crate::espanol::legibilidad(&t.to_string())).sum())
+    };
+    let (derecho, reves) = (nota(img, &elegidos)?, nota(&girar_cuartos(img, 2), &al_reves)?);
+    depurar(|| format!("legibilidad: {derecho:.1} como está, {reves:.1} boca abajo"));
+    Ok(reves > derecho * 1.5 + 5.0)
+}
+
+/// La tinta (en píxeles) que sobresale por arriba y por abajo de la franja de las minúsculas en
+/// las palabras detectadas.
+fn tinta_que_sobresale(img: &GrayImage, palabras: &[Detectada]) -> (u64, u64) {
+    let (w, h) = img.dimensions();
+    let (mut arriba, mut abajo) = (0u64, 0u64);
+    let buenas = palabras.iter().filter(|p| p.prob > 0.4).map(|p| caja_de(&p.rect)).filter(|c| c.x1 - c.x0 > (c.y1 - c.y0) * 1.8 && c.y1 - c.y0 >= 6.0);
+    for c in buenas.take(400) {
+        let m = (c.y1 - c.y0) * 0.25;
+        let (x0, x1) = (c.x0.max(0.0) as u32, (c.x1.ceil().max(0.0) as u32).min(w));
+        let (y0, y1) = ((c.y0 - m).max(0.0) as u32, ((c.y1 + m).ceil().max(0.0) as u32).min(h));
+        if x1 <= x0 + 4 || y1 <= y0 + 6 {
+            continue;
+        }
+        let px = |x: u32, y: u32| img.get_pixel(x, y).0[0];
+        let (mut min, mut max) = (255u8, 0u8);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                min = min.min(px(x, y));
+                max = max.max(px(x, y));
+            }
+        }
+        if max < min.saturating_add(60) {
+            continue;
+        }
+        let u = (min as u16 + max as u16) / 2;
+        let perfil: Vec<u32> = (y0..y1).map(|y| (x0..x1).filter(|&x| (px(x, y) as u16) < u).count() as u32).collect();
+        let pico = *perfil.iter().max().unwrap_or(&0);
+        let Some(i) = perfil.iter().position(|&n| n == pico) else { continue };
+        let denso = (pico as f32 * 0.4) as u32;
+        let (mut a, mut b) = (i, i);
+        while a > 0 && perfil[a - 1] >= denso {
+            a -= 1;
+        }
+        while b + 1 < perfil.len() && perfil[b + 1] >= denso {
+            b += 1;
+        }
+        // Hasta el primer renglón de píxeles vacío (lo de más allá es de otro renglón).
+        let suma = |v: &mut dyn Iterator<Item = &u32>| v.take_while(|&&n| n > 0).map(|&n| n as u64).sum::<u64>();
+        arriba += suma(&mut perfil[..a].iter().rev());
+        abajo += suma(&mut perfil[b + 1..].iter());
+    }
+    (arriba, abajo)
+}
+
+/// Ancho y alto de la entrada fija del detector.
+const ENTRADA_DETECTOR: (f32, f32) = (600.0, 800.0);
+/// Lo que se amplía por cada lado la caja que da el detector (igual que `ocrs`), y el área mínima.
+const AMPLIACION: f32 = 3.0;
+const AREA_MINIMA: f32 = 100.0;
+
+/// Las palabras detectadas en una imagen, en el marco de la misma imagen a `f` veces su tamaño (la
+/// ampliación de las cajas es siempre la misma en píxeles).
+fn reescalar(palabras: &[Detectada], f: f32) -> Vec<Detectada> {
+    palabras
+        .iter()
+        .map(|p| {
+            let c = p.rect.center();
+            let lado = |l: f32| ((l - 2.0 * AMPLIACION) * f).max(1.0) + 2.0 * AMPLIACION;
+            let rect = RotatedRect::new(rten_imageproc::Point::from_yx(c.y * f, c.x * f), p.rect.up_axis(), lado(p.rect.width()), lado(p.rect.height()));
+            Detectada { rect, prob: p.prob }
+        })
+        .filter(|p| p.rect.area() >= AREA_MINIMA)
+        .collect()
+}
+
+/// Una franja vertical de papel entre dos columnas de texto, en píxeles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Canal {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+}
+
+/// Los canales entre columnas: franjas verticales sin ninguna palabra, de al menos 1,2 veces la
+/// altura de las palabras (los «ríos» de un texto en una columna son más estrechos) y seguidas
+/// durante cinco renglones o más, con texto de verdad (no una
+/// numeración ni unas viñetas) a los dos lados. `ocrs` solo separa columnas si el canal es ancho;
+/// con uno estrecho junta en un renglón los de las dos columnas.
+fn canales(renglones: &[Vec<Caja>]) -> Vec<Canal> {
+    let mut altos: Vec<f32> = renglones.iter().flatten().map(|c| c.y1 - c.y0).collect();
+    if altos.len() < 20 {
+        return Vec::new();
+    }
+    altos.sort_by(f32::total_cmp);
+    let alto = altos[altos.len() / 2];
+    // (Y más del doble de un espacio corriente: en una lista de renglones casi iguales, «Producto de
+    // catálogo 23074», los espacios caen unos debajo de otros.)
+    let mut espacios: Vec<f32> = renglones.iter().flat_map(|r| r.windows(2)).map(|p| p[1].x0 - p[0].x1).filter(|h| *h > 0.0).collect();
+    espacios.sort_by(f32::total_cmp);
+    let espacio = espacios.get(espacios.len() / 2).copied().unwrap_or(0.0);
+    let (hueco_min, min_filas) = ((alto * 1.2).max(espacio * 2.2), 5);
+    let cajas: Vec<Caja> = renglones.iter().flatten().copied().collect();
+    let mut out: Vec<Canal> = Vec::new();
+    // Cada hueco entre una palabra y la siguiente a su derecha (sean o no del mismo renglón: `ocrs`
+    // puede haberlas separado ya) es una semilla: se alarga hacia arriba y hacia abajo hasta la
+    // primera palabra que lo pisa.
+    for a in &cajas {
+        let ya = (a.y0 + a.y1) / 2.0;
+        let sig = cajas.iter().filter(|b| b.x0 > a.x0 && (b.x0 + b.x1) / 2.0 > a.x1 && b.y0 < ya && ya < b.y1).min_by(|b, c| b.x0.total_cmp(&c.x0));
+        if let Some(b) = sig {
+            let p = [*a, *b];
+            let (mut x0, mut x1) = (p[0].x1, p[1].x0);
+            if x1 - x0 < hueco_min {
+                continue;
+            }
+            let yc = (p[0].y0 + p[0].y1 + p[1].y0 + p[1].y1) / 4.0;
+            if out.iter().any(|c| c.x0 < x1 && x0 < c.x1 && c.y0 < yc && yc < c.y1) {
+                continue;
+            }
+            // Las palabras que se asoman al hueco, de la más cercana a la más lejana en vertical:
+            // el hueco se estrecha con ellas mientras siga siendo ancho; si no, ahí se acaba.
+            let (mut y0, mut y1) = (f32::MIN, f32::MAX);
+            let mut cerca: Vec<&Caja> = cajas.iter().filter(|c| c.x0 < x1 && c.x1 > x0).collect();
+            let dist = |c: &Caja| (c.y0 - yc).max(yc - c.y1).max(0.0);
+            cerca.sort_by(|a, b| dist(a).total_cmp(&dist(b)));
+            for c in cerca {
+                if c.y1 <= y0 || c.y0 >= y1 {
+                    continue;
+                }
+                let (n0, n1) = if (c.x0 + c.x1) / 2.0 < (x0 + x1) / 2.0 { (x0.max(c.x1), x1) } else { (x0, x1.min(c.x0)) };
+                if n1 - n0 >= hueco_min {
+                    (x0, x1) = (n0, n1);
+                } else if (c.y0 + c.y1) / 2.0 < yc {
+                    y0 = y0.max(c.y1);
+                } else {
+                    y1 = y1.min(c.y0);
+                }
+            }
+            // El texto de cada lado pegado al canal: cuántas filas y lo ancho que es.
+            let lado = |izquierda: bool| -> (usize, f32) {
+                let mut filas: Vec<(f32, f32)> = Vec::new(); // (centro y, ancho)
+                for t in renglones {
+                    let suyas: Vec<&Caja> = t.iter().filter(|c| c.y1 > y0 && c.y0 < y1 && if izquierda { c.x1 <= x0 + 1.0 } else { c.x0 >= x1 - 1.0 }).collect();
+                    let (Some(a), Some(b)) = (suyas.first(), suyas.last()) else { continue };
+                    let dentro = (b.y0 + b.y1) / 2.0;
+                    if dentro <= y0 || dentro >= y1 {
+                        continue;
+                    }
+                    let separa = if izquierda { x0 - b.x1 } else { a.x0 - x1 };
+                    if separa < alto * 12.0 && !filas.iter().any(|f| (f.0 - dentro).abs() < alto * 0.5) {
+                        filas.push((dentro, b.x1 - a.x0));
+                    }
+                }
+                let mut anchos: Vec<f32> = filas.iter().map(|f| f.1).collect();
+                anchos.sort_by(f32::total_cmp);
+                (filas.len(), anchos.get(anchos.len() / 2).copied().unwrap_or(0.0))
+            };
+            let (ni, ai) = lado(true);
+            let (nd, ad) = lado(false);
+            if ni >= min_filas && nd >= min_filas && ai >= alto * 8.0 && ad >= alto * 8.0 {
+                out.push(Canal { x0, x1, y0, y1 });
+            }
+        }
+    }
+    out
+}
+
+/// Una caja alineada con los ejes, sin la ampliación del detector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Caja {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+fn caja_de(r: &RotatedRect) -> Caja {
+    let b = r.bounding_rect();
+    Caja { x0: b.left() + AMPLIACION, y0: b.top() + AMPLIACION, x1: (b.right() - AMPLIACION).max(b.left() + AMPLIACION), y1: (b.bottom() - AMPLIACION).max(b.top() + AMPLIACION) }
+}
+
+/// Parte los renglones en los que una palabra lejana está a otra altura: al agrupar, `ocrs` se
+/// conforma con que dos palabras se solapen 5 px en vertical, y el final de un renglón corto salta a
+/// una palabra del de encima (que se queda sin ella). Suelta, vuelve luego con los suyos.
+fn partir_saltos(renglones: Renglones) -> Renglones {
+    let mut out = Vec::with_capacity(renglones.len());
+    for r in renglones {
+        let mut trozo: Vec<RotatedRect> = Vec::new();
+        for w in r {
+            if let Some(a) = trozo.last().map(caja_de) {
+                let b = caja_de(&w);
+                let alto = (a.y1 - a.y0).min(b.y1 - b.y0);
+                let salto = ((a.y0 + a.y1) - (b.y0 + b.y1)).abs() / 2.0;
+                if b.x0 - a.x1 > alto * 2.5 && salto > alto * 0.4 {
+                    out.push(std::mem::take(&mut trozo));
+                }
+            }
+            trozo.push(w);
+        }
+        out.push(trozo);
+    }
+    out
+}
+
+/// Parte los renglones que cruzan un canal entre columnas (antes de leerlos: cada trozo tiene su
+/// línea base, y leído junto con el otro el texto sale mal).
+fn partir_en_canales(renglones: Renglones) -> (Renglones, Vec<Canal>) {
+    let cajas: Vec<Vec<Caja>> = renglones.iter().map(|r| r.iter().map(caja_de).collect()).collect();
+    let canales = canales(&cajas);
+    if canales.is_empty() {
+        return (renglones, canales);
+    }
+    depurar(|| format!("canales: {canales:?}"));
+    let mut out = Vec::with_capacity(renglones.len() + 8);
+    for (r, cs) in renglones.into_iter().zip(cajas) {
+        let mut trozo: Vec<RotatedRect> = Vec::new();
+        for (k, w) in r.into_iter().enumerate() {
+            if k > 0 {
+                let (a, b) = (cs[k - 1], cs[k]);
+                let y = (a.y0 + a.y1 + b.y0 + b.y1) / 4.0;
+                let xm = |c: &Canal| (c.x0 + c.x1) / 2.0;
+                if canales.iter().any(|c| c.y0 < y && y < c.y1 && a.x1 <= xm(c) && xm(c) <= b.x0) {
+                    out.push(std::mem::take(&mut trozo));
+                }
+            }
+            trozo.push(w);
+        }
+        out.push(trozo);
+    }
+    (out, canales)
 }
 
 /// `img` a `f` veces su tamaño (al menos 8 px por lado).
@@ -289,9 +639,8 @@ fn leer_juntas(m: &OcrEngine, items: &[(&GrayImage, &[Detectada], &Renglones)]) 
             todos.extend(ren.iter().cloned());
             movidas.push((pal, ren));
         }
-        let ent = entrada(m, mosaico)?;
         let t = std::time::Instant::now();
-        let mut textos = m.recognize_text(&ent, &todos).map_err(|e| format!("OCR (reconocimiento): {e}"))?.into_iter();
+        let mut textos = reconocer_renglones(m, mosaico, &todos)?.into_iter();
         depurar(|| format!("reconocimiento de {} renglones de {} recortes juntos: {:?}", todos.len(), cuales.len(), t.elapsed()));
         for (&i, (pal, ren)) in cuales.iter().zip(&movidas) {
             let suyos: Vec<Option<ocrs::TextLine>> = textos.by_ref().take(ren.len()).collect();
@@ -346,7 +695,7 @@ fn reconocer_recortes_con(m: &OcrEngine, imgs: &[GrayImage], idioma: bool, ruido
     for (i, (img, sonda)) in imgs.iter().zip(sondas).enumerate() {
         let (w, h) = img.dimensions();
         if w < 8 || h < 8 {
-            out[i] = Some(Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None }));
+            out[i] = Some(Ok(PaginaOcr { lineas: Vec::new(), angulo: 0.0, enderezada: None, cuartos: 0 }));
             continue;
         }
         let Some((palabras, renglones)) = sonda else { continue };
@@ -378,11 +727,11 @@ fn reconocer_recortes_con(m: &OcrEngine, imgs: &[GrayImage], idioma: bool, ruido
     for (lineas, (i, j)) in leidas.into_iter().zip(de) {
         let Some(lineas) = lineas else { continue };
         out[i] = Some(Ok(match j {
-            None => PaginaOcr { lineas: rematar(lineas, &imgs[i], 1.0, 0.0, idioma, ruido), angulo: 0.0, enderezada: None },
+            None => PaginaOcr { lineas: rematar(lineas, &imgs[i], 1.0, 0.0, idioma, ruido, &[]), angulo: 0.0, enderezada: None, cuartos: 0 },
             Some(j) => {
                 let (_, escala, angulo, enderezada, _) = &otras[j];
-                let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(&imgs[i]), *escala, *angulo, idioma, ruido);
-                PaginaOcr { lineas, angulo: *angulo, enderezada: enderezada.clone() }
+                let lineas = rematar(lineas, enderezada.as_ref().unwrap_or(&imgs[i]), *escala, *angulo, idioma, ruido, &[]);
+                PaginaOcr { lineas, angulo: *angulo, enderezada: enderezada.clone(), cuartos: 0 }
             }
         }));
     }
@@ -393,8 +742,9 @@ fn reconocer_recortes_con(m: &OcrEngine, imgs: &[GrayImage], idioma: bool, ruido
 /// Lo que sigue a la lectura de una página (o de un recorte): fuera el ruido, renglones unidos y
 /// partidos, de vuelta a los píxeles de `base` (la imagen, enderezada si se giró, a resolución
 /// completa; `escala` es a la que se leyó), la tinta medida, las casillas, las letras enormes y
-/// las letras que el modelo no tiene. `angulo`: el giro aplicado (0 si no se giró).
-fn rematar(mut lineas: Vec<LineaOcr>, base: &GrayImage, escala: f32, angulo: f32, idioma: bool, ruido: f32) -> Vec<LineaOcr> {
+/// las letras que el modelo no tiene. `angulo`: el giro aplicado (0 si no se giró). `canales`: los
+/// que hay entre columnas, a la escala de lectura (dos trozos a sus lados no se unen).
+fn rematar(mut lineas: Vec<LineaOcr>, base: &GrayImage, escala: f32, angulo: f32, idioma: bool, ruido: f32, canales: &[Canal]) -> Vec<LineaOcr> {
     lineas.retain(|l| {
         let ok = l.confianza >= ruido;
         if !ok {
@@ -402,7 +752,7 @@ fn rematar(mut lineas: Vec<LineaOcr>, base: &GrayImage, escala: f32, angulo: f32
         }
         ok
     });
-    unir_renglones(&mut lineas);
+    unir_renglones(&mut lineas, canales);
     partir_renglones(&mut lineas);
     // 3. De vuelta a los píxeles de la imagen (enderezada) a resolución completa.
     let f = 1.0 / escala;
@@ -527,8 +877,8 @@ fn detectar_con(m: &OcrEngine, img: &GrayImage) -> Result<(Vec<Detectada>, ocrs:
                 }
             }
         }
-        r.resize(r.width() + 6.0, r.height() + 6.0);
-        if r.area() >= 100.0 {
+        r.resize(r.width() + 2.0 * AMPLIACION, r.height() + 2.0 * AMPLIACION);
+        if r.area() >= AREA_MINIMA {
             palabras.push(Detectada { rect: r, prob: if n > 0 { s / n as f32 } else { 0.0 } });
         }
     }
@@ -608,12 +958,74 @@ pub fn girar(img: &GrayImage, grados: f32) -> GrayImage {
     GrayImage::from_raw(w, h, out).expect("mismo tamaño")
 }
 
+/// Lo que se estrecha la imagen para leerla. El modelo recibe cada renglón a 64 px de alto y tarda en
+/// proporción a su ancho; con letra impresa le sobra la mitad de la resolución horizontal (medido:
+/// de 1 a 0,6 veces el ancho, la misma tasa de error).
+const ESTRECHAR: f32 = 0.65;
+
+/// Lee los renglones (sus palabras, en el marco de `img`): el texto de cada uno, con las cajas de sus
+/// caracteres.
+///
+/// `ocrs` recorta de la imagen solo las cajas ceñidas de las palabras: una sin astas al lado de otra
+/// que las tiene pierde el rabo de la «y» o el punto de la «i», que caen justo fuera. Aquí cada
+/// palabra se lee con el alto de sus vecinas de renglón.
+fn reconocer_renglones(m: &OcrEngine, img: &GrayImage, renglones: &Renglones) -> Result<Vec<Option<ocrs::TextLine>>, String> {
+    use rten_imageproc::{Point, Rect, Vec2};
+    if renglones.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (w, h) = img.dimensions();
+    let nw = ((w as f32 * ESTRECHAR).round() as u32).max(8);
+    let f = nw as f32 / w as f32;
+    let estrecha = image::imageops::resize(img, nw, h, image::imageops::FilterType::Triangle);
+    let ent = entrada(m, &estrecha)?;
+    let cajas: Renglones = renglones
+        .iter()
+        .map(|r| {
+            let bordes = alto_comun(&r.iter().map(|p| (p.bounding_rect().top(), p.bounding_rect().bottom())).collect::<Vec<_>>());
+            r.iter()
+                .zip(bordes)
+                .map(|(p, (y0, y1))| {
+                    let b = p.bounding_rect();
+                    // (Con un píxel de holgura a los lados y algo más por abajo: `ocrs` redondea el recorte hacia
+                    // dentro, y ahí están los rabos de «g», «p», «y» y las comas.)
+                    let (x0, x1, y1) = (b.left() * f - 1.0, b.right() * f + 1.0, y1 + 1.5);
+                    RotatedRect::new(Point::from_yx((y0 + y1) / 2.0, (x0 + x1) / 2.0), Vec2::from_yx(-1.0, 0.0), x1 - x0, y1 - y0)
+                })
+                .collect()
+        })
+        .collect();
+    let textos = m.recognize_text(&ent, &cajas).map_err(|e| format!("OCR (reconocimiento): {e}"))?;
+    let ancho = |v: i32| (v as f32 / f).round() as i32;
+    let ensanchar = |c: &ocrs::TextChar| ocrs::TextChar { char: c.char, rect: Rect::from_tlbr(c.rect.top(), ancho(c.rect.left()), c.rect.bottom(), ancho(c.rect.right())) };
+    Ok(textos.into_iter().map(|t| t.map(|t| ocrs::TextLine::new(t.chars().iter().map(ensanchar).collect()))).collect())
+}
+
+/// Los bordes de arriba y de abajo con los que se lee cada palabra de un renglón: los de la más alta
+/// de sus tres vecinas a cada lado, sin pasarse de un tercio del alto típico (una caja que se juntó
+/// con el renglón de encima no arrastra a las demás).
+fn alto_comun(palabras: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mediana = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v[v.len() / 2]
+    };
+    (0..palabras.len())
+        .map(|i| {
+            let v = &palabras[i.saturating_sub(3)..(i + 4).min(palabras.len())];
+            let (m0, m1) = (mediana(v.iter().map(|p| p.0).collect()), mediana(v.iter().map(|p| p.1).collect()));
+            let holgura = (m1 - m0).max(0.0) / 3.0;
+            let y0 = v.iter().map(|p| p.0).filter(|y| *y >= m0 - holgura).fold(palabras[i].0, f32::min);
+            let y1 = v.iter().map(|p| p.1).filter(|y| *y <= m1 + holgura).fold(palabras[i].1, f32::max);
+            (y0, y1)
+        })
+        .collect()
+}
+
 /// Reconoce los renglones y mide su tinta. Si `angulo` ≠ 0, `img` es la imagen ya enderezada y
 /// las cajas se devuelven con su centro llevado a la imagen original (girando alrededor de `centro`).
 fn leer(m: &OcrEngine, img: &GrayImage, palabras: &[Detectada], renglones: &Renglones, angulo: f32, centro: (f32, f32)) -> Result<Vec<LineaOcr>, String> {
-    let ent = entrada(m, img)?;
     let t = std::time::Instant::now();
-    let textos = m.recognize_text(&ent, renglones).map_err(|e| format!("OCR (reconocimiento): {e}"))?;
+    let textos = reconocer_renglones(m, img, renglones)?;
     depurar(|| format!("reconocimiento de {} renglones: {:?}", renglones.len(), t.elapsed()));
     Ok(armar(img, palabras, renglones, textos, angulo, centro))
 }
@@ -801,7 +1213,7 @@ fn palabras_del_renglon(chars: &[ocrs::TextChar], rects: &[RotatedRect], alto: f
 /// página algo torcida: «El niño señaló» + «señaló que la canción…», o una palabra que no se
 /// detectó en medio): misma altura, y se solapan o los separa menos de 1,6 veces su alto. Las
 /// palabras repetidas (solapadas más de la mitad) se quedan una vez, la de más confianza.
-fn unir_renglones(lineas: &mut Vec<LineaOcr>) {
+fn unir_renglones(lineas: &mut Vec<LineaOcr>, canales: &[Canal]) {
     let mut i = 0;
     while i < lineas.len() {
         let mut j = i + 1;
@@ -812,7 +1224,11 @@ fn unir_renglones(lineas: &mut Vec<LineaOcr>) {
             let solape_v = a.abajo().min(b.abajo()) - a.y.max(b.y);
             let hueco = a.x.max(b.x) - a.derecha().min(b.derecha());
             let parecidos = a.alto.max(b.alto) <= alto * 1.6;
-            if parecidos && solape_v >= alto * 0.6 && hueco < alto * 1.6 && (lineas[i].base - lineas[j].base).abs() < alto * 0.4 {
+            let en_columnas = canales.iter().any(|c| {
+                let (y, x) = (a.y + a.alto / 2.0, (c.x0 + c.x1) / 2.0);
+                c.y0 < y && y < c.y1 && a.derecha().min(b.derecha()) <= c.x1 + alto * 0.3 && a.x.max(b.x) >= c.x0 - alto * 0.3 && a.x.min(b.x) < x && a.derecha().max(b.derecha()) > x
+            });
+            if !en_columnas && parecidos && solape_v >= alto * 0.6 && hueco < alto * 1.6 && (lineas[i].base - lineas[j].base).abs() < alto * 0.4 {
                 let b = lineas.remove(j);
                 let a = &mut lineas[i];
                 for p in b.palabras {
@@ -1052,8 +1468,29 @@ fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
     if pico == 0 {
         return por_defecto;
     }
-    let denso = (pico as f32 * 0.35) as u32;
-    let Some(ult) = perfil.iter().rposition(|&n| n >= denso) else { return por_defecto };
+    // En un titular en negrita con remates las filas de la base tienen mucha más tinta que las demás y
+    // la franja densa se queda en ellas: si sale demasiado baja para la caja, con un umbral menor.
+    let minimo = k.alto * 0.3;
+    [0.35, 0.2, 0.1].iter().map(|f| altura_densa(&perfil, pico, *f, y0)).find(|m| m.is_some_and(|m| m.1 >= minimo)).flatten().or_else(|| altura_densa(&perfil, pico, 0.35, y0)).unwrap_or(por_defecto)
+}
+
+/// La línea base y la altura de la tinta por el perfil de un renglón (que empieza en la fila `y0`),
+/// tomando por densas las filas con más de `fraccion` del pico. Ver [`medir_tinta`].
+fn altura_densa(perfil: &[u32], pico: u32, fraccion: f32, y0: u32) -> Option<(f32, f32)> {
+    let denso = (pico as f32 * fraccion) as u32;
+    let mut ult = perfil.iter().rposition(|&n| n >= denso)?;
+    // Si lo último es una franja fina pegada al borde de la caja y encima hay otra mucho mayor, lo del
+    // borde es la cresta del renglón de abajo (titulares apretados): vale la mayor.
+    if ult + 1 == perfil.len() {
+        let franja = |fin: usize| (fin + 1) - perfil[..fin].iter().rposition(|&n| n < denso).map_or(0, |i| i + 1);
+        let fina = franja(ult);
+        if let Some(otra) = perfil[..ult + 1 - fina].iter().rposition(|&n| n >= denso)
+            && franja(otra) > fina * 2
+            && franja(otra) * 4 > perfil.len()
+        {
+            ult = otra;
+        }
+    }
     // La franja densa (la de las minúsculas) hacia arriba desde la base; luego las astas y
     // mayúsculas hasta el primer hueco, sin pasar de 0,65 veces esa franja por encima (así no se
     // cuentan los rabos del renglón de arriba cuando el interlineado es apretado).
@@ -1070,5 +1507,89 @@ fn medir_tinta(img: &GrayImage, k: CajaPx) -> (f32, f32) {
     }
     let base = (y0 as usize + ult + 1) as f32;
     let alto = base - (y0 as usize + pri) as f32;
-    if alto < 3.0 { por_defecto } else { (base, alto) }
+    (alto >= 3.0).then_some((base, alto))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// Un renglón de palabras de `largo` px con `hueco` entre ellas, desde `x` hasta `x1`.
+    fn renglon(x: f32, x1: f32, y: f32) -> Vec<Caja> {
+        let (mut v, mut a, mut k) = (Vec::new(), x, 0);
+        while a < x1 {
+            let b = (a + 40.0 + ((k * 13 + y as i32) % 30) as f32).min(x1);
+            v.push(Caja { x0: a, y0: y, x1: b, y1: y + 14.0 });
+            a = b + 6.0;
+            k += 1;
+        }
+        v
+    }
+
+    #[test]
+    fn un_canal_estrecho_separa_las_columnas() {
+        // Un titular a todo lo ancho y dos columnas con un canal de 22 px, sin las líneas base a la par.
+        let mut r = vec![renglon(50.0, 700.0, 20.0), renglon(50.0, 700.0, 45.0)];
+        for k in 0..10 {
+            r.push(renglon(50.0, 360.0 - (k % 3) as f32 * 9.0, 80.0 + k as f32 * 20.0));
+            r.push(renglon(382.0, 700.0, 77.0 + k as f32 * 20.0));
+        }
+        let c = canales(&r);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].x0 >= 340.0 && c[0].x1 <= 382.5 && c[0].y0 >= 55.0, "{c:?}");
+        // Una sola columna: ninguno. Una numeración a la izquierda, tampoco.
+        let una: Vec<Vec<Caja>> = (0..12).map(|k| renglon(50.0, 700.0, 20.0 + k as f32 * 20.0)).collect();
+        assert!(canales(&una).is_empty());
+        let lista: Vec<Vec<Caja>> = (0..12)
+            .map(|k| {
+                let y = 20.0 + k as f32 * 20.0;
+                let mut l = vec![Caja { x0: 50.0, y0: y, x1: 62.0, y1: y + 14.0 }];
+                l.extend(renglon(90.0, 700.0, y));
+                l
+            })
+            .collect();
+        assert!(canales(&lista).is_empty());
+    }
+
+    #[test]
+    fn la_cresta_del_renglon_de_abajo_no_es_la_base() {
+        // Astas (filas 5–14), franja densa (15–39), hueco y la cresta del renglón siguiente (45–49).
+        let mut perfil = vec![0u32; 50];
+        perfil[5..15].fill(20);
+        perfil[15..40].fill(100);
+        perfil[45..50].fill(90);
+        assert_eq!(altura_densa(&perfil, 100, 0.35, 0), Some((40.0, 35.0)));
+        perfil[45..50].fill(0);
+        assert_eq!(altura_densa(&perfil, 100, 0.35, 0), Some((40.0, 35.0)));
+    }
+
+    #[test]
+    fn una_palabra_lejana_de_otro_renglon_se_suelta() {
+        use rten_imageproc::{Point, Vec2};
+        let caja = |x0: f32, x1: f32, y: f32| RotatedRect::new(Point::from_yx(y, (x0 + x1) / 2.0), Vec2::from_yx(-1.0, 0.0), x1 - x0, 20.0);
+        let r = partir_saltos(vec![vec![caja(0.0, 90.0, 60.0), caja(700.0, 800.0, 48.0), caja(808.0, 900.0, 48.0)], vec![caja(0.0, 90.0, 80.0), caja(300.0, 400.0, 82.0), caja(408.0, 500.0, 75.0)]]);
+        assert_eq!(r.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn el_marco_original_deshace_los_cuartos() {
+        let linea = || {
+            let caja = CajaPx { x: 10.0, y: 20.0, ancho: 30.0, alto: 10.0 };
+            LineaOcr { texto: "x".into(), caja, base: 28.0, altura_tinta: 7.0, palabras: vec![PalabraOcr { texto: "x".into(), caja, confianza: 1.0 }], confianza: 1.0, angulo: 0.0 }
+        };
+        // Una imagen de 100 × 200 (derecha mide 200 × 100 con un cuarto de vuelta).
+        for (cuartos, centro) in [(0, (25.0, 25.0)), (1, (25.0, 175.0)), (2, (75.0, 175.0)), (3, (75.0, 25.0))] {
+            let l = PaginaOcr { lineas: vec![linea()], angulo: 0.0, enderezada: None, cuartos }.al_marco_original(100, 200);
+            assert_eq!((l[0].caja.x + 15.0, l[0].caja.y + 5.0), centro, "{cuartos}");
+            assert_eq!(l[0].palabras[0].caja, l[0].caja);
+        }
+    }
+
+    #[test]
+    fn cada_palabra_se_lee_con_el_alto_de_sus_vecinas() {
+        // «como» (sin astas) junto a palabras con ellas; una caja pegada al renglón de encima no cuenta.
+        let v = alto_comun(&[(10.0, 30.0), (15.0, 26.0), (10.0, 31.0), (-20.0, 30.0), (12.0, 30.0)]);
+        assert_eq!(v[1], (10.0, 31.0));
+        assert_eq!(v[3], (-20.0, 31.0));
+    }
 }

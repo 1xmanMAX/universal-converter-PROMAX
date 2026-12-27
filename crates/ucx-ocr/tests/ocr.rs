@@ -245,3 +245,24 @@ fn escaneo_fijo_a_word_editable() {
         assert!((cx as f64) * (cy as f64) < 0.25 * (595.0 * 12700.0) * (842.0 * 12700.0), "dibujo de {cx}×{cy} EMU");
     }
 }
+
+/// Una página escaneada de lado o boca abajo se pone derecha antes de leerla.
+#[test]
+fn paginas_de_lado_y_boca_abajo() {
+    let Some(d) = preparado() else { return };
+    let derecha = image::open(d.join("es_300.png")).unwrap().into_luma8();
+    let verdad = std::fs::read_to_string(d.join("es_300.txt")).unwrap();
+    for (girada, cuartos) in [(derecha.clone(), 0), (image::imageops::rotate270(&derecha), 1), (image::imageops::rotate180(&derecha), 2), (image::imageops::rotate90(&derecha), 3)] {
+        let p = ucx_ocr::reconocer_pagina(&girada, true).unwrap();
+        assert_eq!(p.cuartos, cuartos);
+        assert_eq!(p.enderezada.as_ref().map_or(girada.dimensions(), |i| i.dimensions()), derecha.dimensions());
+        let error = tasa_error_sin_tildes(&verdad, &texto(&p.lineas));
+        assert!(error < 0.03, "{cuartos} cuartos: {error}");
+        // Y en el marco de la imagen dada, las cajas caen dentro de ella.
+        let (w, h) = girada.dimensions();
+        for l in p.al_marco_original(w, h) {
+            let (x, y) = (l.caja.x + l.caja.ancho / 2.0, l.caja.y + l.caja.alto / 2.0);
+            assert!(x > 0.0 && y > 0.0 && x < w as f32 && y < h as f32, "{:?}", l.caja);
+        }
+    }
+}

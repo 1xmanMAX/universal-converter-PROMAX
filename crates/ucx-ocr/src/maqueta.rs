@@ -285,10 +285,11 @@ fn rayas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8, alto: f32) -> Vec<Ray
             continue;
         }
         let pos = (t.p0 + t.p1 + 1) as f32 / 2.0;
-        // Dentro del cuerpo de las letras de un renglón son letras pegadas, no una raya.
+        // Dentro del cuerpo de las letras de un renglón son letras pegadas, no una raya (ni en su misma
+        // línea base: los remates de un titular en negrita se tocan; un subrayado va más abajo).
         let en_letras = lineas.iter().any(|l| {
             let solape = (t.b as f32).min(l.caja.derecha()) - (t.a as f32).max(l.caja.x);
-            solape > (t.b - t.a) as f32 * 0.5 && pos > l.base - l.altura_tinta * 0.9 && pos < l.base + 0.5
+            solape > (t.b - t.a) as f32 * 0.5 && pos > l.base - l.altura_tinta * 0.9 && pos < l.base + (l.altura_tinta * 0.06).max(0.5)
         });
         // Con papel al menos a un lado (el borde de una celda oscura vale; un hueco entre letras
         // claras sobre un fondo oscuro, no).
@@ -541,6 +542,27 @@ fn marcar_negritas(mut tintas: Vec<Tinta>, lineas: &[LineaOcr]) -> Vec<Tinta> {
         let oscura = t.claro_sobre_oscuro || t.gris <= gris_med.saturating_add(20);
         t.negrita = l.altura_tinta >= 14.0 && oscura && t.trazo > mediana * RAZON_NEGRITA;
     }
+    // Un renglón de cuerpo suelto entre dos corrientes del mismo párrafo, por poco: es el ruido de la
+    // medida, no una negrita.
+    let vecino = |k: usize, arriba: bool| {
+        let l = &lineas[k];
+        let dist = |o: &LineaOcr| if arriba { l.base - o.base } else { o.base - l.base };
+        lineas
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| dist(o) > l.altura_tinta * 0.5 && dist(o) < l.altura_tinta * 2.2 && (o.altura_tinta / l.altura_tinta - 1.0).abs() < 0.2)
+            // (Y tan largo como ellos: un título corto entre dos párrafos sí puede ir en negrita.)
+            .filter(|(_, o)| o.caja.derecha().min(l.caja.derecha()) - o.caja.x.max(l.caja.x) > 0.8 * l.caja.ancho.max(o.caja.ancho))
+            .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))
+            .map(|(j, _)| j)
+    };
+    let dudosas: Vec<usize> = (0..tintas.len().min(lineas.len()))
+        .filter(|&k| tintas[k].negrita && tintas[k].trazo < mediana * 1.45)
+        .filter(|&k| [true, false].iter().all(|&arriba| vecino(k, arriba).is_some_and(|j| !tintas[j].negrita)))
+        .collect();
+    for k in dudosas {
+        tintas[k].negrita = false;
+    }
     tintas
 }
 
@@ -552,6 +574,8 @@ pub const RAZON_NEGRITA: f32 = 1.25;
 fn vinetas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8) -> Vec<Vineta> {
     let (w, h) = (img.width() as i64, img.height() as i64);
     let mut out = Vec::new();
+    // Las que están muy cerca del texto (`true`): valen con más pruebas.
+    let mut pegadas = Vec::new();
     for (k, l) in lineas.iter().enumerate() {
         let a = l.altura_tinta;
         if a < 4.0 {
@@ -617,20 +641,27 @@ fn vinetas(img: &GrayImage, lineas: &[LineaOcr], umbral: u8) -> Vec<Vineta> {
             && (0.6..=1.6).contains(&(cw / ch))
             && lleno >= 0.55
             && centro_y > l.base - a * 0.8
-            && centro_y < l.base - a * 0.1
-            // Separada del texto: una viñeta lleva su sangría (la primera letra no lo es).
-            && (limite - x0 as f32) - c.2 as f32 >= 0.6 * a;
+            && centro_y < l.base - a * 0.1;
+        // Separada del texto: una viñeta lleva su sangría (la primera letra no lo es). Con una sangría
+        // mínima, solo un círculo o un cuadrado llenos que no se han leído como una letra.
+        let hueco = (limite - x0 as f32) - c.2 as f32;
+        let leida_letra = limite > l.caja.x && l.palabras.first().is_some_and(|p| p.texto.chars().any(char::is_alphanumeric));
+        let pegada = hueco < 0.6 * a;
+        let ok = ok && (!pegada || (hueco >= 0.2 * a && !leida_letra && lleno >= 0.68 && (0.8..=1.25).contains(&(cw / ch)) && cw >= 0.25 * a));
         if ok {
+            pegadas.push(pegada);
             let caja = CajaPx { x: (x0 as usize + c.0) as f32, y: (y0 as usize + c.1) as f32, ancho: cw, alto: ch };
             let gris = gris_medio(img, caja.x as usize, caja.derecha() as usize, caja.y as usize, caja.abajo() as usize, umbral);
             out.push(Vineta { caja, cuadrada: lleno > 0.9, gris, linea: k });
         }
     }
     // Una viñeta suelta no es una lista: tiene que haber al menos otra en la misma columna y del
-    // mismo tamaño.
+    // mismo tamaño (otras dos si va pegada al texto).
     let todas = out.clone();
+    let mut pegadas = pegadas.into_iter();
     out.retain(|v| {
-        todas.iter().filter(|o| (o.caja.x - v.caja.x).abs() <= v.caja.ancho.max(3.0) && (o.caja.ancho - v.caja.ancho).abs() <= v.caja.ancho * 0.3 + 1.0).count() >= 2
+        let minimo = if pegadas.next().unwrap_or(false) { 3 } else { 2 };
+        todas.iter().filter(|o| (o.caja.x - v.caja.x).abs() <= v.caja.ancho.max(3.0) && (o.caja.ancho - v.caja.ancho).abs() <= v.caja.ancho * 0.3 + 1.0).count() >= minimo
     });
     out
 }

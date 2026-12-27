@@ -41,6 +41,26 @@ pub fn parece_espanol(texto: &str) -> bool {
     es >= 3 && es * 2 > en * 3
 }
 
+/// Cuánto parece un texto leído: las letras de las palabras verosímiles (de tres o más letras, sin
+/// signos dentro ni mayúsculas en medio, con vocales y consonantes), y el doble si es una palabra
+/// vacía del castellano o del inglés. Boca abajo el modelo saca trozos sueltos que no suman.
+pub(crate) fn legibilidad(texto: &str) -> f32 {
+    texto
+        .split_whitespace()
+        .map(|p| p.trim_matches(|c: char| !c.is_alphanumeric()))
+        .map(|p| {
+            let n = p.chars().count();
+            let baja = p.to_lowercase();
+            if ES.contains(&baja.as_str()) || EN.contains(&baja.as_str()) {
+                return n as f32 * 2.0;
+            }
+            let vocales = baja.chars().filter(|c| "aeiouáéíóú?".contains(*c)).count();
+            let seguido = p.chars().zip(p.chars().skip(1)).all(|(a, b)| !(a.is_lowercase() && b.is_uppercase()));
+            if n >= 3 && seguido && p.chars().all(|c| c.is_alphabetic() || c == '?') && vocales > 0 && vocales < n { n as f32 } else { 0.0 }
+        })
+        .sum()
+}
+
 /// Clave → (palabra, el «?» final puede ser el de la pregunta).
 fn diccionario() -> &'static HashMap<&'static str, (&'static str, bool)> {
     static D: OnceLock<HashMap<&'static str, (&'static str, bool)>> = OnceLock::new();

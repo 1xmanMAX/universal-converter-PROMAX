@@ -97,6 +97,8 @@ fn cobertura_imagenes(els: &[Elemento], m: [f32; 6], p: &Pagina) -> f32 {
     let mut mejor = 0.0f32;
     for e in els {
         match e {
+            // (Un degradado o una trama a toda página, pintados como imagen, no son un escaneo.)
+            Elemento::Imagen { id, .. } if id.starts_with(ucx_modelo::PREFIJO_PINTADO) => {}
             Elemento::Imagen { rect, .. } => {
                 let esq = [(rect.x, rect.y), (rect.derecha(), rect.y), (rect.x, rect.abajo()), (rect.derecha(), rect.abajo())].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
                 let x0 = esq.iter().map(|q| q.0).fold(f32::MAX, f32::min).max(0.0);
@@ -184,12 +186,18 @@ pub fn lineas_a_textos_con(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32
         let t = if (t - mediana).abs() <= mediana * 0.12 { mediana } else { t };
         ((t * 2.0).round() / 2.0).max(1.0)
     };
+    let paso = paso_fijo(lineas, escala.0, tam);
+    let familias = familias(lineas, escala.0, tam_final, |k| tintas.get(k).is_some_and(|t| t.negrita));
     let mut out = Vec::new();
     for (k, l) in lineas.iter().enumerate() {
         let t = tam_final(l);
         let tinta = tintas.get(k);
         let negrita = tinta.is_some_and(|t| t.negrita);
-        let familia = familia_por_ancho(l, escala.0, t, negrita);
+        // Escrito a máquina: su letra y su cuerpo son los del paso (10 letras por pulgada = 12 pt).
+        let (familia, t) = match paso {
+            Some(p) if paso_de(l, escala.0).is_some_and(|q| (q / p - 1.0).abs() < 0.08) => ("Courier New", (p / ANCHO_COURIER * 2.0).round() / 2.0),
+            _ => (familias[k], t),
+        };
         let color = match tinta {
             // Texto claro sobre un fondo oscuro: su gris (o blanco); el oscuro, negro salvo que
             // sea un gris claramente más claro (texto gris).
@@ -234,22 +242,66 @@ pub fn lineas_a_textos_con(lineas: &[LineaOcr], escala: (f32, f32), origen: (f32
     out
 }
 
-/// «Arial» o «Times New Roman»: la que, al tamaño medido, ocupa lo más parecido al ancho que
-/// ocupa el renglón en el escaneo (una letra de palo seco donde había una con remates sale un 15 %
+/// Lo que avanza cada carácter de Courier New, respecto al cuerpo.
+const ANCHO_COURIER: f32 = 0.6;
+
+/// Puntos por carácter de un renglón (de cuatro o más caracteres).
+fn paso_de(l: &LineaOcr, escala_x: f32) -> Option<f32> {
+    let n = l.texto.chars().count();
+    (n >= 4 && l.caja.ancho > 0.0).then(|| l.caja.ancho * escala_x / n as f32)
+}
+
+/// El paso (puntos por carácter) si la página está escrita a máquina o con una letra de paso fijo:
+/// los renglones largos de un mismo tamaño dan todos el mismo, que además es ancho para su altura.
+/// Con una letra proporcional varía de un renglón a otro según lo que diga.
+fn paso_fijo(lineas: &[LineaOcr], escala_x: f32, tam: impl Fn(&LineaOcr) -> f32) -> Option<f32> {
+    let mediana = |mut v: Vec<f32>| {
+        v.sort_by(f32::total_cmp);
+        v.get(v.len() / 2).copied()
+    };
+    let largos: Vec<(f32, f32)> = lineas.iter().filter(|l| l.texto.chars().count() >= 25).filter_map(|l| Some((paso_de(l, escala_x)?, tam(l)))).collect();
+    if largos.len() < 6 {
+        return None;
+    }
+    let paso = mediana(largos.iter().map(|x| x.0).collect())?;
+    let desvio = mediana(largos.iter().map(|x| (x.0 / paso - 1.0).abs()).collect())?;
+    let alto = mediana(largos.iter().map(|x| x.1).collect())?;
+    (desvio < 0.015 && (0.58..0.85).contains(&(paso / alto))).then_some(paso)
+}
+
+/// La letra de cada renglón, «Arial» o «Times New Roman»: la que, al tamaño medido, ocupa lo más
+/// parecido al ancho que ocupa en el escaneo (una letra de palo seco donde había una con remates sale un 15 %
 /// más ancha, y comprimirla tanto descoloca los glifos y el texto sale partido al copiarlo).
-fn familia_por_ancho(l: &LineaOcr, escala_x: f32, tam: f32, negrita: bool) -> &'static str {
+///
+/// El tamaño se mide renglón a renglón con algo de error, y una página no cambia de letra en cada uno:
+/// decide el conjunto de los renglones, y solo se aparta el que encaja bastante mejor con la otra.
+fn familias(lineas: &[LineaOcr], escala_x: f32, tam: impl Fn(&LineaOcr) -> f32, negrita: impl Fn(usize) -> bool) -> Vec<&'static str> {
     use ucx_fuentes::Medidor;
     let lib = ucx_fuentes::Libreria::global();
-    let medido = l.caja.ancho * escala_x;
-    if medido <= 0.0 {
-        return "Arial";
-    }
-    let error = |f: &str| {
-        let mut letra = Letra::nueva(f, tam);
-        letra.negrita = negrita;
-        (lib.ancho(&l.texto, &letra) / medido).ln().abs()
-    };
-    if error("Times New Roman") < error("Arial") { "Times New Roman" } else { "Arial" }
+    const NOMBRES: [&str; 2] = ["Arial", "Times New Roman"];
+    let errores: Vec<Option<[f32; 2]>> = lineas
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            let medido = l.caja.ancho * escala_x;
+            (medido > 0.0).then(|| {
+                NOMBRES.map(|f| {
+                    let mut letra = Letra::nueva(f, tam(l));
+                    letra.negrita = negrita(k);
+                    (lib.ancho(&l.texto, &letra) / medido).max(1e-3).ln().abs()
+                })
+            })
+        })
+        .collect();
+    let suma = |f: usize| lineas.iter().zip(&errores).filter_map(|(l, e)| e.map(|e| e[f].min(0.3) * l.texto.chars().count() as f32)).sum::<f32>();
+    let comun = usize::from(suma(1) < suma(0));
+    errores
+        .iter()
+        .map(|e| match e {
+            Some(e) if e[1 - comun] + 0.09 < e[comun] => NOMBRES[1 - comun],
+            _ => NOMBRES[comun],
+        })
+        .collect()
 }
 
 /// Las hojas (desde 0) que son un escaneo **con su capa de OCR oculta** (la de otro programa):
@@ -475,7 +527,7 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
     let mut hechas = 0;
     // Por tandas de `hilos` hojas: la memoria queda acotada aunque el PDF tenga 500 páginas.
     for tanda in cuales.chunks(hilos) {
-        let resultados: Vec<(usize, Result<Vec<Elemento>, String>)> = tanda
+        let resultados: Vec<(usize, Result<(Vec<Elemento>, u8), String>)> = tanda
             .par_iter()
             .map(|&i| {
                 let editable = op.capa == Capa::Visible;
@@ -485,16 +537,38 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
                         let mut pag = reconocer_pagina(&img, op.acentos)?;
                         pag.lineas.retain(|l| l.confianza >= op.confianza_minima);
                         drop(img);
-                        return Ok(lineas_a_textos(&pag.al_marco_original(w, alto), (sx, sy), (ox, oy), op.capa));
+                        // Una página de lado o boca abajo: el texto se coloca en el marco derecho y
+                        // un grupo lo gira encima del escaneo (que se queda como está).
+                        let cuartos = std::mem::take(&mut pag.cuartos);
+                        if cuartos == 0 {
+                            return Ok((lineas_a_textos(&pag.al_marco_original(w, alto), (sx, sy), (ox, oy), op.capa), 0));
+                        }
+                        let (iw, ih) = (w as f32 * sx, alto as f32 * sy);
+                        let (aw, ah, esc) = if cuartos % 2 == 1 { (alto, w, (sy, sx)) } else { (w, alto, (sx, sy)) };
+                        let textos = lineas_a_textos(&pag.al_marco_original(aw, ah), esc, (0.0, 0.0), op.capa);
+                        let transformada = match cuartos {
+                            1 => [0.0, -1.0, 1.0, 0.0, ox, oy + ih],
+                            2 => [-1.0, 0.0, 0.0, -1.0, ox + iw, oy + ih],
+                            _ => [0.0, 1.0, -1.0, 0.0, ox + iw, oy],
+                        };
+                        return Ok((vec![Elemento::Grupo { transformada, recorte: None, elementos: textos }], 0));
                     }
-                    ocr_editable(img, color, (sx, sy), (ox, oy), &h.recursos, i, op)
+                    let marco = (h.paginas[i].ancho, h.paginas[i].alto);
+                    ocr_editable(img, color, (sx, sy), (ox, oy), marco, &h.recursos, i, op)
                 });
                 (i, r)
             })
             .collect();
         for (i, r) in resultados {
-            let textos = r.map_err(|e| format!("OCR de la página {}: {e}", i + 1))?;
+            let (textos, cuartos) = r.map_err(|e| format!("OCR de la página {}: {e}", i + 1))?;
+            // Una foto a toda página, sin nada escrito: se queda como está.
+            if !textos.iter().any(|e| matches!(e, Elemento::Texto(_) | Elemento::Grupo { .. })) {
+                continue;
+            }
             let p = Arc::make_mut(&mut h.paginas[i]);
+            if cuartos % 2 == 1 {
+                std::mem::swap(&mut p.ancho, &mut p.alto);
+            }
             if op.capa == Capa::Visible {
                 let area = p.ancho * p.alto;
                 p.elementos.retain(|e| !matches!(e, Elemento::Imagen { rect, .. } if rect.ancho * rect.alto >= area * op.cobertura));
@@ -507,15 +581,26 @@ pub fn ocr_hojas_con(h: &mut Hojas, op: &OpcionesOcr) -> Result<usize, String> {
 }
 
 /// El escaneo de una hoja reconocido para lo editable: lo que no es texto (figuras, rayas, viñetas)
-/// y el texto, todo en el marco enderezado (la imagen de fondo se quita).
-fn ocr_editable(img: GrayImage, color: Option<RgbImage>, escala: (f32, f32), origen: (f32, f32), recursos: &Arc<Recursos>, hoja: usize, op: &OpcionesOcr) -> Result<Vec<Elemento>, String> {
+/// y el texto, todo en el marco enderezado (la imagen de fondo se quita). `marco` es el tamaño de la
+/// hoja; devuelve también los cuartos de vuelta que se le han dado (ver `PaginaOcr::cuartos`).
+fn ocr_editable(img: GrayImage, color: Option<RgbImage>, escala: (f32, f32), origen: (f32, f32), marco: (f32, f32), recursos: &Arc<Recursos>, hoja: usize, op: &OpcionesOcr) -> Result<(Vec<Elemento>, u8), String> {
+    let (iw, ih) = (img.width() as f32 * escala.0, img.height() as f32 * escala.1);
     let (mut pag, maq) = reconocer_editable(img, op.acentos, op.confianza_minima)?;
+    // De lado o boca abajo: la hoja entera sale derecha.
+    let (ox, oy) = origen;
+    let (escala, origen) = match pag.cuartos {
+        1 => ((escala.1, escala.0), (marco.1 - oy - ih, ox)),
+        2 => (escala, (marco.0 - ox - iw, marco.1 - oy - ih)),
+        3 => ((escala.1, escala.0), (oy, marco.0 - ox - iw)),
+        _ => (escala, origen),
+    };
+    let color = color.map(|c| if pag.cuartos != 0 { crate::reconocer::girar_cuartos(&c, pag.cuartos) } else { c });
     let gris = pag.enderezada.take().expect("reconocer_editable devuelve la imagen");
     let color = color.map(|c| if pag.angulo != 0.0 { maqueta::girar_rgb(&c, pag.angulo) } else { c });
     let color = color.unwrap_or_else(|| image::DynamicImage::ImageLuma8(gris).into_rgb8());
     let mut els = no_texto(&maq, &pag.lineas, &color, escala, origen, recursos, hoja);
     els.extend(lineas_a_textos_con(&pag.lineas, escala, origen, Capa::Visible, &maq.tintas));
-    Ok(els)
+    Ok((els, pag.cuartos))
 }
 
 /// Reconocimiento para lo editable: el texto de la página (enderezada) y lo que no es texto
@@ -555,6 +640,18 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
             verticales.push(maqueta::Raya { horizontal: false, pos: x, desde: q.caja.y, hasta: q.caja.abajo(), grosor: q.grosor, gris: q.gris });
         }
     }
+    // La propia raya leída como un signo («Lima | RUC») no es texto.
+    for l in &mut pag.lineas {
+        let n = l.palabras.len();
+        let (arriba, base) = (l.base - l.altura_tinta, l.base);
+        let raya = |p: &crate::PalabraOcr| p.texto == "|" && verticales.iter().any(|r| r.pos > p.caja.x - 3.0 && r.pos < p.caja.derecha() + 3.0 && r.desde < base && r.hasta > arriba);
+        if n > 1 && l.palabras.iter().any(raya) && !l.palabras.iter().all(raya) {
+            l.palabras.retain(|p| !raya(p));
+            l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+            let (x0, x1) = (l.palabras[0].caja.x, l.palabras[l.palabras.len() - 1].caja.derecha());
+            (l.caja.x, l.caja.ancho) = (x0, x1 - x0);
+        }
+    }
     partir_palabras_en_rayas(&gris, &mut pag.lineas, &verticales);
     crate::reconocer::partir_renglones_por(&mut pag.lineas, |l, k| {
         let (a, b) = (l.palabras[k - 1].caja.derecha(), l.palabras[k].caja.x);
@@ -564,12 +661,34 @@ pub fn reconocer_editable(img: GrayImage, acentos: bool, confianza_minima: f32) 
         crate::reconocer::medir_tintas(&gris, &mut pag.lineas);
         maq = maqueta::analizar(&gris, &pag.lineas);
     }
+    if quitar_logotipos(&mut pag.lineas, &maq) {
+        maq = maqueta::analizar(&gris, &pag.lineas);
+    }
     quitar_vinetas_leidas(&mut pag.lineas, &mut maq);
     for l in &pag.lineas {
         crate::reconocer::depurar(|| format!("renglón {:.0},{:.0} {:.0}x{:.0} base {:.0}: {}", l.caja.x, l.caja.y, l.caja.ancho, l.caja.alto, l.base, l.palabras.iter().map(|p| format!("[{:.0}-{:.0}]{}", p.caja.x, p.caja.derecha(), p.texto)).collect::<Vec<_>>().join(" ")));
     }
     pag.enderezada = Some(gris);
     Ok((pag, maq))
+}
+
+/// Un logotipo leído como texto: unas pocas letras enormes que son parte de una figura (sus trazos se
+/// salen de la caja del renglón), quizá partidas en dos por uno de ellos («l» + «inn»). Se queda como
+/// figura: si no, el recorte saldría con las letras borradas y encima un texto que no se le parece.
+fn quitar_logotipos(lineas: &mut Vec<LineaOcr>, maq: &Maqueta) -> bool {
+    let mut altos: Vec<f32> = lineas.iter().map(|l| l.altura_tinta).collect();
+    altos.sort_by(f32::total_cmp);
+    let Some(&mediana) = altos.get(altos.len() / 2) else { return false };
+    let antes = lineas.len();
+    lineas.retain(|l| {
+        let k = l.caja;
+        let en_figura = maq.figuras.iter().any(|f| {
+            let (w, h) = (k.derecha().min(f.caja.derecha()) - k.x.max(f.caja.x), k.abajo().min(f.caja.abajo()) - k.y.max(f.caja.y));
+            w > 0.0 && h > 0.0 && w * h > 0.6 * k.ancho * k.alto
+        });
+        l.altura_tinta < mediana * 2.2 || l.palabras.len() > 1 || l.texto.chars().count() > 6 || !en_figura
+    });
+    lineas.len() != antes
 }
 
 /// Una «palabra» que cruza una raya vertical son dos palabras que el reconocimiento juntó (el
@@ -936,6 +1055,27 @@ fn quitar_vinetas_leidas(lineas: &mut [LineaOcr], maq: &mut Maqueta) {
             l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
         }
     }
+    // Un «?» suelto al empezar un renglón es un signo que el modelo no conoce: la viñeta de una lista
+    // (que no se ha podido medir como tal).
+    for l in lineas.iter_mut() {
+        // (O pegado a la primera palabra: «?Exclusive».)
+        let pegado = l.palabras.first().is_some_and(|p| p.texto.len() > 3 && p.texto.strip_prefix('?').is_some_and(|r| r.starts_with(char::is_uppercase) && !r.contains('?')));
+        if pegado {
+            let p = &mut l.palabras[0];
+            p.texto.remove(0);
+            let mut v = p.clone();
+            v.texto = "•".into();
+            v.caja.ancho = (l.altura_tinta * 0.5).min(p.caja.ancho * 0.2);
+            let x1 = p.caja.derecha();
+            p.caja.x += v.caja.ancho * 1.6;
+            p.caja.ancho = x1 - p.caja.x;
+            l.palabras.insert(0, v);
+        }
+        if pegado || (l.palabras.len() > 1 && l.palabras[0].texto == "?") {
+            l.palabras[0].texto = "•".into();
+            l.texto = l.palabras.iter().map(|p| p.texto.as_str()).collect::<Vec<_>>().join(" ");
+        }
+    }
 }
 
 /// Lo que no es texto (ver [`maqueta`]) como elementos de la hoja: figuras recortadas (o
@@ -1178,6 +1318,21 @@ mod pruebas {
     fn renglon(x: f32, ancho: f32, base: f32, tam: f32) -> LineaOcr {
         let caja = CajaPx { x, y: base - tam * 0.95, ancho, alto: tam * 1.2 };
         LineaOcr { texto: "x".into(), caja, base, altura_tinta: tam * TINTA_POR_CUERPO, palabras: vec![PalabraOcr { texto: "x".into(), caja, confianza: 1.0 }], confianza: 1.0, angulo: 0.0 }
+    }
+
+    #[test]
+    fn un_logotipo_leido_como_texto_sigue_siendo_figura() {
+        let mut lineas: Vec<LineaOcr> = (0..5).map(|k| renglon(10.0, 200.0, 100.0 + k as f32 * 20.0, 10.0)).collect();
+        let tam = lineas[0].altura_tinta;
+        let mut logo = renglon(10.0, 80.0, 300.0, 10.0 * 40.0 / tam.max(1.0));
+        logo.texto = "linn".into();
+        logo.altura_tinta = tam * 4.0;
+        lineas.push(logo.clone());
+        let mut maq = Maqueta::default();
+        assert!(!quitar_logotipos(&mut lineas, &maq));
+        maq.figuras.push(maqueta::Figura { caja: crate::CajaPx { x: logo.caja.x - 5.0, y: logo.caja.y - 5.0, ancho: logo.caja.ancho + 10.0, alto: logo.caja.alto + 10.0 } });
+        assert!(quitar_logotipos(&mut lineas, &maq));
+        assert_eq!(lineas.len(), 5);
     }
 
     #[test]
