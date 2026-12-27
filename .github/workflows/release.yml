@@ -78,9 +78,8 @@ jobs:
       - name: Instalar cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Compilar jniLibs
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"  # la variable es del runner: no existe en el contexto env
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 24 -o dist/jniLibs \
             build --release --locked -p ucx-ffi --features jni
       - name: Empaquetar
@@ -201,12 +200,11 @@ jobs:
           node-version: 22
       # gen/android no está en el repositorio (.gitignore): se genera en cada ejecución.
       - name: Compilar APK
-        env:
-          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         working-directory: app
         # Con `npm run tauri`, el proyecto de Gradle generado llama a la CLI con `npm run -- tauri`
         # (con una CLI global llamaría a `node tauri`, que no existe).
         run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"  # la variable es del runner: no existe en el contexto env
           sh ../tools/ocr/obtener.sh
           npm ci
           npm run tauri -- android init --ci
