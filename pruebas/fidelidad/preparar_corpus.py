@@ -1,6 +1,6 @@
 """Prepara el corpus del banco de fidelidad a partir de corpus.tsv.
 
-    python3 -I pruebas/fidelidad/preparar_corpus.py DIR_CORPUS [--forzar] [--solo id1,id2]
+    python3 -I pruebas/fidelidad/preparar_corpus.py DIR_CORPUS [--forzar] [--solo id1,id2] [--manifiesto otro.tsv]
 
 - url:      descarga (curl) a DIR_CORPUS/_descargas/ y recorta a las páginas pedidas (pypdf).
 - repo:/pdfs: copia desde el repo o desde $UCX_PDFS (por defecto <scratchpad>/pdfs).
@@ -114,7 +114,7 @@ def main():
     SOLO = set(sys.argv[sys.argv.index("--solo") + 1].split(",")) if "--solo" in sys.argv else None
     DESC = os.path.join(DEST, "_descargas")
     os.makedirs(DESC, exist_ok=True)
-    filas = leer_manifiesto()
+    filas = leer_manifiesto(sys.argv[sys.argv.index("--manifiesto") + 1]) if "--manifiesto" in sys.argv else leer_manifiesto()
     sint = [f["id"] for f in filas if f["origen"] == "sintetico" and (SOLO is None or f["id"] in SOLO)
             and (FORZAR or not os.path.exists(os.path.join(DEST, f["id"] + ".pdf")))]
     # Texto del Quijote para lo_quijote (Gutenberg, dominio público)

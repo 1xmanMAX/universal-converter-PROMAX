@@ -501,10 +501,10 @@ def puntuacion(r):
 # ------------------------------------------------------------------ manifiesto y tareas
 
 
-def manifiesto():
+def manifiesto(ruta=None):
     sys.path.insert(0, AQUI)
     from preparar_corpus import leer_manifiesto
-    return leer_manifiesto()
+    return leer_manifiesto(ruta) if ruta else leer_manifiesto()
 
 
 def formatos_para(doc, pedidos, todos):
@@ -614,6 +614,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus")
     ap.add_argument("--salida")
+    ap.add_argument("--manifiesto", help="otro corpus.tsv (p. ej. corpus_web.tsv)")
     ap.add_argument("--ucx", default=os.environ.get("UCX", os.path.join(REPO, "target", "release", "ucx")))
     ap.add_argument("--formatos", default="docx,xlsx,pptx,html")
     ap.add_argument("--todos-los-formatos", action="store_true")
@@ -640,7 +641,7 @@ def main():
     trabajo = os.path.abspath(a.trabajo or os.path.splitext(salida)[0] + "_trabajo")
     os.makedirs(trabajo, exist_ok=True)
     OPC.update(corpus=os.path.abspath(a.corpus), trabajo=trabajo, ucx=ucx, timeout=a.timeout, conservar_png=a.conservar_png)
-    docs = [d for d in manifiesto() if os.path.exists(os.path.join(OPC["corpus"], d["id"] + ".pdf"))]
+    docs = [d for d in manifiesto(a.manifiesto) if os.path.exists(os.path.join(OPC["corpus"], d["id"] + ".pdf"))]
     if a.solo:
         s = set(a.solo.split(","))
         docs = [d for d in docs if d["id"] in s]
